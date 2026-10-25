@@ -157,7 +157,7 @@ def _build_payload(
             }
             for frame in frames
         ],
-        "tracks": [_seed_track_payload(risk) for risk in risks],
+        "tracks": [track for risk in risks for track in _expanded_track_payloads(risk)],
         "return_masks": config.return_masks,
         "return_polygons": True,
         "coordinate_format": "xywh",
@@ -250,6 +250,26 @@ def _frame_end_ms(frame: FrameReference) -> int:
     return frame.pts_ms + max(1, _safe_int(frame.metadata.get("duration_ms"), 0))
 
 
+def _expanded_track_payloads(risk: VideoRiskAnnotation) -> list[dict[str, Any]]:
+    """多斗殴者分别建轨：暴力类风险的种子常包含多名斗殴者（各自框），SAM3 支持
+    多目标并行传播。首轨保持全部种子（服务端择优），后续种子各建一轨（#k 后缀），
+    响应按去后缀 risk_id 归并回同一风险。"""
+    base = _seed_track_payload(risk)
+    seeds = base.get("seed_regions") or []
+    if len(seeds) <= 1 or _track_target_type(risk) != "conflict_region":
+        return [base]
+    tracks = [base]
+    for index, seed in enumerate(seeds[1:], start=2):
+        extra = {
+            **base,
+            "risk_id": str(base["risk_id"]) + "#" + str(index),
+            "track_id": str(base["risk_id"]) + "#" + str(index),
+            "seed_regions": [seed],
+        }
+        tracks.append(extra)
+    return tracks
+
+
 def _seed_track_payload(risk: VideoRiskAnnotation) -> dict[str, Any]:
     track_target = _track_target_type(risk)
     return {
@@ -316,7 +336,9 @@ def _apply_tracker_response(
     for track in _response_tracks(data):
         if not isinstance(track, dict):
             continue
-        risk = risk_by_id.get(str(track.get("risk_id") or "")) or risk_by_track.get(str(track.get("track_id") or ""))
+        base_risk_id = str(track.get("risk_id") or "").split("#")[0]
+        base_track_id = str(track.get("track_id") or "").split("#")[0]
+        risk = risk_by_id.get(base_risk_id) or risk_by_track.get(base_track_id)
         if risk is None:
             continue
         added = _apply_track_points(risk, frame_by_id, _track_points(track))
