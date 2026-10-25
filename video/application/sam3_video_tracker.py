@@ -479,7 +479,10 @@ def _seed_reference_box(risk: VideoRiskAnnotation) -> dict[str, float] | None:
             if confidence > best_confidence:
                 best_region = region
                 best_confidence = confidence
-    return _normalize_bbox(best_region.get("bbox")) if isinstance(best_region, dict) else None
+    # 参考框与请求种子同样外扩：模型围绕外扩种子跟踪，响应框若与未外扩的
+    # 原始种子比对会因 IoU/中心距偏低被 _best_candidate_for_reference 全量滤掉
+    # （empty_tracker_result）。
+    return _pad_seed_bbox(_normalize_bbox(best_region.get("bbox"))) if isinstance(best_region, dict) else None
 
 
 def _is_trackable_instance_seed(risk: VideoRiskAnnotation) -> bool:
