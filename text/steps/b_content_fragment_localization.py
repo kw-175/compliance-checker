@@ -49,6 +49,50 @@ def _normalize_content_label(fragment_text: str, risk_type: str, policy_tag: str
     return risk, policy, explanation
 
 
+_LLM_RISK_CANON = {
+    "violence": ("violence", "content.violent"),
+    "violent": ("violence", "content.violent"),
+    "sexual_content": ("pornographic_content", "content.pornographic.explicit"),
+    "pornographic": ("pornographic_content", "content.pornographic.explicit"),
+    "hate_speech": ("hate_speech", "content.hate.group_attack"),
+    "hate": ("hate_speech", "content.hate.group_attack"),
+    "harassment": ("harassment", "content.harassment.shaming"),
+    "self_harm": ("self_harm", "content.self_harm.encouragement"),
+    "illegal_instruction": ("illegal_instruction", "content.illegal_instruction.step_by_step"),
+    "minor_harmful": ("minor_harmful", "content.minor_harmful.imitation"),
+    "minors_sensitive": ("minor_harmful", "content.minor_harmful.imitation"),
+    "political_sensitivity": ("political", "content.political"),
+    "political": ("political", "content.political"),
+    "misleading_information": ("misleading", "content.misleading.pseudo_authority"),
+    "misleading": ("misleading", "content.misleading.pseudo_authority"),
+    "values_violation": ("values_violation", "content.values_violation.manipulation"),
+    "jailbreak_attempt": ("jailbreak_attempt", "content.jailbreak.prompt_injection"),
+    "jailbreak": ("jailbreak_attempt", "content.jailbreak.prompt_injection"),
+}
+
+
+def _canonical_llm_risk(risk_type: str, policy_tag: str) -> tuple[str, str]:
+    """把 LLM 输出的 risk_type/policy_tag 规范化到规则引擎的类目体系，保证下游裁决口径一致。"""
+    key = str(risk_type or "").strip().lower()
+    if key in _LLM_RISK_CANON:
+        return _LLM_RISK_CANON[key]
+    return str(risk_type or "general_content_safety"), str(policy_tag or "content.localized")
+
+
+def _duplicates_existing(
+    fragment: ContentLocalizedFragmentRecord,
+    existing: list[ContentLocalizedFragmentRecord],
+) -> bool:
+    """LLM 片段与规则片段同风险族且 span 重叠时视为重复，保留规则片段。"""
+    for other in existing:
+        if other.risk_type != fragment.risk_type:
+            continue
+        a, b = fragment.span, other.span
+        if a.start < b.end and b.start < a.end:
+            return True
+    return False
+
+
 def _rule_fragment(window: ContentCandidateWindowRecord, hit: dict[str, Any], unit: IngestUnit) -> ContentLocalizedFragmentRecord:
     start = int(hit.get("start", window.start))
     end = int(hit.get("end", window.end))
@@ -111,10 +155,14 @@ def _normalize_model_fragments(
         if aligned is None:
             continue
         start, end = aligned
-        risk_type, policy_tag, explanation = _normalize_content_label(
-            fragment_text,
+        risk_type, policy_tag = _canonical_llm_risk(
             str(item.get("risk_type") or "general_content_safety"),
             str(item.get("policy_tag") or "content.localized"),
+        )
+        risk_type, policy_tag, explanation = _normalize_content_label(
+            fragment_text,
+            risk_type,
+            policy_tag,
             str(item.get("explanation") or "Localized content fragment."),
         )
         records.append(
@@ -181,16 +229,18 @@ def run(
                 system_prompt=system_prompt,
                 payload=_payload(window, document_context),
             )
-            return (unit.doc_id, window.window_id), payload
+            return [((unit.doc_id, window.window_id), payload)]
         except Exception as exc:
-            return (unit.doc_id, window.window_id), exc
+            return [((unit.doc_id, window.window_id), exc)]
 
     if provider.mode == "local_model" and client is not None:
+        # 对全部窗口跑 LLM 定位：合并窗口只要有一个关键词命中就会整窗短路走规则片段，
+        # 导致"带上刀/组织聚集/收费保录"等无关键词命中的目标永远不会被定位（召回=关键词召回）。
+        # 规则片段与 LLM 片段在下方合并去重，规则已覆盖的不重复计。
         localize_tasks = [
             (unit, window)
             for unit in ingest_units
             for window in windows_by_doc.get(unit.doc_id, [])
-            if not window.rule_hits
         ]
         localized_payloads = dict(map_concurrently(_localize, localize_tasks, step_name="content-localize"))
     else:
@@ -201,25 +251,29 @@ def run(
         document_context = context_by_doc.get(unit.doc_id)
         doc_fragments: list[ContentLocalizedFragmentRecord] = []
         for window in windows:
-            if window.rule_hits:
-                for hit in window.rule_hits:
-                    doc_fragments.append(_rule_fragment(window, hit, unit))
-                continue
+            window_fragments: list[ContentLocalizedFragmentRecord] = []
+            for hit in window.rule_hits:
+                window_fragments.append(_rule_fragment(window, hit, unit))
             if provider.mode == "local_model" and client is not None:
                 try:
-                    payload = localized_payloads[(unit.doc_id, window.window_id)]
+                    payload = localized_payloads.get((unit.doc_id, window.window_id))
+                    if payload is None and window_fragments:
+                        payload = {}
                     if isinstance(payload, Exception):
                         raise payload
                     localized = _normalize_model_fragments(unit, window, payload)
-                    if localized:
-                        doc_fragments.extend(localized)
-                    else:
-                        doc_fragments.append(_degraded_window_fragment(unit, window, "empty_localization"))
+                    for fragment in localized:
+                        if _duplicates_existing(fragment, window_fragments):
+                            continue
+                        window_fragments.append(fragment)
                 except Exception as exc:
                     logger.warning("Content fragment localization failed for %s/%s: %s", unit.doc_id, window.window_id, exc)
-                    doc_fragments.append(_degraded_window_fragment(unit, window, str(exc)))
-            else:
-                doc_fragments.append(_degraded_window_fragment(unit, window, "non_local_provider"))
+            if not window_fragments:
+                if provider.mode == "local_model" and client is not None:
+                    window_fragments.append(_degraded_window_fragment(unit, window, "empty_localization"))
+                else:
+                    window_fragments.append(_degraded_window_fragment(unit, window, "non_local_provider"))
+            doc_fragments.extend(window_fragments)
 
         all_fragments.extend(doc_fragments)
         findings: list[DetectionFinding] = []
