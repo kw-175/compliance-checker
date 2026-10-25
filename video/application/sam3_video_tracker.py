@@ -271,6 +271,18 @@ def _seed_track_payload(risk: VideoRiskAnnotation) -> dict[str, Any]:
     }
 
 
+def _pad_seed_bbox(bbox: dict[str, float] | None, ratio_w: float = 1.18, ratio_h: float = 1.28) -> dict[str, float] | None:
+    """种子框外扩：细长种子（侧面人体条）传播出的轨迹只覆盖局部身体；
+    外扩给模型更多上下文。服务端会按帧边界夹紧，这里不担心越界。"""
+    if not isinstance(bbox, dict):
+        return bbox
+    x, y, w, h = (float(bbox.get(k, 0.0) or 0.0) for k in ("x", "y", "w", "h"))
+    if w <= 0 or h <= 0:
+        return bbox
+    cx, cy = x + w / 2.0, y + h / 2.0
+    return {"x": cx - w * ratio_w / 2.0, "y": cy - h * ratio_h / 2.0, "w": w * ratio_w, "h": h * ratio_h}
+
+
 def _seed_regions(risk: VideoRiskAnnotation) -> list[dict[str, Any]]:
     seeds: list[dict[str, Any]] = []
     for region in risk.regions:
@@ -278,7 +290,7 @@ def _seed_regions(risk: VideoRiskAnnotation) -> list[dict[str, Any]]:
             continue
         seeds.append({
             "frame_id": str(region.get("frame_id") or ""),
-            "bbox": _normalize_bbox(region.get("bbox")),
+            "bbox": _pad_seed_bbox(_normalize_bbox(region.get("bbox"))),
             "confidence": _safe_float(region.get("confidence"), risk.confidence),
             "mask_path": str(region.get("mask_path") or ""),
             "polygon": region.get("polygon") if isinstance(region.get("polygon"), list) else [],
@@ -407,6 +419,9 @@ def _select_single_object_points(
         if chosen is None:
             quality_flags.append("unstable_sam3_track")
             continue
+        if _safe_float(chosen.get("confidence"), 0.0) < 0.25:
+            quality_flags.append("low_confidence_sam3_point")
+            continue
         if previous_box is not None and not _bbox_transition_plausible(previous_box, chosen["bbox"]):
             quality_flags.append("unstable_sam3_track")
             continue
@@ -435,7 +450,19 @@ def _candidate_score(reference_box: dict[str, float], point: dict[str, Any]) -> 
     return iou * 0.45 + center_score * 0.3 + area_score * 0.15 + confidence * 0.1
 
 
+def _bbox_area(bbox: dict[str, float] | None) -> float:
+    if not isinstance(bbox, dict):
+        return 0.0
+    return max(0.0, float(bbox.get("w", 0.0) or 0.0)) * max(0.0, float(bbox.get("h", 0.0) or 0.0))
+
+
 def _bbox_transition_plausible(left: dict[str, float], right: dict[str, float]) -> bool:
+    left_area = max(1.0, _bbox_area(left))
+    right_area = max(1.0, _bbox_area(right))
+    ratio = max(left_area / right_area, right_area / left_area)
+    if ratio > 2.6:
+        # 单步面积突变（跟丢后跳到旁观者/背景大区域）不是可信传播
+        return False
     if _bbox_iou(left, right) >= 0.02:
         return True
     if _area_similarity(left, right) < 0.18:
