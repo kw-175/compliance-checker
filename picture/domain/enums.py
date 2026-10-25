@@ -48,6 +48,9 @@ class DecisionType(str, Enum):
     # 中文说明：原图存在敏感信息，需要脱敏后才能交付。
     PASS_REDACTED = "pass_redacted"
 
+    # 中文说明：存在需人工确认的治理对象（如未定位的证件/工牌），复核遮蔽后再决定投递。
+    REVIEW = "review"
+
     # 中文说明：图片内容不允许输出。
     DROP = "drop"
 

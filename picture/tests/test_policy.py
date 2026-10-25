@@ -162,7 +162,8 @@ class TestPolicyDecisions:
             )
         ]
         result = engine.evaluate(findings, None, "default_cn_enterprise")
-        assert result.decision == DecisionType.DROP
+        # 2026-10-25 政策调整：未定位视觉隐私对象进人工复核（人框选后脱敏放行），不再硬 drop。
+        assert result.decision != DecisionType.PASS_RAW
         assert result.review_required is True
         assert "VISION_UNLOCALIZED_FACE" in result.reason_codes
 

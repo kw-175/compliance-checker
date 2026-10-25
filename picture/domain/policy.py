@@ -118,8 +118,8 @@ class ConfigurablePolicyEngine(PolicyEngineBase):
             elif finding.finding_type == FindingType.VISION_OBJECT:
                 if finding.category in vision_redact_categories:
                     if finding.region is None and bool((finding.metadata or {}).get("localization_required", False)):
+                        # 未定位的视觉隐私对象无法自动遮蔽：进人工复核（由人框选后脱敏放行），不硬 drop。
                         review_required = True
-                        should_drop = True
                         reason_codes.append(finding.reason_code or f"VISION_UNLOCALIZED_{finding.category.upper()}")
                         continue
                     needs_redaction = True
@@ -218,7 +218,15 @@ class ConfigurablePolicyEngine(PolicyEngineBase):
             access_control_required = True
             audit_required = True
             restricted_reason = "当前任务仅允许受控敏感数据集输出。"
-            annotation_guidance = "原图不进入普通教育数据集，仅可进入受控数据集。"
+            annotation_guidance = "原图不进入普通教育数据集，仅可进入受控敏感数据集。"
+
+        if review_required and decision == DecisionType.PASS_RAW:
+            # 需人工复核的对象（如未定位的视觉隐私目标）不得以原图直出，
+            # 人为框选遮蔽/复核后方可放行。
+            decision = DecisionType.REVIEW
+            dataset_action = "manual_review"
+            compliance_decision = "review"
+            annotation_guidance = "存在需人工确认的治理对象（如未定位的证件/工牌等），请复核框选遮蔽后再决定投递。"
 
         logger.info(
             "Policy decision: %s / %s (reasons=%s, profile=%s)",

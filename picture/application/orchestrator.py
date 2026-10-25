@@ -29,6 +29,7 @@ from picture.application.services import (
     run_vision_detection,
     suppress_code_adjacent_text_findings,
     suppress_textual_visual_findings,
+    suppress_unlocalized_behind_text_region,
 )
 from picture.providers.text_compliance import run_text_pipeline_for_ocr
 from picture.domain.enums import DecisionType, FindingType, JobStatus, RouteType, SafetyCategory
@@ -341,6 +342,7 @@ class PictureComplianceOrchestrator:
                 },
             )
 
+        vision_findings = suppress_unlocalized_behind_text_region(vision_findings, pii_findings)
         pii_count_before_code_suppression = len(pii_findings)
         pii_findings = suppress_code_adjacent_text_findings(pii_findings, vision_findings)
         suppressed_code_text_count = pii_count_before_code_suppression - len(pii_findings)

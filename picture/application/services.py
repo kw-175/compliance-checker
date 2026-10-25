@@ -651,6 +651,37 @@ def _code_text_suppressible(finding: PictureFinding) -> bool:
     return alnum_count >= 6 and digit_count / max(1, alnum_count) >= 0.65
 
 
+def suppress_unlocalized_behind_text_region(
+    vision_findings: list[PictureFinding],
+    pii_findings: list[PictureFinding],
+) -> list[PictureFinding]:
+    """同类别文本 PII 已有定位框时丢弃未定位的视觉兜底 finding。
+
+    例：身份证号文本 span 已映射到号段框，视觉 id_card（整卡）未定位——
+    保留未定位副本只会触发 VISION_UNLOCALIZED 复核/拦截，遮蔽动作由文本框承担。"""
+    text_region_categories = {
+        str(finding.category or "").lower()
+        for finding in pii_findings
+        if finding.finding_type == FindingType.TEXT_PII and finding.region is not None
+    }
+    if not text_region_categories:
+        return vision_findings
+    kept: list[PictureFinding] = []
+    for finding in vision_findings:
+        if (
+            finding.finding_type == FindingType.VISION_OBJECT
+            and finding.region is None
+            and str(finding.category or "").lower() in text_region_categories
+        ):
+            logger.info(
+                "Drop unlocalized vision finding because text region covers it: category=%s",
+                finding.category,
+            )
+            continue
+        kept.append(finding)
+    return kept
+
+
 def suppress_textual_visual_findings(
     vision_findings: list[PictureFinding],
     pii_findings: list[PictureFinding],
