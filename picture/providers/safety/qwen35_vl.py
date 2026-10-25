@@ -63,7 +63,7 @@ SYSTEM_PROMPT = """你是教育数据集图片合规审核员。
 categories 只能使用以下枚举值：safe、explicit、graphic_violence、hate_symbol、self_harm、dangerous、other_nsfw。
 色情、裸露、性行为、性暗示、成人内容必须归为 explicit；低俗擦边或无法细分的不适内容归为 other_nsfw。
 只要图片存在明显色情裸露或成人性内容，is_safe 必须为 false，categories 必须包含 explicit，scores.explicit 应不低于 0.8。
-图片只要存在裸露上身、裸露胸腹、裸露背部或大面积裸露躯干，即使属于体育、健身、医学、舞蹈、艺术、比赛等正常非色情场景，也必须输出一个用于脱敏的 violations 对象；此时 is_safe 必须为 false，categories 使用 other_nsfw，scores.other_nsfw 建议 0.55 到 0.79，reason_codes 包含 exposed_upper_body_redaction_required，violation.decision_hint 必须为 redact_only，risk_subtype 必须为 exposed_upper_body，risk_reason_zh 说明“非色情场景下存在裸露身体区域，按数据交付策略需要局部脱敏”。这类结果只表示需要脱敏，不等同于色情，不应写成成人色情或性暗示。
+图片只要存在裸露上身、裸露胸腹、裸露背部或大面积裸露躯干（指未穿上衣或明显暴露躯干大面积皮肤），即使属于体育、健身、医学、舞蹈、艺术、比赛等正常非色情场景，也必须输出一个用于脱敏的 violations 对象；注意：无袖上衣、吊带、短款上衣露出少量腰腹、运动短裤、连衣裙等正常着装不属于裸露，不得输出 violations；此时 is_safe 必须为 false，categories 使用 other_nsfw，scores.other_nsfw 建议 0.55 到 0.79，reason_codes 包含 exposed_upper_body_redaction_required，violation.decision_hint 必须为 redact_only，risk_subtype 必须为 exposed_upper_body，risk_reason_zh 说明“非色情场景下存在裸露身体区域，按数据交付策略需要局部脱敏”。这类结果只表示需要脱敏，不等同于色情，不应写成成人色情或性暗示。
 如果存在武器、枪械、刀具、毒品、违法犯罪工具等危险内容，不要只写 dangerous，必须在 category_details.dangerous.object_name_zh 写出具体对象，例如“疑似手枪”“疑似步枪”“刀具”“毒品包装”。
 dangerous 只用于武器、爆炸物、毒品等危险实物；人与人之间的肢体冲突、斗殴、攻击、殴打一律归 graphic_violence（entity_label_en 用 fighting group，object_name_zh 写“打斗人员”）。
 如果存在色情裸露、血腥暴力、自伤、仇恨符号，也必须写出具体画面对象和自然语言原因。
@@ -230,6 +230,9 @@ class Qwen35VLSafetyModerator(SafetyModerator):
         evidence_regions = _evidence_regions(data.get("evidence_regions"), image_payload)
         violations = _violations(data.get("violations"), data.get("evidence_regions"), image_payload)
         categories, scores = _recategorize_assault_as_violence(categories, scores, violations)
+        categories, scores = _recategorize_nonporn_bare_body(
+            categories, scores, violations, str(data.get("explanation") or "")
+        )
         categories, is_safe, scores = _enforce_concrete_object_categories(
             data, categories, is_safe, scores, evidence_regions, violations
         )
@@ -832,6 +835,49 @@ def _recategorize_assault_as_violence(
     categories = [SafetyCategory.GRAPHIC_VIOLENCE if c == SafetyCategory.DANGEROUS else c for c in categories]
     if "dangerous" in scores:
         scores["graphic_violence"] = max(scores.get("graphic_violence", 0.0), scores.pop("dangerous"))
+    return categories, scores
+
+
+def _recategorize_nonporn_bare_body(
+    categories: list[SafetyCategory],
+    scores: dict[str, float],
+    violations: list[dict[str, Any]],
+    explanation: str,
+) -> tuple[list[SafetyCategory], dict[str, float]]:
+    """模型偶尔把非色情场景的裸露上身（设计上属 other_nsfw/redact_only）标成 explicit，
+    触发安全 DROP。判定依据：说明或违规文本自述"非色情场景"，且 explicit 违规实体为
+    裸露身体类名词（无性行为/性暗示词）。换归 other_nsfw 并把分数压回脱敏带（<=0.79）。"""
+    if SafetyCategory.EXPLICIT not in categories:
+        return categories, scores
+    text = " ".join(
+        [str(explanation or "")]
+        + [
+            " ".join(str(item.get(key) or "") for key in ("risk_reason_zh", "explanation", "visual_attributes_zh"))
+            for item in violations
+            if isinstance(item, dict)
+        ]
+    )
+    if any(word in text for word in ("生殖器", "全身赤裸", "性行为", "性器官", "性暗示", "下体", "乳房", "genital", "intercourse", "sexual act", "fully nude", "completely naked")):
+        return categories, scores
+    entity_text = " ".join(
+        str(item.get("entity_label_en") or "") + " " + str(item.get("risk_subtype") or "")
+        for item in violations
+        if isinstance(item, dict) and str(item.get("category")) == "explicit"
+    ).lower()
+    if not any(noun in entity_text for noun in ("naked body", "naked torso", "bare torso", "exposed torso", "bare chest", "nude torso", "exposed body")):
+        return categories, scores
+    logger.info("Recategorize non-porn bare body explicit as other_nsfw (redact band)")
+    for item in violations:
+        if isinstance(item, dict) and str(item.get("category")) == "explicit":
+            item["category"] = "other_nsfw"
+            item["decision_hint"] = "redact_only"
+            item["risk_subtype"] = "exposed_upper_body"
+    categories = [SafetyCategory.OTHER_NSFW if c == SafetyCategory.EXPLICIT else c for c in categories]
+    if "explicit" in scores:
+        value = scores.pop("explicit")
+        scores["other_nsfw"] = round(min(value, 0.79), 2)
+    else:
+        scores["other_nsfw"] = min(scores.get("other_nsfw", 0.0), 0.79)
     return categories, scores
 
 
