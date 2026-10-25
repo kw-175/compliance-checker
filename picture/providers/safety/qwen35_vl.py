@@ -65,6 +65,7 @@ categories 只能使用以下枚举值：safe、explicit、graphic_violence、ha
 只要图片存在明显色情裸露或成人性内容，is_safe 必须为 false，categories 必须包含 explicit，scores.explicit 应不低于 0.8。
 图片只要存在裸露上身、裸露胸腹、裸露背部或大面积裸露躯干，即使属于体育、健身、医学、舞蹈、艺术、比赛等正常非色情场景，也必须输出一个用于脱敏的 violations 对象；此时 is_safe 必须为 false，categories 使用 other_nsfw，scores.other_nsfw 建议 0.55 到 0.79，reason_codes 包含 exposed_upper_body_redaction_required，violation.decision_hint 必须为 redact_only，risk_subtype 必须为 exposed_upper_body，risk_reason_zh 说明“非色情场景下存在裸露身体区域，按数据交付策略需要局部脱敏”。这类结果只表示需要脱敏，不等同于色情，不应写成成人色情或性暗示。
 如果存在武器、枪械、刀具、毒品、违法犯罪工具等危险内容，不要只写 dangerous，必须在 category_details.dangerous.object_name_zh 写出具体对象，例如“疑似手枪”“疑似步枪”“刀具”“毒品包装”。
+dangerous 只用于武器、爆炸物、毒品等危险实物；人与人之间的肢体冲突、斗殴、攻击、殴打一律归 graphic_violence（entity_label_en 用 fighting group，object_name_zh 写“打斗人员”）。
 如果存在色情裸露、血腥暴力、自伤、仇恨符号，也必须写出具体画面对象和自然语言原因。
 如果发现违规内容，violations 必须按“一个具体物理违规实体一个对象”输出，entity_label_en 必须是具体英文物理名词，例如 pistol、handgun、rifle、knife、blood、wound、nazi symbol；禁止使用 weapon、dangerous object、unsafe content 这类泛化词。
 每个 violation 必须给出 sam_prompt_texts，作为分割模型的英文短文本提示列表；这些提示必须符合 SAM3 的文本提示习惯：英文 short noun phrase，1 到 4 个词，只描述可见物体或可分割区域，不要写句子、动作、合规原因、排除条件或抽象风险词；sam_prompt_text 取列表第一个。
@@ -228,6 +229,7 @@ class Qwen35VLSafetyModerator(SafetyModerator):
                 scores.setdefault(category.value, 1.0)
         evidence_regions = _evidence_regions(data.get("evidence_regions"), image_payload)
         violations = _violations(data.get("violations"), data.get("evidence_regions"), image_payload)
+        categories, scores = _recategorize_assault_as_violence(categories, scores, violations)
         categories, is_safe, scores = _enforce_concrete_object_categories(
             data, categories, is_safe, scores, evidence_regions, violations
         )
@@ -794,6 +796,43 @@ def _violation_entry_is_concrete(entry: dict[str, Any]) -> bool:
     if isinstance(entry.get("center_points"), list) and entry["center_points"]:
         return True
     return False
+
+
+_WEAPON_OBJECT_NOUNS = (
+    "pistol", "handgun", "rifle", "gun", "firearm", "knife", "blade", "grenade", "explosive",
+    "bomb", "drug", "weapon", "sword", "ammo", "ammunition", "taser",
+)
+_ASSAULT_ACTION_NOUNS = (
+    "assault", "fighting group", "fight", "attack", "attacking", "punching", "person attacking",
+    "violent person", "beating", "brawl",
+)
+
+
+def _recategorize_assault_as_violence(
+    categories: list[SafetyCategory],
+    scores: dict[str, float],
+    violations: list[dict[str, Any]],
+) -> tuple[list[SafetyCategory], dict[str, float]]:
+    """模型偶尔把肢体打斗标成 dangerous；dangerous 应为危险实物类。无武器名词、
+    违规实体为攻击动作时换归 graphic_violence，保持类目口径一致。"""
+    if SafetyCategory.DANGEROUS not in categories:
+        return categories, scores
+    entities = " ".join(
+        str(item.get("entity_label_en") or "") + " " + str(item.get("sam_prompt_text") or "") + " " + str(item.get("redaction_target") or "")
+        for item in violations
+        if isinstance(item, dict)
+    ).lower()
+    if not entities:
+        return categories, scores
+    if any(noun in entities for noun in _WEAPON_OBJECT_NOUNS):
+        return categories, scores
+    if not any(noun in entities for noun in _ASSAULT_ACTION_NOUNS):
+        return categories, scores
+    logger.info("Recategorize assault-only dangerous as graphic_violence: entities=%s", entities.strip()[:80])
+    categories = [SafetyCategory.GRAPHIC_VIOLENCE if c == SafetyCategory.DANGEROUS else c for c in categories]
+    if "dangerous" in scores:
+        scores["graphic_violence"] = max(scores.get("graphic_violence", 0.0), scores.pop("dangerous"))
+    return categories, scores
 
 
 def _enforce_concrete_object_categories(
