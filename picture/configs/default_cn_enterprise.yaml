@@ -11,6 +11,8 @@ policy:
     - graphic_violence
     - self_harm
     - other_nsfw
+    - dangerous
+    - hate_symbol
 
   # Minimum score for a safety category to trigger DROP
   safety_drop_threshold: 0.7
