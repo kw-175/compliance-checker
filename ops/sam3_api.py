@@ -384,6 +384,16 @@ def _normalized_cxcywh_box(bbox: BBoxModel, width: float, height: float) -> list
 def _normalized_xywh_box(bbox: BBoxModel, width: float, height: float) -> list[float]:
     if width <= 0 or height <= 0:
         raise ValueError("Image width/height must be positive for SAM3 video prompts")
+
+    def _clamp_rect(x: float, y: float, w: float, h: float) -> list[float]:
+        # SAM3 视频模型要求 cxcywh 全部落在 [0,1]：矩形整体夹紧（右/下边界不越界），
+        # 仅逐分量夹紧时 x+w 可能 > 1，中心坐标越界触发模型断言。
+        x = max(0.0, min(1.0, x))
+        y = max(0.0, min(1.0, y))
+        w = max(0.0, min(w, 1.0 - x))
+        h = max(0.0, min(h, 1.0 - y))
+        return [x, y, w, h]
+
     if 0.0 <= bbox.x <= 1.0 and 0.0 <= bbox.y <= 1.0 and 0.0 <= bbox.w <= 1.0 and 0.0 <= bbox.h <= 1.0:
         return [
             max(0.0, min(1.0, bbox.x)),
@@ -391,12 +401,7 @@ def _normalized_xywh_box(bbox: BBoxModel, width: float, height: float) -> list[f
             max(0.0, min(1.0, bbox.w)),
             max(0.0, min(1.0, bbox.h)),
         ]
-    return [
-        max(0.0, min(1.0, bbox.x / width)),
-        max(0.0, min(1.0, bbox.y / height)),
-        max(0.0, min(1.0, bbox.w / width)),
-        max(0.0, min(1.0, bbox.h / height)),
-    ]
+    return _clamp_rect(bbox.x / width, bbox.y / height, bbox.w / width, bbox.h / height)
 
 
 def _absolute_bbox_from_normalized(box: Any, width: float, height: float) -> BBoxModel | None:
