@@ -19,8 +19,8 @@ logger = logging.getLogger(__name__)
 SENSITIVE_OBJECT_SCHEMA = {
     "face": "人脸、证件照人脸、可识别人物面部",
     "id_card": "身份证、学生证、准考证等证件",
-    "badge": "胸牌、工牌、校牌、姓名牌",
-    "signature": "手写签名、签字",
+    "badge": "胸牌、工牌、校牌、姓名牌（带姓名/工号/部门信息的员工或学生牌卡，即使没有真人照片）",
+    "signature": "手写签名、签字、任何文字体系的手写笔迹签名（拉丁字母、中文或其它文字的连笔手迹）",
     "stamp": "公章、学校印章、机构印章",
     "qr_code": "二维码",
     "barcode": "条形码",
@@ -229,7 +229,12 @@ class QwenSAM3FusionVisionDetector(VisionDetector):
                 self._provider = resolve_provider_config(get_text_settings())
         return self._provider
 
-    def _semantic_detect(self, image_path: str, targets: list[str]) -> tuple[list[SemanticObject], str]:
+    def _semantic_detect(
+        self,
+        image_path: str,
+        targets: list[str],
+        _focused: bool = False,
+    ) -> tuple[list[SemanticObject], str]:
         if not targets:
             return [], ""
         try:
@@ -249,8 +254,12 @@ class QwenSAM3FusionVisionDetector(VisionDetector):
                             {
                                 "type": "text",
                             "text": (
-                                "请先开放式观察图片中所有可能需要脱敏的视觉敏感对象，再映射到候选类别并返回 JSON。"
-                                "如果目标存在但不确定坐标，不要漏报，给出 location_hint 和 suggested_prompt_for_sam3。"
+                                (
+                                    "请逐类仔细判断以下候选类别是否存在。只报告图片中确实存在的对象，不存在的类别不要输出。返回 JSON。"
+                                    if _focused
+                                    else "请先开放式观察图片中所有可能需要脱敏的视觉敏感对象，再映射到候选类别并返回 JSON。"
+                                )
+                                + "如果目标存在但不确定坐标，不要漏报，给出 location_hint 和 suggested_prompt_for_sam3。"
                                 "特别注意：face 只输出可识别真实人脸；后脑、背影、头发、极小远景脸、只露一点侧脸、严重遮挡或模糊到无法识别个人的脸形区域不要输出为 face。"
                                 f"候选类别说明：{candidates}"
                             ),
@@ -275,8 +284,24 @@ class QwenSAM3FusionVisionDetector(VisionDetector):
             response = httpx.post(url, headers=headers, json=payload, timeout=self._qwen_timeout_seconds)
             response.raise_for_status()
             content = response.json()["choices"][0]["message"]["content"]
-            return _parse_semantic_objects(_extract_json(content), set(targets)), ""
+            objects = _parse_semantic_objects(_extract_json(content), set(targets))
+            reported = {item.category for item in objects if item.present}
+            missing = [category for category in targets if category not in reported]
+            # 并发负载下服务端批处理会让响应漏掉部分候选类别（实测 badge/signature 偶发缺失）；
+            # 对未判定的类别做一次聚焦重试，代价是每图最多一次额外 VL 调用。
+            errors = ""
+            if missing and not _focused:
+                focused, focus_err = self._semantic_detect(image_path, missing, _focused=True)
+                errors = focus_err
+                seen = {item.category for item in objects}
+                for item in focused:
+                    if item.category not in seen:
+                        objects.append(item)
+            return objects, errors
         except Exception as exc:
+            if _focused:
+                logger.warning("Qwen visual sensitive focused re-detection failed: %s", exc)
+                return [], f"{type(exc).__name__}: {exc}"
             logger.warning("Qwen visual sensitive semantic detection failed; fallback to SAM3 only: %s", exc)
             return [], f"{type(exc).__name__}: {exc}"
 

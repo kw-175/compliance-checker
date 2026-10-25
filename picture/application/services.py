@@ -679,8 +679,24 @@ def suppress_textual_visual_findings(
     return filtered
 
 
+_PHYSICAL_OBJECT_CATEGORIES = {
+    "badge",
+    "id_card",
+    "stamp",
+    "signature",
+    "license_plate",
+    "face",
+    "qr_code",
+    "barcode",
+}
+
+
 def _visual_finding_is_textual_duplicate(finding: PictureFinding, ocr_categories: set[str]) -> bool:
     category = str(finding.category or "").lower()
+    # 物理对象类目（工牌/证件/印章/签名/车牌等）的治理目标是遮蔽对象本身，
+    # 即使描述里提到"姓名、电话"也不是文字型 PII 的重复，不参与文字去重。
+    if category in _PHYSICAL_OBJECT_CATEGORIES:
+        return False
     metadata = finding.metadata or {}
     haystack = " ".join(
         str(value or "")

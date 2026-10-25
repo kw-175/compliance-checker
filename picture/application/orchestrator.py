@@ -327,6 +327,7 @@ class PictureComplianceOrchestrator:
                 self._apply_step_result(job, result)
                 vision_findings = result["findings"]
 
+        vision_findings.extend(self._badge_textual_followup(job, image_path, vision_findings, ocr_result))
         ocr_quality_findings = self._ocr_quality_findings(job, ocr_result, moderation_result)
         if ocr_quality_findings:
             self._record_step_audit(
@@ -546,6 +547,40 @@ class PictureComplianceOrchestrator:
         if not signals.get("ocr_spatially_mappable_text", signals.get("ocr_block_count", 0) > 0):
             return False, "OCR 文本缺少可回贴到图片的空间索引，因此跳过自动文本合规检测。", signals
         return True, "", signals
+
+    _BADGE_TEXT_PATTERNS = ("工号", "员工编号", "工牌", "胸牌", "校牌", "姓名牌", "EMP-")
+
+    def _badge_textual_followup(
+        self,
+        job: PictureJob,
+        image_path: str,
+        vision_findings: list[PictureFinding],
+        ocr_result: Any,
+    ) -> list[PictureFinding]:
+        """OCR 文本含工牌特征（工号/部门/姓名牌字样）但视觉融合未出 badge 时，做一次聚焦复查。
+
+        语义初判在并发负载下会把工牌判为 present=false（实测）；工牌文字特征是强证据，
+        聚焦复查（单类别提示）实测可稳定召回。"""
+        targets = self._selected_list(job, "visual_sensitive_object_types") or self._default_visual_sensitive_object_types(job)
+        if "badge" not in targets:
+            return []
+        if any(str(finding.category or "").lower() == "badge" for finding in vision_findings):
+            return []
+        text = str(getattr(ocr_result, "full_text", "") or "") if ocr_result is not None else ""
+        if not any(pattern in text for pattern in self._BADGE_TEXT_PATTERNS):
+            return []
+        try:
+            followup = run_vision_detection(self._vision, image_path, target_types=["badge"])
+        except Exception as exc:
+            logger.warning("Badge textual follow-up detection failed: %s", exc)
+            return []
+        extra = [f for f in followup if str(f.category or "").lower() == "badge"]
+        logger.info("Badge textual follow-up triggered: findings=%d", len(extra))
+        for finding in extra:
+            metadata = dict(finding.metadata or {})
+            metadata["badge_textual_followup"] = True
+            finding.metadata = metadata
+        return extra
 
     def _ocr_quality_findings(
         self,
