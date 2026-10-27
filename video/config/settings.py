@@ -32,6 +32,8 @@ class Settings(BaseSettings):
     max_frames: int = Field(default=0)
     default_frame_duration_ms: int = Field(default=250)
     max_workers: int = Field(default=8)
+    # 音频侧路、片段审核与逐帧检测并行执行；False 恢复串行。
+    parallel_branches: bool = Field(default=True)
     skip_duplicate_frames: bool = Field(default=True)
     frame_difference_threshold: float = Field(default=0.02)
     adaptive_frame_sampling_enabled: bool = Field(default=True)

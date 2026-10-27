@@ -5,8 +5,11 @@ from __future__ import annotations
 import logging
 import time
 import uuid
+from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any, Callable
 
 from audio.models.schemas import Decision as AudioDecision
 from common.enums import TrustLevel
@@ -100,6 +103,7 @@ class VideoCompliancePipeline:
         failure_reasons: list[dict[str, str]] = []
         media_observation = MediaObservation()
         picture_api_observation = PictureApiObservation()
+        branch_pool: ThreadPoolExecutor | None = None
         job.asset = VideoAsset(original_uri=input_path)
 
         try:
@@ -178,6 +182,23 @@ class VideoCompliancePipeline:
             job.asset.metadata["analysis_frame_plan"] = analysis_plan
             job.step_latencies["scene_sampling"] = (time.monotonic() - scene_start) * 1000
 
+            # 音频侧路与片段审核只依赖源文件、采样帧时间轴和片段窗口，不依赖逐帧检测结果：
+            # 与逐帧检测并行执行。后台分支只返回结果，job/branch_status 的写入都在主线程合流时完成。
+            clip_moderation_enabled = bool(options.get("enable_clip_moderation", self.settings.clip_moderation_enabled))
+            branch_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="video-branch") if bool(
+                options.get("parallel_branches", self.settings.parallel_branches)
+            ) else None
+            audio_branch = _Branch(branch_pool, self._run_audio_branch, prepared_source, sequence.source_kind, options, resolved_selection, dataset_id, media_observation)
+            clip_branch = _Branch(
+                branch_pool,
+                self._run_clip_branch,
+                sequence.frames,
+                clip_windows,
+                options,
+                asset_id or job.asset.asset_id,
+                resolved_selection,
+            ) if clip_moderation_enabled else None
+
             self._set_status(job, VideoJobStatus.DETECTING)
             current_stage = "picture"
             branch_status["picture"] = "running"
@@ -223,81 +244,25 @@ class VideoCompliancePipeline:
             write_jsonl(job.findings, self.output_dir / "video_findings.jsonl")
             branch_status["picture"] = "completed"
 
-            audio_decision = None
             audio_work_dir = self.output_dir / "audio_work"
-            render_audio_path = None
-            audio_output_dir = None
             current_stage = "audio"
             branch_status["audio"] = "running"
-            audio_path = resolve_sidecar_audio(prepared_source, options, enabled=bool(options.get("enable_audio_sidecar", self.settings.enable_audio_sidecar)), sidecar_extensions=list(self.settings.sidecar_audio_extensions))
-            native_audio_attempted = False
-            if sequence.source_kind == "video_container" and audio_path:
-                media_observation.mark_skipped("native_audio_extract", "sidecar_present")
-            elif sequence.source_kind == "video_container" and not bool(options.get("extract_native_audio", self.settings.extract_native_audio)):
-                media_observation.mark_skipped("native_audio_extract", "disabled")
-            elif sequence.source_kind == "video_container":
-                native_audio_attempted = True
-                extract_start = time.monotonic()
-                audio_path = extract_audio_track(
-                    prepared_source,
-                    self.output_dir / "native_audio",
-                    ffmpeg_bin=self.settings.ffmpeg_bin,
-                    observer=media_observation,
-                )
-                job.step_latencies["native_audio_extract"] = (time.monotonic() - extract_start) * 1000
-                if audio_path:
-                    job.asset.metadata["native_audio_extracted"] = True
-            if not audio_path:
-                if native_audio_attempted:
-                    branch_status["audio"] = "partial"
-                    failure_reasons.append({
-                        "code": "native_audio_extract_failed",
-                        "stage": "audio",
-                        "error_type": "NativeAudioExtractionError",
-                    })
-                else:
-                    branch_status["audio"] = "not_requested"
-
+            if audio_branch.pending:
+                self._set_status(job, VideoJobStatus.AUDIO_PROCESSING)
+            audio_result = audio_branch.result()
+            job.step_latencies.update(audio_result.latencies)
+            job.asset.metadata.update(audio_result.asset_metadata)
+            job.provider_versions.update(audio_result.provider_versions)
+            failure_reasons.extend(audio_result.failure_reasons)
+            branch_status["audio"] = audio_result.status
+            if audio_result.error is not None:
+                raise audio_result.error
+            audio_path = audio_result.audio_path
             if audio_path:
                 job.asset.audio_uri = audio_path
-                self._set_status(job, VideoJobStatus.AUDIO_PROCESSING)
-                audio_start = time.monotonic()
-                try:
-                    audio_overrides = {
-                        **resolved_selection.audio_config_overrides(),
-                        "operator_id": str(options.get("operator_id") or "CMP_008"),
-                        "dataset_name": f"{str(options.get('operator_id') or 'CMP_008')}-{dataset_id or Path(prepared_source).stem}",
-                    }
-                    audio_decision, audio_output_dir, redacted_audio_path = run_audio_sidecar(
-                        audio_path,
-                        audio_work_dir,
-                        config_overrides=audio_overrides,
-                    )
-                    job.provider_versions["audio_pipeline"] = "AudioTextApiBridge"
-                    job.asset.metadata["audio_output_dir"] = str(audio_output_dir.resolve())
-                    if redacted_audio_path:
-                        job.asset.metadata["redacted_audio_path"] = redacted_audio_path
-                    render_audio_path = _choose_audio_for_render(audio_path, redacted_audio_path, audio_decision)
-                except Exception as audio_exc:
-                    if self.settings.fail_on_audio_error:
-                        branch_status["audio"] = "failed"
-                        failure_reasons.append({
-                            "code": "audio_sidecar_failed",
-                            "stage": "audio",
-                            "error_type": type(audio_exc).__name__,
-                        })
-                        raise
-                    logger.exception("Audio sidecar processing failed for %s", audio_path)
-                    job.asset.metadata["audio_error"] = "sidecar_processing_failed"
-                    branch_status["audio"] = "partial"
-                    failure_reasons.append({
-                        "code": "audio_sidecar_failed",
-                        "stage": "audio",
-                        "error_type": type(audio_exc).__name__,
-                    })
-                else:
-                    branch_status["audio"] = "completed"
-                job.step_latencies["audio_pipeline"] = (time.monotonic() - audio_start) * 1000
+            audio_decision = audio_result.decision
+            audio_output_dir = audio_result.output_dir
+            render_audio_path = audio_result.render_audio_path
 
             self._set_status(job, VideoJobStatus.POLICY_EVALUATING)
             current_stage = "policy"
@@ -317,29 +282,13 @@ class VideoCompliancePipeline:
             )
             clip_risks = []
             clip_moderation_audits = []
-            clip_moderation_enabled = bool(options.get("enable_clip_moderation", self.settings.clip_moderation_enabled))
             current_stage = "clip"
             branch_status["clip"] = "running" if clip_moderation_enabled else "skipped"
-            if clip_moderation_enabled:
-                clip_start = time.monotonic()
-                clip_risks, clip_moderation_audits = moderate_clip_windows(
-                    sequence.frames,
-                    clip_windows,
-                    ClipModerationConfig(
-                        base_url=str(options.get("clip_moderation_base_url") or self.settings.clip_moderation_base_url),
-                        endpoint=str(options.get("clip_moderation_endpoint") or self.settings.clip_moderation_endpoint),
-                        timeout_seconds=int(options.get("clip_moderation_timeout_seconds", self.settings.clip_moderation_timeout_seconds)),
-                        max_frames=int(options.get("clip_moderation_max_frames", self.settings.clip_moderation_max_frames)),
-                        max_workers=int(options.get("clip_moderation_max_workers", self.settings.clip_moderation_max_workers)),
-                        confidence_threshold=float(options.get("clip_moderation_confidence_threshold", self.settings.clip_moderation_confidence_threshold)),
-                        fail_on_error=bool(options.get("clip_moderation_fail_on_error", self.settings.clip_moderation_fail_on_error)),
-                    ),
-                    asset_id=asset_id or job.asset.asset_id,
-                    operator_selection=resolved_selection,
-                )
+            if clip_branch is not None:
+                clip_risks, clip_moderation_audits, clip_latency_ms = clip_branch.result()
                 write_jsonl(clip_moderation_audits, self.output_dir / "clip_moderation_audit.jsonl")
                 job.provider_versions["clip_moderator"] = "qwen_video_action_recognition"
-                job.step_latencies["clip_moderation"] = (time.monotonic() - clip_start) * 1000
+                job.step_latencies["clip_moderation"] = clip_latency_ms
             else:
                 write_jsonl([], self.output_dir / "clip_moderation_audit.jsonl")
                 job.step_latencies["clip_moderation"] = 0.0
@@ -362,7 +311,9 @@ class VideoCompliancePipeline:
             _attach_representative_frames(job.risk_annotations, sequence.frames)
             current_stage = "sam"
             branch_status["sam"] = "running"
+            sam3_start = time.monotonic()
             sam3_tracking_report = self._sam3_video_tracking_report(job.risk_annotations, sequence.frames, options)
+            job.step_latencies["sam3_video_tracking"] = (time.monotonic() - sam3_start) * 1000
             job.asset.metadata["sam3_video_tracking"] = sam3_tracking_report
             if sam3_tracking_report.get("applied"):
                 job.provider_versions["sam3_video_tracker"] = "sam3_video_tracker_api"
@@ -580,6 +531,116 @@ class VideoCompliancePipeline:
                 picture_observation=picture_api_observation.snapshot(),
             )
             return job
+        finally:
+            if branch_pool is not None:
+                # 失败路径不等待仍在运行的后台分支；成功路径此时两个分支都已合流。
+                branch_pool.shutdown(wait=False, cancel_futures=True)
+
+    def _run_audio_branch(
+        self,
+        prepared_source: str,
+        source_kind: str,
+        options: dict[str, object],
+        resolved_selection: Any,
+        dataset_id: str | None,
+        media_observation: MediaObservation,
+    ) -> "_AudioBranchResult":
+        """Resolve/extract audio and run the audio sidecar; returns results instead of mutating the job."""
+        result = _AudioBranchResult()
+        audio_path = resolve_sidecar_audio(prepared_source, options, enabled=bool(options.get("enable_audio_sidecar", self.settings.enable_audio_sidecar)), sidecar_extensions=list(self.settings.sidecar_audio_extensions))
+        native_audio_attempted = False
+        if source_kind == "video_container" and audio_path:
+            media_observation.mark_skipped("native_audio_extract", "sidecar_present")
+        elif source_kind == "video_container" and not bool(options.get("extract_native_audio", self.settings.extract_native_audio)):
+            media_observation.mark_skipped("native_audio_extract", "disabled")
+        elif source_kind == "video_container":
+            native_audio_attempted = True
+            extract_start = time.monotonic()
+            audio_path = extract_audio_track(
+                prepared_source,
+                self.output_dir / "native_audio",
+                ffmpeg_bin=self.settings.ffmpeg_bin,
+                observer=media_observation,
+            )
+            result.latencies["native_audio_extract"] = (time.monotonic() - extract_start) * 1000
+            if audio_path:
+                result.asset_metadata["native_audio_extracted"] = True
+        result.audio_path = audio_path
+        if not audio_path:
+            if native_audio_attempted:
+                result.status = "partial"
+                result.failure_reasons.append({
+                    "code": "native_audio_extract_failed",
+                    "stage": "audio",
+                    "error_type": "NativeAudioExtractionError",
+                })
+            else:
+                result.status = "not_requested"
+            return result
+
+        audio_start = time.monotonic()
+        try:
+            operator_id = str(options.get("operator_id") or "CMP_008")
+            audio_overrides = {
+                **resolved_selection.audio_config_overrides(),
+                "operator_id": operator_id,
+                "dataset_name": f"{operator_id}-{dataset_id or Path(prepared_source).stem}",
+            }
+            audio_decision, audio_output_dir, redacted_audio_path = run_audio_sidecar(
+                audio_path,
+                self.output_dir / "audio_work",
+                config_overrides=audio_overrides,
+            )
+            result.decision = audio_decision
+            result.output_dir = audio_output_dir
+            result.provider_versions["audio_pipeline"] = "AudioTextApiBridge"
+            result.asset_metadata["audio_output_dir"] = str(audio_output_dir.resolve())
+            if redacted_audio_path:
+                result.asset_metadata["redacted_audio_path"] = redacted_audio_path
+            result.render_audio_path = _choose_audio_for_render(audio_path, redacted_audio_path, audio_decision)
+        except Exception as audio_exc:
+            result.failure_reasons.append({
+                "code": "audio_sidecar_failed",
+                "stage": "audio",
+                "error_type": type(audio_exc).__name__,
+            })
+            if self.settings.fail_on_audio_error:
+                result.status = "failed"
+                result.error = audio_exc
+            else:
+                logger.exception("Audio sidecar processing failed for %s", audio_path)
+                result.asset_metadata["audio_error"] = "sidecar_processing_failed"
+                result.status = "partial"
+        else:
+            result.status = "completed"
+        result.latencies["audio_pipeline"] = (time.monotonic() - audio_start) * 1000
+        return result
+
+    def _run_clip_branch(
+        self,
+        frames: list[Any],
+        clip_windows: list[Any],
+        options: dict[str, object],
+        asset_id: str,
+        resolved_selection: Any,
+    ) -> tuple[list[Any], list[dict[str, Any]], float]:
+        clip_start = time.monotonic()
+        clip_risks, clip_moderation_audits = moderate_clip_windows(
+            frames,
+            clip_windows,
+            ClipModerationConfig(
+                base_url=str(options.get("clip_moderation_base_url") or self.settings.clip_moderation_base_url),
+                endpoint=str(options.get("clip_moderation_endpoint") or self.settings.clip_moderation_endpoint),
+                timeout_seconds=int(options.get("clip_moderation_timeout_seconds", self.settings.clip_moderation_timeout_seconds)),
+                max_frames=int(options.get("clip_moderation_max_frames", self.settings.clip_moderation_max_frames)),
+                max_workers=int(options.get("clip_moderation_max_workers", self.settings.clip_moderation_max_workers)),
+                confidence_threshold=float(options.get("clip_moderation_confidence_threshold", self.settings.clip_moderation_confidence_threshold)),
+                fail_on_error=bool(options.get("clip_moderation_fail_on_error", self.settings.clip_moderation_fail_on_error)),
+            ),
+            asset_id=asset_id,
+            operator_selection=resolved_selection,
+        )
+        return clip_risks, clip_moderation_audits, (time.monotonic() - clip_start) * 1000
 
     def _set_status(self, job: VideoJob, status: VideoJobStatus) -> None:
         job.status = status
@@ -616,6 +677,39 @@ class VideoCompliancePipeline:
                 offload_state_to_cpu=bool(options.get("sam3_video_tracker_offload_state_to_cpu", self.settings.sam3_video_tracker_offload_state_to_cpu)),
             ),
         )
+
+
+@dataclass
+class _AudioBranchResult:
+    status: str = "not_requested"
+    audio_path: str | None = None
+    decision: AudioDecision | None = None
+    output_dir: Path | None = None
+    render_audio_path: str | None = None
+    latencies: dict[str, float] = field(default_factory=dict)
+    asset_metadata: dict[str, object] = field(default_factory=dict)
+    provider_versions: dict[str, str] = field(default_factory=dict)
+    failure_reasons: list[dict[str, str]] = field(default_factory=list)
+    error: Exception | None = None
+
+
+class _Branch:
+    """A pipeline branch run in the background pool, or lazily inline when pool is None (serial mode)."""
+
+    def __init__(self, pool: ThreadPoolExecutor | None, fn: Callable[..., Any], *args: Any) -> None:
+        self._fn = fn
+        self._args = args
+        self._future: Future[Any] | None = pool.submit(fn, *args) if pool is not None else None
+
+    @property
+    def pending(self) -> bool:
+        return self._future is None or not self._future.done()
+
+    def result(self) -> Any:
+        if self._future is None:
+            return self._fn(*self._args)
+        return self._future.result()
+
 
 
 def _choose_audio_for_render(original_audio_path: str, redacted_audio_path: str | None, audio_decision: AudioDecision | None) -> str | None:
