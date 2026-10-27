@@ -5,12 +5,14 @@ import logging
 import threading
 import time
 import uuid
+from collections import OrderedDict
 from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
+from starlette.concurrency import run_in_threadpool
 
 app = FastAPI(title="SAM3 API", version="0.1.0")
 logger = logging.getLogger("sam3_api")
@@ -21,11 +23,19 @@ SAM3_CONFIDENCE = float(os.getenv("SAM3_CONFIDENCE", "0.35"))
 SAM3_USE_BF16_AUTOCAST = os.getenv("SAM3_USE_BF16_AUTOCAST", "1").strip().lower() not in {"0", "false", "no"}
 SAM3_VIDEO_COMPILE = os.getenv("SAM3_VIDEO_COMPILE", "0").strip().lower() in {"1", "true", "yes"}
 SAM3_VIDEO_OFFLOAD_TO_CPU = os.getenv("SAM3_VIDEO_OFFLOAD_TO_CPU", "0").strip().lower() in {"1", "true", "yes"}
+# 同一张图在一次图片任务中会被 detect / point-detect / refine 反复调用；缓存 set_image 的骨干输出，0 表示关闭。
+SAM3_IMAGE_STATE_CACHE_SIZE = max(0, int(os.getenv("SAM3_IMAGE_STATE_CACHE_SIZE", "4")))
 
 _runtime: dict[str, Any] | None = None
 _runtime_lock = threading.Lock()
 _video_runtime: dict[str, Any] | None = None
 _video_runtime_lock = threading.Lock()
+# Sam3Processor 的 confidence_threshold 是实例级可变状态，图片推理必须串行；
+# 视频模型是独立实例，单独加锁，使图片与视频请求互不阻塞。
+_image_inference_lock = threading.Lock()
+_video_inference_lock = threading.Lock()
+_image_state_cache: OrderedDict[tuple[str, int, int], dict[str, Any]] = OrderedDict()
+_image_state_cache_stats = {"hits": 0, "misses": 0}
 
 
 class BBoxModel(BaseModel):
@@ -185,6 +195,40 @@ def _load_image(image_path: str) -> Any:
     from PIL import Image
 
     return Image.open(path).convert("RGB")
+
+
+def _image_cache_key(image_path: str) -> tuple[str, int, int]:
+    path = Path(image_path).resolve()
+    stat = path.stat()
+    return str(path), int(stat.st_mtime_ns), int(stat.st_size)
+
+
+def _fresh_state(cached: dict[str, Any]) -> dict[str, Any]:
+    # 提示与结果键会被 set_text_prompt / reset_all_prompts 原地增删；复制两层字典，骨干张量只读共享。
+    state = dict(cached)
+    state["backbone_out"] = dict(cached["backbone_out"])
+    return state
+
+
+def _image_state(processor: Any, image_path: str) -> tuple[Any, dict[str, Any]]:
+    """Return (image, state) for image_path; caller must hold _image_inference_lock."""
+    image = _load_image(image_path)
+    if SAM3_IMAGE_STATE_CACHE_SIZE <= 0:
+        with _inference_context():
+            return image, processor.set_image(image)
+    key = _image_cache_key(image_path)
+    cached = _image_state_cache.get(key)
+    if cached is not None:
+        _image_state_cache.move_to_end(key)
+        _image_state_cache_stats["hits"] += 1
+        return image, _fresh_state(cached)
+    _image_state_cache_stats["misses"] += 1
+    with _inference_context():
+        state = processor.set_image(image)
+    _image_state_cache[key] = _fresh_state(state)
+    while len(_image_state_cache) > SAM3_IMAGE_STATE_CACHE_SIZE:
+        _image_state_cache.popitem(last=False)
+    return image, state
 
 
 def _inference_context() -> Any:
@@ -664,6 +708,11 @@ async def ready() -> dict[str, Any]:
         "model_dir": str(SAM3_MODEL_DIR),
         "checkpoint": str(_resolve_checkpoint() or ""),
         "device": SAM3_DEVICE,
+        "image_state_cache": {
+            "size": len(_image_state_cache),
+            "capacity": SAM3_IMAGE_STATE_CACHE_SIZE,
+            **_image_state_cache_stats,
+        },
     }
 
 
@@ -671,7 +720,7 @@ async def ready() -> dict[str, Any]:
 async def warmup() -> dict[str, Any]:
     started = time.monotonic()
     try:
-        runtime = _get_runtime()
+        runtime = await run_in_threadpool(_get_runtime)
     except Exception as exc:
         raise HTTPException(status_code=503, detail=f"{type(exc).__name__}: {exc}")
     return {
@@ -685,15 +734,23 @@ async def warmup() -> dict[str, Any]:
 
 @app.post("/v1/sam3/detect")
 async def detect(request: DetectRequest) -> dict[str, Any]:
+    # 推理放到线程池，避免同步 GPU 计算阻塞事件循环（health/ready 及其它请求排队）。
+    return await run_in_threadpool(_detect_sync, request)
+
+
+def _detect_sync(request: DetectRequest) -> dict[str, Any]:
+    with _image_inference_lock:
+        return _detect_locked(request)
+
+
+def _detect_locked(request: DetectRequest) -> dict[str, Any]:
     started = time.monotonic()
     if not request.prompts:
         return {"model": "sam3", "detections": [], "metadata": {"reason": "no_prompts"}}
     try:
         runtime = _get_runtime()
-        image = _load_image(request.image_path)
         processor = runtime["processor"]
-        with _inference_context():
-            state = processor.set_image(image)
+        _, state = _image_state(processor, request.image_path)
         detections: list[dict[str, Any]] = []
         for prompt in request.prompts:
             threshold = SAM3_CONFIDENCE if prompt.threshold is None else float(prompt.threshold)
@@ -744,16 +801,23 @@ async def detect(request: DetectRequest) -> dict[str, Any]:
 
 @app.post("/v1/sam3/point-detect")
 async def point_detect(request: PointDetectRequest) -> dict[str, Any]:
+    return await run_in_threadpool(_point_detect_sync, request)
+
+
+def _point_detect_sync(request: PointDetectRequest) -> dict[str, Any]:
+    with _image_inference_lock:
+        return _point_detect_locked(request)
+
+
+def _point_detect_locked(request: PointDetectRequest) -> dict[str, Any]:
     started = time.monotonic()
     if not request.point_prompts:
         return {"model": "sam3", "detections": [], "metadata": {"reason": "no_point_prompts"}}
     try:
         runtime = _get_runtime()
-        image = _load_image(request.image_path)
-        width, height = image.size
         processor = runtime["processor"]
-        with _inference_context():
-            state = processor.set_image(image)
+        image, state = _image_state(processor, request.image_path)
+        width, height = image.size
         detections: list[dict[str, Any]] = []
         grouped_prompts: dict[tuple[str, str, float], list[PointPromptModel]] = {}
         for prompt in request.point_prompts:
@@ -834,6 +898,15 @@ async def point_detect(request: PointDetectRequest) -> dict[str, Any]:
 
 @app.post("/v1/sam3/video-track")
 async def video_track(request: VideoTrackRequest) -> dict[str, Any]:
+    return await run_in_threadpool(_video_track_sync, request)
+
+
+def _video_track_sync(request: VideoTrackRequest) -> dict[str, Any]:
+    with _video_inference_lock:
+        return _video_track_locked(request)
+
+
+def _video_track_locked(request: VideoTrackRequest) -> dict[str, Any]:
     started = time.monotonic()
     if not request.frames:
         return {"model": "sam3_video", "tracks": [], "metadata": {"reason": "no_frames"}}
@@ -966,14 +1039,21 @@ async def video_track(request: VideoTrackRequest) -> dict[str, Any]:
 
 @app.post("/v1/sam3/refine")
 async def refine(request: RefineRequest) -> dict[str, Any]:
+    return await run_in_threadpool(_refine_sync, request)
+
+
+def _refine_sync(request: RefineRequest) -> dict[str, Any]:
+    with _image_inference_lock:
+        return _refine_locked(request)
+
+
+def _refine_locked(request: RefineRequest) -> dict[str, Any]:
     started = time.monotonic()
     try:
         runtime = _get_runtime()
-        image = _load_image(request.image_path)
-        width, height = image.size
         processor = runtime["processor"]
-        with _inference_context():
-            state = processor.set_image(image)
+        image, state = _image_state(processor, request.image_path)
+        width, height = image.size
         threshold = SAM3_CONFIDENCE if request.threshold is None else float(request.threshold)
         processor.set_confidence_threshold(threshold, state=state)
         refined: list[dict[str, Any]] = []

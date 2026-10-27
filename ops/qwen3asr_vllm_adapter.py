@@ -6,12 +6,13 @@ from typing import Any
 
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
+from starlette.concurrency import run_in_threadpool
 
 app = FastAPI(title="Qwen3-ASR vLLM Adapter")
 
 MODEL_PATH = os.getenv("QWEN3ASR_MODEL", "/data/kw/compliance-checker/models/Qwen/Qwen3-ASR-0.6B")
 GPU_MEMORY_UTILIZATION = float(os.getenv("QWEN3ASR_GPU_MEMORY_UTILIZATION", "0.08"))
-MAX_INFERENCE_BATCH_SIZE = int(os.getenv("QWEN3ASR_MAX_INFERENCE_BATCH_SIZE", "1"))
+MAX_INFERENCE_BATCH_SIZE = int(os.getenv("QWEN3ASR_MAX_INFERENCE_BATCH_SIZE", "8"))
 MAX_NEW_TOKENS = int(os.getenv("QWEN3ASR_MAX_NEW_TOKENS", "2048"))
 MAX_MODEL_LEN = int(os.getenv("QWEN3ASR_MAX_MODEL_LEN", "4096"))
 MAX_NUM_BATCHED_TOKENS = int(os.getenv("QWEN3ASR_MAX_NUM_BATCHED_TOKENS", "2048"))
@@ -21,9 +22,13 @@ ENABLE_PREFIX_CACHING = os.getenv("QWEN3ASR_ENABLE_PREFIX_CACHING", "false").low
 DEVICE = os.getenv("QWEN3ASR_DEVICE", "cuda")
 FORCED_ALIGNER = os.getenv("QWEN3ASR_FORCED_ALIGNER", "").strip() or None
 RETURN_TIME_STAMPS = os.getenv("QWEN3ASR_RETURN_TIME_STAMPS", "false").lower() in {"1", "true", "yes"}
+# 无强制对齐时，按低能量边界把音频切成约 N 秒的分段并批量转写，得到分段级时间戳；0 表示整段转写。
+SEGMENT_SECONDS = max(0.0, float(os.getenv("QWEN3ASR_SEGMENT_SECONDS", "20")))
 
 _model = None
 _lock = Lock()
+# vLLM 离线引擎的 generate 不是线程安全的，转写请求在线程池中串行执行。
+_infer_lock = Lock()
 
 
 class TranscribeRequest(BaseModel):
@@ -82,6 +87,7 @@ async def health() -> dict[str, Any]:
         "enable_prefix_caching": ENABLE_PREFIX_CACHING,
         "forced_aligner": FORCED_ALIGNER,
         "return_time_stamps": RETURN_TIME_STAMPS,
+        "segment_seconds": SEGMENT_SECONDS,
     }
 
 
@@ -156,11 +162,68 @@ def _segment_metadata(timestamp_granularity: str) -> dict[str, Any]:
     }
 
 
+def _split_audio(audio_path: str, segment_seconds: float) -> list[tuple[Any, float, float]]:
+    """Return [(wav, start_sec, end_sec)] chunks split at low-energy boundaries."""
+    from qwen_asr.inference.utils import SAMPLE_RATE, normalize_audio_input, split_audio_into_chunks
+
+    wav = normalize_audio_input(audio_path)
+    total_sec = len(wav) / float(SAMPLE_RATE)
+    parts = split_audio_into_chunks(
+        wav=wav,
+        sr=SAMPLE_RATE,
+        max_chunk_sec=segment_seconds,
+        search_expand_sec=min(5.0, segment_seconds / 4.0),
+    )
+    chunks: list[tuple[Any, float, float]] = []
+    for index, (chunk, offset) in enumerate(parts):
+        end = parts[index + 1][1] if index + 1 < len(parts) else total_sec
+        chunks.append((chunk, float(offset), float(end)))
+    return chunks
+
+
+def _chunked_segments(model: Any, request: TranscribeRequest) -> list[dict[str, Any]]:
+    from qwen_asr.inference.utils import SAMPLE_RATE
+
+    chunks = _split_audio(request.audio_path, SEGMENT_SECONDS)
+    results = model.transcribe(audio=[(chunk, SAMPLE_RATE) for chunk, _, _ in chunks])
+    segments = []
+    for (_, start_time, end_time), result in zip(chunks, results or []):
+        text = str(getattr(result, "text", "") or "").strip()
+        if not text:
+            continue
+        segments.append(
+            {
+                "source_id": request.source_id,
+                "start_time": round(start_time, 3),
+                "end_time": round(end_time, 3),
+                "text": text,
+                "confidence": 0.9,
+                "engine_name": "qwen3-asr-vllm",
+                "language": str(getattr(result, "language", "") or ""),
+                "metadata": {**_segment_metadata("chunk"), "segment_seconds": SEGMENT_SECONDS},
+            }
+        )
+    return segments
+
+
 @app.post("/transcribe")
 async def transcribe(request: TranscribeRequest) -> dict[str, Any]:
+    # 同步 GPU 推理放进线程池，避免阻塞事件循环（/health 等请求在转写期间仍可响应）。
+    return await run_in_threadpool(_transcribe_sync, request)
+
+
+def _transcribe_sync(request: TranscribeRequest) -> dict[str, Any]:
     model = load_model()
     use_time_stamps = bool(RETURN_TIME_STAMPS and FORCED_ALIGNER)
-    results = model.transcribe(audio=request.audio_path, return_time_stamps=use_time_stamps)
+    with _infer_lock:
+        if SEGMENT_SECONDS > 0 and not use_time_stamps:
+            return {
+                "provider": "qwen_asr",
+                "model": MODEL_PATH,
+                "backend": "vllm",
+                "segments": _chunked_segments(model, request),
+            }
+        results = model.transcribe(audio=request.audio_path, return_time_stamps=use_time_stamps)
 
     segments = []
     if results:
