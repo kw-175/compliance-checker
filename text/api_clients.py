@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import threading
 from dataclasses import dataclass
 from typing import Any
 
@@ -138,6 +139,45 @@ def resolve_provider_config(settings: Settings) -> ProviderConfig:
     )
 
 
+# 不接受 chat_template_kwargs 的端点（例如参数校验严格的网关）；首次被拒后记住，后续请求不再携带。
+_THINKING_KWARGS_UNSUPPORTED: set[str] = set()
+_THINKING_KWARGS_LOCK = threading.Lock()
+
+
+def with_thinking_disabled(payload: dict[str, Any], provider: ProviderConfig, settings: Settings, url: str) -> dict[str, Any]:
+    """Add Qwen3.x `enable_thinking: false` for the local model unless disabled or known unsupported."""
+    if provider.mode != "local_model" or not bool(getattr(settings, "local_compliance_disable_thinking", True)):
+        return payload
+    with _THINKING_KWARGS_LOCK:
+        if url in _THINKING_KWARGS_UNSUPPORTED:
+            return payload
+    template_kwargs = dict(payload.get("chat_template_kwargs") or {})
+    template_kwargs.setdefault("enable_thinking", False)
+    return {**payload, "chat_template_kwargs": template_kwargs}
+
+
+def post_chat_completion(
+    url: str,
+    *,
+    headers: dict[str, str],
+    payload: dict[str, Any],
+    timeout: float,
+    provider: ProviderConfig,
+    settings: Settings,
+) -> httpx.Response:
+    """POST a chat completion; if the endpoint rejects chat_template_kwargs, retry once without it."""
+    request_payload = with_thinking_disabled(payload, provider, settings, url)
+    response = httpx.post(url, headers=headers, json=request_payload, timeout=timeout)
+    if getattr(response, "status_code", 200) in {400, 422} and "chat_template_kwargs" in request_payload and "chat_template_kwargs" not in payload:
+        retry = httpx.post(url, headers=headers, json=payload, timeout=timeout)
+        if getattr(retry, "status_code", 200) < 400:
+            with _THINKING_KWARGS_LOCK:
+                _THINKING_KWARGS_UNSUPPORTED.add(url)
+            logger.warning("Endpoint %s rejected chat_template_kwargs; sending requests without it", url)
+        return retry
+    return response
+
+
 class OpenAICompatibleComplianceClient:
     def __init__(self, settings: Settings | None = None):
         self.settings = settings or get_settings()
@@ -175,11 +215,13 @@ class OpenAICompatibleComplianceClient:
             "response_format": {"type": "json_object"},
         }
 
-        response = httpx.post(
+        response = post_chat_completion(
             url,
             headers=headers,
-            json=request_body,
+            payload=request_body,
             timeout=self.provider.timeout_seconds,
+            provider=self.provider,
+            settings=self.settings,
         )
         response.raise_for_status()
         envelope = response.json()

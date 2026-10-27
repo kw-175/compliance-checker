@@ -5,7 +5,6 @@ import threading
 from dataclasses import dataclass
 from typing import Any
 
-import httpx
 
 from picture.domain.enums import FindingType
 from picture.domain.models import PictureFinding
@@ -281,7 +280,17 @@ class QwenSAM3FusionVisionDetector(VisionDetector):
                 "max_tokens": min(int(provider.max_tokens), self._qwen_max_tokens),
                 "response_format": {"type": "json_object"},
             }
-            response = httpx.post(url, headers=headers, json=payload, timeout=self._qwen_timeout_seconds)
+            from text.api_clients import post_chat_completion
+            from text.config.settings import get_settings as get_text_settings
+
+            response = post_chat_completion(
+                url,
+                headers=headers,
+                payload=payload,
+                timeout=self._qwen_timeout_seconds,
+                provider=provider,
+                settings=get_text_settings(),
+            )
             response.raise_for_status()
             content = response.json()["choices"][0]["message"]["content"]
             objects = _parse_semantic_objects(_extract_json(content), set(targets))

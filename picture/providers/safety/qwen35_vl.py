@@ -10,7 +10,6 @@ import threading
 from pathlib import Path
 from typing import Any
 
-import httpx
 
 from picture.domain.enums import SafetyCategory
 from picture.domain.exceptions import ProviderNotAvailableError
@@ -258,7 +257,17 @@ class Qwen35VLSafetyModerator(SafetyModerator):
         )
 
     def _request_content(self, url: str, headers: dict[str, str], payload: dict[str, Any]) -> str:
-        response = httpx.post(url, headers=headers, json=payload, timeout=self._timeout_seconds)
+        from text.api_clients import post_chat_completion
+        from text.config.settings import get_settings as get_text_settings
+
+        response = post_chat_completion(
+            url,
+            headers=headers,
+            payload=payload,
+            timeout=self._timeout_seconds,
+            provider=self._get_provider(),
+            settings=get_text_settings(),
+        )
         response.raise_for_status()
         return str(response.json()["choices"][0]["message"]["content"])
 

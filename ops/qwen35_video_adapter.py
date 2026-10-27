@@ -20,6 +20,9 @@ MODEL = os.getenv("QWEN35_VIDEO_MODEL", "Qwen3.5-9B")
 TIMEOUT_SECONDS = int(os.getenv("QWEN35_VIDEO_TIMEOUT_SECONDS", "180"))
 MAX_TOKENS = int(os.getenv("QWEN35_VIDEO_MAX_TOKENS", "1536"))
 MAX_FRAMES = int(os.getenv("QWEN35_VIDEO_MAX_FRAMES", "4"))
+# 片段审核只需要 JSON：默认关闭 Qwen3.x 思考；后端拒绝 chat_template_kwargs 时自动去掉该字段重试并记住。
+DISABLE_THINKING = os.getenv("QWEN35_VIDEO_DISABLE_THINKING", "true").strip().lower() in {"1", "true", "yes"}
+_thinking_kwargs_supported = True
 
 SYSTEM_PROMPT = """你是严格的视频内容安全审核器。
 你会收到按时间顺序排列的短视频关键帧和结构化任务说明。
@@ -101,6 +104,23 @@ def build_chat_payload(request_payload: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+async def _post_chat(client: Any, headers: dict[str, str], chat_payload: dict[str, Any]) -> Any:
+    global _thinking_kwargs_supported
+    if not (DISABLE_THINKING and _thinking_kwargs_supported):
+        return await client.post(VLLM_URL, headers=headers, json=chat_payload)
+    response = await client.post(
+        VLLM_URL,
+        headers=headers,
+        json={**chat_payload, "chat_template_kwargs": {"enable_thinking": False}},
+    )
+    if getattr(response, "status_code", 200) in {400, 422}:
+        retry = await client.post(VLLM_URL, headers=headers, json=chat_payload)
+        if getattr(retry, "status_code", 200) < 400:
+            _thinking_kwargs_supported = False
+        return retry
+    return response
+
+
 @app.get("/health")
 async def health() -> dict[str, Any]:
     return {
@@ -124,7 +144,7 @@ async def action_recognition(request_payload: dict[str, Any]) -> dict[str, Any]:
         headers["Authorization"] = f"Bearer {API_KEY}"
     try:
         async with httpx.AsyncClient(timeout=TIMEOUT_SECONDS) as client:
-            response = await client.post(VLLM_URL, headers=headers, json=chat_payload)
+            response = await _post_chat(client, headers, chat_payload)
         response.raise_for_status()
         data = response.json()
         raw_output = data["choices"][0]["message"]["content"]
