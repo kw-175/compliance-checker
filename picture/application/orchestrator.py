@@ -209,43 +209,58 @@ class PictureComplianceOrchestrator:
     def _execute_unified_chain(self, job: PictureJob, image_path: str, work_dir: Path) -> None:
         self._update_status(job, JobStatus.DETECTING)
 
-        ocr_required, ocr_skip_reason = self._should_run_ocr(job)
-        ocr_result = None
-        if ocr_required:
-            self._mark_current_step(job, "ocr", self._ocr.name)
-            start = time.monotonic()
-            ocr_result = run_ocr_layout(
-                self._ocr,
-                image_path,
-                use_ocr_for_image_block=(
-                    bool(job.options.get("ocr_image_block"))
-                    if job.options.get("ocr_image_block") is not None
-                    else None
-                ),
-            )
-            ocr_result.metadata = {
-                **dict(ocr_result.metadata or {}),
-                "image_width": job.precheck.get("image_width", 0),
-                "image_height": job.precheck.get("image_height", 0),
-            }
-            job.step_latencies["ocr_layout"] = (time.monotonic() - start) * 1000
-            job.provider_versions["ocr"] = self._ocr.name
-            ocr_signals = self._ocr_signals(ocr_result)
-            job.precheck.update(ocr_signals)
-            self._record_step_audit(job, "ocr", True, "", ocr_signals)
-            job.ocr_result = ocr_result
-        else:
-            job.precheck.update({"ocr_executed": False, "ocr_skip_reason": ocr_skip_reason})
-            self._record_step_audit(job, "ocr", False, ocr_skip_reason, job.precheck)
+        # 视觉内容安全与视觉敏感对象检测只依赖原图和任务选项，不依赖 OCR：
+        # 先提交到线程池与 OCR 并行，只有文本合规步骤需要等待 OCR 结果。
+        futures: dict[str, Any] = {}
+        pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="picture-detect")
+        run_visual_safety = self._should_run_visual_safety(job)
+        run_vision_detect = self._should_run_visual_sensitive_objects(job)
+        if run_visual_safety:
+            futures["visual_safety"] = pool.submit(self._run_visual_safety_step, job, image_path)
+        if run_vision_detect:
+            futures["vision_detect"] = pool.submit(self._run_vision_detection_step, job, image_path)
+        try:
+            ocr_required, ocr_skip_reason = self._should_run_ocr(job)
+            ocr_result = None
+            if ocr_required:
+                self._mark_current_step(job, "ocr", self._ocr.name)
+                start = time.monotonic()
+                ocr_result = run_ocr_layout(
+                    self._ocr,
+                    image_path,
+                    use_ocr_for_image_block=(
+                        bool(job.options.get("ocr_image_block"))
+                        if job.options.get("ocr_image_block") is not None
+                        else None
+                    ),
+                )
+                ocr_result.metadata = {
+                    **dict(ocr_result.metadata or {}),
+                    "image_width": job.precheck.get("image_width", 0),
+                    "image_height": job.precheck.get("image_height", 0),
+                }
+                job.step_latencies["ocr_layout"] = (time.monotonic() - start) * 1000
+                job.provider_versions["ocr"] = self._ocr.name
+                ocr_signals = self._ocr_signals(ocr_result)
+                job.precheck.update(ocr_signals)
+                self._record_step_audit(job, "ocr", True, "", ocr_signals)
+                job.ocr_result = ocr_result
+            else:
+                job.precheck.update({"ocr_executed": False, "ocr_skip_reason": ocr_skip_reason})
+                self._record_step_audit(job, "ocr", False, ocr_skip_reason, job.precheck)
 
-        text_gate_passed, text_gate_reason, text_gate_signals = self._text_gate(job, ocr_result)
-        self._record_step_audit(
-            job,
-            "text_compliance_gate",
-            text_gate_passed,
-            text_gate_reason,
-            text_gate_signals,
-        )
+            text_gate_passed, text_gate_reason, text_gate_signals = self._text_gate(job, ocr_result)
+            self._record_step_audit(
+                job,
+                "text_compliance_gate",
+                text_gate_passed,
+                text_gate_reason,
+                text_gate_signals,
+            )
+        except BaseException:
+            # OCR 或文本闸门失败时不等待仍在运行的视觉步骤，尽快把异常交给 execute() 处理。
+            pool.shutdown(wait=False, cancel_futures=True)
+            raise
 
         pii_findings: list[PictureFinding] = []
         text_content_findings: list[PictureFinding] = []
@@ -254,9 +269,8 @@ class PictureComplianceOrchestrator:
         safety_findings: list[PictureFinding] = []
         vision_findings: list[PictureFinding] = []
         ocr_quality_findings: list[PictureFinding] = []
-        futures: dict[str, Any] = {}
         self._mark_current_step(job, "parallel_detection")
-        with ThreadPoolExecutor(max_workers=3) as pool:
+        with pool:
             if text_pipeline_enabled and text_gate_passed and ocr_result is not None and (
                 self._should_run_text_privacy(job) or self._should_run_text_content(job)
             ):
@@ -278,9 +292,7 @@ class PictureComplianceOrchestrator:
                 futures["text_pii"] = pool.submit(self._run_local_text_pii_step, job, ocr_result)
             if (not text_pipeline_enabled) and self._should_run_text_content(job) and text_gate_passed and ocr_result is not None:
                 futures["text_content"] = pool.submit(self._run_local_text_content_step, job, ocr_result)
-            if self._should_run_visual_safety(job):
-                futures["visual_safety"] = pool.submit(self._run_visual_safety_step, job, image_path)
-            else:
+            if not run_visual_safety:
                 self._record_step_audit(
                     job,
                     "visual_content_safety",
@@ -288,9 +300,7 @@ class PictureComplianceOrchestrator:
                     "用户关闭视觉内容安全或当前流程不要求视觉内容安全检测。",
                     {},
                 )
-            if self._should_run_visual_sensitive_objects(job):
-                futures["vision_detect"] = pool.submit(self._run_vision_detection_step, job, image_path)
-            else:
+            if not run_vision_detect:
                 self._record_step_audit(
                     job,
                     "visual_sensitive_object_detection",

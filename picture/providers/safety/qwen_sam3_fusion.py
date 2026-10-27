@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import os
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -8,6 +11,9 @@ from picture.domain.models import BBox, PictureModerationResult, RegionMask
 from picture.providers.base import SafetyModerator
 from picture.providers.safety.qwen35_vl import Qwen35VLSafetyModerator
 from picture.providers.vision.sam3_api import SAM3APIVisionDetector
+
+
+_VIOLATION_LOCALIZATION_WORKERS = max(1, int(os.getenv("PICTURE_VIOLATION_LOCALIZATION_WORKERS", "3")))
 
 
 SAFETY_SAM3_PROMPTS: dict[str, tuple[str, ...]] = {
@@ -287,81 +293,114 @@ def _run_violation_localization(
     violations: list[dict[str, Any]],
     default_threshold: float,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    width, height = _image_size(image_path)
+    if not violations:
+        return [], [], []
+
+    def _localize(raw_violation: dict[str, Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+        return _localize_violation(sam3, qwen, image_path, raw_violation, default_threshold, width, height)
+
+    # 各违规项之间互不依赖：并行执行，使一个违规项的 Qwen 局部复核与另一个的 SAM3 定位重叠。
+    # 结果按原违规项顺序拼接，保证输出与串行实现一致。
+    workers = max(1, min(len(violations), _VIOLATION_LOCALIZATION_WORKERS))
+    if workers == 1:
+        per_violation = [_localize(item) for item in violations]
+    else:
+        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="violation-localize") as pool:
+            per_violation = list(pool.map(_localize, violations))
     selected: list[dict[str, Any]] = []
     rejected: list[dict[str, Any]] = []
     reviewed: list[dict[str, Any]] = []
-    width, height = _image_size(image_path)
-    for raw_violation in violations:
-        violation = _normalize_violation_geometry(raw_violation, width, height)
-        category = str(violation.get("category") or "").lower()
-        prompt = _canonical_safety_prompt(
-            category,
-            str(violation.get("sam_prompt_text") or violation.get("entity_label_en") or violation.get("entity_label_zh") or ""),
+    for item_selected, item_rejected, item_reviewed in per_violation:
+        selected.extend(item_selected)
+        rejected.extend(item_rejected)
+        reviewed.extend(item_reviewed)
+    return selected, rejected, reviewed
+
+
+def _localize_violation(
+    sam3: SAM3APIVisionDetector,
+    qwen: Qwen35VLSafetyModerator,
+    image_path: str,
+    raw_violation: dict[str, Any],
+    default_threshold: float,
+    width: int,
+    height: int,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    """Localize one violation; returns (selected, rejected, reviewed) for that violation."""
+    selected: list[dict[str, Any]] = []
+    rejected: list[dict[str, Any]] = []
+    reviewed: list[dict[str, Any]] = []
+    violation = _normalize_violation_geometry(raw_violation, width, height)
+    category = str(violation.get("category") or "").lower()
+    prompt = _canonical_safety_prompt(
+        category,
+        str(violation.get("sam_prompt_text") or violation.get("entity_label_en") or violation.get("entity_label_zh") or ""),
+    )
+    if not prompt:
+        rejected.append({**violation, "rejection_reason": "missing_specific_prompt"})
+        reviewed.append({**violation, "localization_status": "unlocalized", "review_required": True})
+        return selected, rejected, reviewed
+    threshold = _safety_thresholds([category], default_threshold).get(category, default_threshold)
+    candidates: list[dict[str, Any]] = []
+    for attempt in _sam3_localization_attempts(sam3, image_path, violation, prompt, threshold, category, width, height):
+        attempt_candidates, candidate_rejected = _select_violation_candidates(
+            attempt["findings"],
+            violation,
+            image_path,
+            require_center_proximity=attempt["require_center_proximity"],
         )
-        if not prompt:
-            rejected.append({**violation, "rejection_reason": "missing_specific_prompt"})
+        for item in attempt_candidates:
+            item["localization_attempt"] = attempt["name"]
+        rejected.extend({**item, "localization_attempt": attempt["name"]} for item in candidate_rejected)
+        candidates.extend(attempt_candidates)
+        if candidates:
+            break
+    if not candidates:
+        coarse = _coarse_evidence_from_violation(violation, width, height)
+        if coarse is None:
             reviewed.append({**violation, "localization_status": "unlocalized", "review_required": True})
+            return selected, rejected, reviewed
+        coarse["localization_status"] = "coarse_localization_from_qwen_rough_bbox"
+        coarse["review_required"] = True
+        selected.append(coarse)
+        reviewed.append({**violation, "localization_status": coarse["localization_status"], "review_required": True, "bbox": coarse.get("bbox")})
+        return selected, rejected, reviewed
+    accepted = None
+    for evidence in candidates[:3]:
+        verified = _review_and_refine_candidate(sam3, qwen, image_path, evidence, violation, width, height)
+        if verified is None:
+            rejected.append({**evidence, "rejection_reason": "qwen_local_review_rejected", "localization_status": "rejected_unreliable"})
             continue
-        threshold = _safety_thresholds([category], default_threshold).get(category, default_threshold)
-        candidates: list[dict[str, Any]] = []
-        for attempt in _sam3_localization_attempts(sam3, image_path, violation, prompt, threshold, category, width, height):
-            attempt_candidates, candidate_rejected = _select_violation_candidates(
-                attempt["findings"],
-                violation,
-                image_path,
-                require_center_proximity=attempt["require_center_proximity"],
-            )
-            for item in attempt_candidates:
-                item["localization_attempt"] = attempt["name"]
-            rejected.extend({**item, "localization_attempt": attempt["name"]} for item in candidate_rejected)
-            candidates.extend(attempt_candidates)
-            if candidates:
-                break
-        if not candidates:
-            coarse = _coarse_evidence_from_violation(violation, width, height)
-            if coarse is None:
-                reviewed.append({**violation, "localization_status": "unlocalized", "review_required": True})
-                continue
-            coarse["localization_status"] = "coarse_localization_from_qwen_rough_bbox"
+        evidence = verified
+        review = dict(evidence.get("local_review") or {})
+        evidence.update(
+            {
+                "entity_label_en": str(review.get("entity_label_en") or violation.get("entity_label_en") or prompt),
+                "entity_label_zh": str(review.get("entity_label_zh") or violation.get("entity_label_zh") or ""),
+                "boundary_status": str(review.get("boundary_status") or "uncertain"),
+                "localization_status": "localized_by_qwen_point_sam3_refined_mask_verified" if evidence.get("mask_path") else "localized_by_qwen_point_sam3_verified",
+                "review_required": str(review.get("boundary_status") or "") != "complete",
+                "source": "qwen_point_sam3_local_review",
+            }
+        )
+        if evidence.get("global_target_coverage") == "partial":
+            evidence["boundary_status"] = "truncated"
+            evidence["review_required"] = True
+        accepted = evidence
+        break
+    if accepted is None:
+        coarse = _coarse_evidence_from_violation(violation, width, height)
+        if coarse is not None:
+            coarse["localization_status"] = "coarse_localization_after_sam3_rejections"
             coarse["review_required"] = True
             selected.append(coarse)
             reviewed.append({**violation, "localization_status": coarse["localization_status"], "review_required": True, "bbox": coarse.get("bbox")})
-            continue
-        accepted = None
-        for evidence in candidates[:3]:
-            verified = _review_and_refine_candidate(sam3, qwen, image_path, evidence, violation, width, height)
-            if verified is None:
-                rejected.append({**evidence, "rejection_reason": "qwen_local_review_rejected", "localization_status": "rejected_unreliable"})
-                continue
-            evidence = verified
-            review = dict(evidence.get("local_review") or {})
-            evidence.update(
-                {
-                    "entity_label_en": str(review.get("entity_label_en") or violation.get("entity_label_en") or prompt),
-                    "entity_label_zh": str(review.get("entity_label_zh") or violation.get("entity_label_zh") or ""),
-                    "boundary_status": str(review.get("boundary_status") or "uncertain"),
-                    "localization_status": "localized_by_qwen_point_sam3_refined_mask_verified" if evidence.get("mask_path") else "localized_by_qwen_point_sam3_verified",
-                    "review_required": str(review.get("boundary_status") or "") != "complete",
-                    "source": "qwen_point_sam3_local_review",
-                }
-            )
-            if evidence.get("global_target_coverage") == "partial":
-                evidence["boundary_status"] = "truncated"
-                evidence["review_required"] = True
-            accepted = evidence
-            break
-        if accepted is None:
-            coarse = _coarse_evidence_from_violation(violation, width, height)
-            if coarse is not None:
-                coarse["localization_status"] = "coarse_localization_after_sam3_rejections"
-                coarse["review_required"] = True
-                selected.append(coarse)
-                reviewed.append({**violation, "localization_status": coarse["localization_status"], "review_required": True, "bbox": coarse.get("bbox")})
-                continue
-            reviewed.append({**violation, "localization_status": "unlocalized", "review_required": True})
-            continue
-        selected.append(accepted)
-        reviewed.append({**violation, "localization_status": accepted["localization_status"], "review_required": bool(accepted.get("review_required", False)), "bbox": accepted.get("bbox")})
+            return selected, rejected, reviewed
+        reviewed.append({**violation, "localization_status": "unlocalized", "review_required": True})
+        return selected, rejected, reviewed
+    selected.append(accepted)
+    reviewed.append({**violation, "localization_status": accepted["localization_status"], "review_required": bool(accepted.get("review_required", False)), "bbox": accepted.get("bbox")})
     return selected, rejected, reviewed
 
 
@@ -1595,11 +1634,18 @@ def _crop_for_sam3_localization(
         crop_path = crop_dir / f"sam3_crop_{abs(hash((image_path, x, y, w, h))):x}.jpg"
         if not crop_path.exists():
             with Image.open(Path(image_path)) as image:
-                image.convert("RGB").crop((int(x1), int(y1), int(x2), int(y2))).save(crop_path, format="JPEG", quality=92)
+                _save_crop_atomically(image.convert("RGB").crop((int(x1), int(y1), int(x2), int(y2))), crop_path, quality=92)
         return {"crop_path": str(crop_path), "origin_x": x1, "origin_y": y1}
     except Exception as exc:
         logger.warning("SAM3 crop preparation failed: %s", exc)
         return None
+
+
+def _save_crop_atomically(image: Any, crop_path: Path, quality: int) -> None:
+    # 违规项并行定位时，相同 bbox 会映射到同一裁剪路径；先写临时文件再原子替换，避免读到半写入的图片。
+    tmp_path = crop_path.with_name(f".{crop_path.stem}.{os.getpid()}.{threading.get_ident()}.tmp.jpg")
+    image.save(tmp_path, format="JPEG", quality=quality)
+    os.replace(tmp_path, crop_path)
 
 
 def _translate_crop_findings(findings: list[Any], origin_x: float, origin_y: float) -> list[Any]:
@@ -1646,7 +1692,7 @@ def _crop_for_local_review(
         crop_dir.mkdir(parents=True, exist_ok=True)
         crop_path = crop_dir / f"safety_crop_{abs(hash((image_path, tuple(bbox)))):x}.jpg"
         with Image.open(Path(image_path)) as image:
-            image.convert("RGB").crop((int(x1), int(y1), int(x2), int(y2))).save(crop_path, format="JPEG", quality=90)
+            _save_crop_atomically(image.convert("RGB").crop((int(x1), int(y1), int(x2), int(y2))), crop_path, quality=90)
         return {"crop_path": str(crop_path), "crop_bbox": [x1, y1, x2 - x1, y2 - y1]}
     except Exception:
         return None
