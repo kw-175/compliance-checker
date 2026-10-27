@@ -255,11 +255,11 @@ class VideoCompliancePipeline:
             job.provider_versions.update(audio_result.provider_versions)
             failure_reasons.extend(audio_result.failure_reasons)
             branch_status["audio"] = audio_result.status
-            if audio_result.error is not None:
-                raise audio_result.error
             audio_path = audio_result.audio_path
             if audio_path:
                 job.asset.audio_uri = audio_path
+            if audio_result.error is not None:
+                raise audio_result.error
             audio_decision = audio_result.decision
             audio_output_dir = audio_result.output_dir
             render_audio_path = audio_result.render_audio_path

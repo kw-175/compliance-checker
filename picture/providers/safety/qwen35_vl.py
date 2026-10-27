@@ -119,6 +119,7 @@ class Qwen35VLSafetyModerator(SafetyModerator):
         image_jpeg_quality: int = 85,
     ) -> None:
         self._provider: Any | None = None
+        self._text_settings: Any | None = None
         self._provider_lock = threading.Lock()
         self._timeout_seconds = timeout_seconds
         self._max_tokens = max(max_tokens, 768)
@@ -140,6 +141,16 @@ class Qwen35VLSafetyModerator(SafetyModerator):
 
                 self._provider = resolve_provider_config(get_text_settings())
         return self._provider
+
+    def _get_text_settings(self) -> Any:
+        # text.get_settings() 每次都会重新解析 .env；与 provider 一样只解析一次。
+        if self._text_settings is None:
+            with self._provider_lock:
+                if self._text_settings is None:
+                    from text.config.settings import get_settings as get_text_settings
+
+                    self._text_settings = get_text_settings()
+        return self._text_settings
 
     def moderate(self, image_path: str) -> PictureModerationResult:
         provider = self._get_provider()
@@ -258,7 +269,6 @@ class Qwen35VLSafetyModerator(SafetyModerator):
 
     def _request_content(self, url: str, headers: dict[str, str], payload: dict[str, Any]) -> str:
         from text.api_clients import post_chat_completion
-        from text.config.settings import get_settings as get_text_settings
 
         response = post_chat_completion(
             url,
@@ -266,7 +276,7 @@ class Qwen35VLSafetyModerator(SafetyModerator):
             payload=payload,
             timeout=self._timeout_seconds,
             provider=self._get_provider(),
-            settings=get_text_settings(),
+            settings=self._get_text_settings(),
         )
         response.raise_for_status()
         return str(response.json()["choices"][0]["message"]["content"])

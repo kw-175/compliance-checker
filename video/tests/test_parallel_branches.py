@@ -159,6 +159,7 @@ def test_audio_failure_with_fail_on_audio_error_fails_job_at_audio_stage(tmp_pat
 
     assert job.status == VideoJobStatus.FAILED
     assert "audio backend down" in str(job.error)
+    assert job.asset.audio_uri and job.asset.audio_uri.endswith("fake_audio.wav")  # 与串行实现一致：失败前已记录音频来源
     snapshot = (pipeline.output_dir / "phase0_delivery_snapshot.json").read_text(encoding="utf-8")
     assert '"audio_sidecar_failed"' in snapshot
     assert '"pipeline_stage_failed"' in snapshot
