@@ -65,9 +65,10 @@
 
 所以在 `video` 里，正确的做法不是重写这些步骤，而是：
 
-1. 把视频拆成帧
-2. 对每一帧直接调用 `picture` 的编排器
-3. 把结果重新映射回时间轴
+1. 以较高采样率保留视频时间轴帧
+2. 基于周期覆盖、场景关键帧和视觉变化选择重检测帧
+3. 对重检测帧调用 `picture`，其余帧复用可追溯的相邻结果
+4. 把结果重新映射回完整采样时间轴
 
 这就是本模块的核心复用思想。
 
@@ -144,11 +145,20 @@ video/
   - 用 `ffmpeg` 结合 `select=not(mod(n,stride))` 做抽帧
   - 为采样帧构造时间戳和持续时长
 
+当设置 `max_frames` 时，系统会自动增大 stride，在整个视频时段上均匀取样；不会再只截取开头的前 N 帧。
+
 这意味着 `video` 现在已经具备真正的 `mp4 + ffmpeg` 容器处理能力，而不是只处理 GIF。
 
 ### 6.3 单帧视觉合规
 
-`analyze_frames()` 会对每个采样帧调用图片合规 API，而不是在视频进程内直接加载 `picture` pipeline。视频服务要求图片合规 API 可访问，默认地址为 `http://127.0.0.1:19012`。
+`build_adaptive_analysis_plan()` 会先从采样时间轴中选择需要重检测的帧，默认策略为：
+
+- 1 FPS 基线覆盖，最大分析间隔 1000 ms
+- 每个场景均匀选择最多 3 个关键帧
+- 相邻缩略图差异超过阈值时追加变化帧
+- 首帧和尾帧始终进入分析计划
+
+`analyze_frames()` 只对这些计划帧调用图片合规 API，而不是在视频进程内直接加载 `picture` pipeline。未选择的帧通过 `cached_from_frame_id` 复用之前的检测结果，仍保持与完整采样时间轴一一对齐。视频服务要求图片合规 API 可访问，默认地址为 `http://127.0.0.1:19012`。
 
 每个采样帧会提交到：
 
@@ -251,6 +261,11 @@ video/
 - `VIDEO_MAX_FRAMES`
 - `VIDEO_DEFAULT_FRAME_DURATION_MS`
 - `VIDEO_MAX_WORKERS`
+- `VIDEO_ADAPTIVE_FRAME_SAMPLING_ENABLED`
+- `VIDEO_ANALYSIS_SAMPLE_FPS`
+- `VIDEO_ANALYSIS_MAX_GAP_MS`
+- `VIDEO_ANALYSIS_SCENE_KEYFRAMES`
+- `VIDEO_ANALYSIS_CHANGE_THRESHOLD`
 - `VIDEO_SCENE_DETECTION_ENABLED`
 - `VIDEO_SCENE_CHANGE_THRESHOLD`
 - `VIDEO_CLIP_WINDOW_MS`
@@ -259,7 +274,12 @@ video/
 - `VIDEO_CLIP_MODERATION_BASE_URL`
 - `VIDEO_CLIP_MODERATION_ENDPOINT`
 - `VIDEO_CLIP_MODERATION_MAX_FRAMES`
+- `VIDEO_CLIP_MODERATION_MAX_WORKERS`
 - `VIDEO_CLIP_MODERATION_CONFIDENCE_THRESHOLD`
+- `VIDEO_SAM3_VIDEO_TRACKER_CONTEXT_MS`
+- `VIDEO_SAM3_VIDEO_TRACKER_MAX_FRAMES_PER_REQUEST`
+- `VIDEO_SAM3_VIDEO_TRACKER_OFFLOAD_VIDEO_TO_CPU`
+- `VIDEO_SAM3_VIDEO_TRACKER_OFFLOAD_STATE_TO_CPU`
 - `VIDEO_TRACK_GAP_TOLERANCE_MS`
 - `VIDEO_TRACK_IOU_THRESHOLD`
 - `VIDEO_ENABLE_AUDIO_SIDECAR`
@@ -273,10 +293,14 @@ video/
 其中最关键的运行参数是：
 
 - `frame_stride`: 每隔多少帧取一帧
-- `max_frames`: 最多分析多少帧
+- `max_frames`: 最多保留多少时间轴采样帧；通过调整 stride 均匀覆盖整段视频
+- `analysis_sample_fps / analysis_max_gap_ms`: 重模型基线检测频率和最大覆盖间隔
+- `analysis_scene_keyframes / analysis_change_threshold`: 场景关键帧数量和变化触发阈值
 - `scene_change_threshold`: 基于采样帧差异进行轻量镜头切分的阈值
 - `clip_window_ms`: 短片段多模态审核的时间窗长度
 - `clip_moderation_enabled`: 是否调用本地视频动作适配器的 `/video/action-recognition` 做片段级行为风险审核
+- `clip_moderation_max_workers`: 片段审核的有界并发数
+- `sam3_video_tracker_context_ms / sam3_video_tracker_max_frames_per_request`: SAM3 仅追踪风险区间时的上下文范围和单次帧数上限
 - `track_gap_tolerance_ms / track_iou_threshold`: 风险轨合并和框序列插值的时间/空间阈值
 - `render_preview`: 是否生成叠框预览
 - `enable_audio_sidecar`: 是否尝试处理 sidecar 音轨
@@ -337,6 +361,7 @@ curl -X POST http://localhost:19003/api/v1/check \
 - `frames/`: 采样帧
 - `frame_manifest.jsonl`: 帧级结果摘要
 - `scene_manifest.jsonl`: 轻量镜头切分结果
+- `analysis_frame_plan.json`: 重检测帧选择原因、最大覆盖间隔和预计调用削减率
 - `clip_windows.jsonl`: 短片段审核窗口
 - `clip_moderation_audit.jsonl`: 本地 Qwen3.5 片段级行为审核请求结果
 - `segment_manifest.jsonl`: 视频片段划分

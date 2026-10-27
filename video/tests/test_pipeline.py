@@ -5,6 +5,7 @@ import json
 import shutil
 import subprocess
 import sys
+import threading
 import uuid
 import wave
 from pathlib import Path
@@ -22,6 +23,7 @@ from video.application.action_planner import build_action_plan
 from video.application.clip_moderator import ClipModerationConfig, moderate_clip_windows
 from video.application.risk_builder import build_frame_risks
 from video.application.sam3_video_tracker import Sam3VideoTrackerConfig, enrich_with_sam3_video_tracking
+from video.application.scene_sampling import build_adaptive_analysis_plan
 from video.application.temporal_aggregation import aggregate_risks
 from video.application.tracking import enrich_risk_tracks
 from video.config.settings import Settings
@@ -297,6 +299,92 @@ def test_mp4_sequence_support_with_mocked_ffmpeg(monkeypatch: pytest.MonkeyPatch
     assert sequence.has_native_audio is True
     assert len(sequence.frames) == 3
     assert sequence.total_duration_ms == 2000
+
+
+def test_max_frames_increases_stride_instead_of_truncating_video_start(monkeypatch: pytest.MonkeyPatch) -> None:
+    base = _make_case_dir("uniform_max_frames")
+    input_path = base / "long.mp4"
+    input_path.write_bytes(b"fake-mp4")
+    ffmpeg_commands: list[list[str]] = []
+
+    def fake_run_command(command, timeout=300, ok_returncodes=(0,)):
+        if "ffprobe" in command[0]:
+            payload = {
+                "streams": [{"codec_type": "video", "avg_frame_rate": "10/1", "nb_frames": "100"}],
+                "format": {"duration": "10.0"},
+            }
+            return subprocess.CompletedProcess(command, 0, stdout=json.dumps(payload), stderr="")
+        ffmpeg_commands.append(command)
+        pattern = Path(command[-1])
+        pattern.parent.mkdir(parents=True, exist_ok=True)
+        for index in range(20):
+            Image.new("RGB", (32, 24), (index, index, index)).save(
+                pattern.parent / f"long_frame_{index:05d}.png"
+            )
+        return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(services, "run_command", fake_run_command)
+    sequence = services.load_sequence(
+        str(input_path),
+        base / "work",
+        frame_stride=1,
+        sample_fps=0,
+        max_frames=20,
+        ffmpeg_bin="ffmpeg",
+        ffprobe_bin="ffprobe",
+    )
+
+    assert len(sequence.frames) == 20
+    assert sequence.frames[-1].pts_ms == 9500
+    assert "mod(n\\,5)" in ffmpeg_commands[0][ffmpeg_commands[0].index("-vf") + 1]
+    assert "-frames:v" not in ffmpeg_commands[0]
+
+
+def test_adaptive_analysis_plan_reduces_picture_calls_and_expands_results() -> None:
+    base = _make_case_dir("adaptive_analysis")
+    frames: list[services.FrameReference] = []
+    for index in range(9):
+        path = base / f"frame_{index:03d}.png"
+        Image.new("RGB", (64, 48), (240, 240, 240)).save(path)
+        frames.append(
+            services.FrameReference(
+                frame_index=index,
+                pts_ms=index * 250,
+                image_uri=str(path),
+                metadata={"duration_ms": 250},
+            )
+        )
+    scene = {
+        "scene_id": "scene_0001",
+        "frame_ids": [frame.frame_id for frame in frames],
+        "start_ms": 0,
+        "end_ms": 2250,
+    }
+
+    selected, plan = build_adaptive_analysis_plan(
+        frames,
+        [scene],
+        target_fps=1.0,
+        max_gap_ms=1000,
+        scene_keyframes=1,
+        change_threshold=1.0,
+    )
+    results = services.analyze_frames(
+        frames,
+        tenant_id="test",
+        profile="default_cn_enterprise",
+        options={**_mock_picture_options("mixed"), "skip_duplicate_frames": False},
+        max_workers=2,
+        analysis_frames=selected,
+    )
+
+    assert [frame.frame_index for frame in selected] == [0, 4, 8]
+    assert plan["planned_analysis_frame_count"] == 3
+    assert plan["max_observed_analysis_gap_ms"] == 1000
+    assert len(_MockPictureComplianceApiClient.calls) == 3
+    assert len(results) == len(frames)
+    assert frames[5].metadata["cached_from_frame_id"] == frames[4].frame_id
+    assert results[5] is results[4]
 
 
 def test_mp4_render_support_with_mocked_ffmpeg(monkeypatch: pytest.MonkeyPatch):
@@ -596,6 +684,49 @@ def test_clip_moderation_instances_create_video_object_tracks(monkeypatch: pytes
     assert len(instance.regions) == 2
 
 
+def test_clip_moderation_runs_windows_with_bounded_concurrency(monkeypatch: pytest.MonkeyPatch) -> None:
+    base = _make_case_dir("clip_concurrency")
+    frames: list[services.FrameReference] = []
+    for index in range(2):
+        path = base / f"{index:03d}.png"
+        Image.new("RGB", (64, 48), (255, 255, 255)).save(path)
+        frames.append(
+            services.FrameReference(
+                frame_index=index,
+                pts_ms=index * 1000,
+                image_uri=str(path),
+                metadata={"duration_ms": 1000},
+            )
+        )
+    barrier = threading.Barrier(2)
+    lock = threading.Lock()
+    active = 0
+    peak_active = 0
+
+    def fake_post_json(config, payload):
+        nonlocal active, peak_active
+        with lock:
+            active += 1
+            peak_active = max(peak_active, active)
+        try:
+            barrier.wait(timeout=2)
+            return {"events": []}
+        finally:
+            with lock:
+                active -= 1
+
+    monkeypatch.setattr("video.application.clip_moderator._post_json", fake_post_json)
+    windows = [
+        {"window_id": "clip_0001", "start_ms": 0, "end_ms": 1000, "frame_ids": [frames[0].frame_id]},
+        {"window_id": "clip_0002", "start_ms": 1000, "end_ms": 2000, "frame_ids": [frames[1].frame_id]},
+    ]
+
+    _, audits = moderate_clip_windows(frames, windows, ClipModerationConfig(max_frames=1, max_workers=2))
+
+    assert peak_active == 2
+    assert [audit["window_id"] for audit in audits] == ["clip_0001", "clip_0002"]
+
+
 def test_clip_moderation_event_level_bbox_is_kept_for_sexual_instance(monkeypatch: pytest.MonkeyPatch) -> None:
     base = _make_case_dir("clip_event_bbox")
     frame_path = base / "000.png"
@@ -846,6 +977,59 @@ def test_sam3_video_tracker_expands_seeded_visual_track(monkeypatch: pytest.Monk
     assert risk.metadata["tracking"]["tracking_backend"] == "sam3_video_tracker"
     assert risk.metadata["tracking"]["redaction_scope"] == "sam3_video_track"
     assert risk.metadata["tracking"]["redaction_ready"] is True
+
+
+def test_sam3_video_tracker_limits_requests_to_risk_window(monkeypatch: pytest.MonkeyPatch) -> None:
+    frames = [
+        services.FrameReference(
+            frame_index=index,
+            pts_ms=index * 250,
+            image_uri=f"/tmp/frame_{index:03d}.png",
+            metadata={"duration_ms": 250},
+        )
+        for index in range(100)
+    ]
+    seed = frames[40]
+    risk = VideoRiskAnnotation(
+        source_modality="visual",
+        category="privacy.face",
+        span=TimeSpan(start_ms=10000, end_ms=11000),
+        frame_ids=[seed.frame_id],
+        regions=[{"frame_id": seed.frame_id, "bbox": {"x": 10, "y": 20, "w": 60, "h": 50}}],
+    )
+    payloads: list[dict[str, object]] = []
+
+    class _Response:
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict[str, object]:
+            return {"tracks": []}
+
+    def fake_post(url, json, timeout):
+        payloads.append(json)
+        return _Response()
+
+    monkeypatch.setitem(sys.modules, "httpx", type("_Httpx", (), {"post": staticmethod(fake_post)}))
+
+    report = enrich_with_sam3_video_tracking(
+        [risk],
+        frames,
+        Sam3VideoTrackerConfig(
+            base_url="http://sam3.test",
+            context_ms=1000,
+            max_frames_per_request=8,
+        ),
+    )
+
+    request_frames = payloads[0]["frames"]
+    assert report["request_count"] == 1
+    assert report["full_timeline_frame_count"] == 100
+    assert report["max_request_frame_count"] <= 8
+    assert len(request_frames) <= 8
+    assert any(frame["frame_id"] == seed.frame_id for frame in request_frames)
+    assert min(frame["pts_ms"] for frame in request_frames) >= 9000
+    assert max(frame["pts_ms"] for frame in request_frames) < 12000
 
 
 def test_sam3_video_tracker_failure_keeps_fallback_tracking(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1163,11 +1347,15 @@ def test_pipeline_writes_scene_clip_quality_and_review_artifacts():
     assert result.status == VideoJobStatus.DONE
     output_dir = pipeline.output_dir
     assert (output_dir / "scene_manifest.jsonl").exists()
+    assert (output_dir / "analysis_frame_plan.json").exists()
     assert (output_dir / "clip_windows.jsonl").exists()
     assert (output_dir / "quality_report.json").exists()
     assert (output_dir / "review_queue.jsonl").exists()
     assert result.risk_tracks
     assert any("bbox_series" in track for track in result.risk_tracks)
+    quality = json.loads((output_dir / "quality_report.json").read_text(encoding="utf-8"))
+    assert quality["heavy_analysis"]["planned_analysis_frame_count"] >= 1
+    assert quality["heavy_analysis"]["picture_api_call_count"] >= 1
 
 
 def test_clip_moderation_risks_are_merged_when_enabled(monkeypatch: pytest.MonkeyPatch):

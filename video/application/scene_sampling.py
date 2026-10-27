@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
@@ -105,6 +106,133 @@ def select_evenly_spaced_frames(frames: list[FrameReference], max_frames: int) -
         seen.add(index)
         selected.append(frames[index])
     return selected
+
+
+def build_adaptive_analysis_plan(
+    frames: list[FrameReference],
+    scene_windows: list[dict[str, Any]] | None = None,
+    *,
+    enabled: bool = True,
+    target_fps: float = 1.0,
+    max_gap_ms: int = 1000,
+    scene_keyframes: int = 3,
+    change_threshold: float = 0.12,
+) -> tuple[list[FrameReference], dict[str, Any]]:
+    """Select frames for heavyweight picture analysis while retaining timeline coverage.
+
+    All sampled frames remain available for clip moderation, tracking, and rendering.
+    Frames omitted from heavyweight analysis explicitly reference a prior selected
+    frame so the existing temporal aggregation path can expand cached results.
+    """
+    if not frames:
+        return [], _analysis_plan_report([], [], enabled, target_fps, max_gap_ms, {})
+
+    for frame in frames:
+        for key in (
+            "analysis_selected",
+            "analysis_reasons",
+            "picture_api_submitted",
+            "cached_from_frame_id",
+            "cache_reason",
+            "cache_distance",
+        ):
+            frame.metadata.pop(key, None)
+
+    if not enabled:
+        for frame in frames:
+            frame.metadata["analysis_selected"] = True
+            frame.metadata["analysis_reasons"] = ["adaptive_sampling_disabled"]
+        return list(frames), _analysis_plan_report(
+            frames,
+            frames,
+            enabled,
+            target_fps,
+            max_gap_ms,
+            {frame.frame_id: {"adaptive_sampling_disabled"} for frame in frames},
+        )
+
+    reasons: dict[str, set[str]] = {}
+
+    def _select(frame: FrameReference, reason: str) -> None:
+        reasons.setdefault(frame.frame_id, set()).add(reason)
+
+    _select(frames[0], "timeline_start")
+    _select(frames[-1], "timeline_end")
+
+    interval_ms = 0
+    if target_fps > 0:
+        interval_ms = max(1, int(round(1000.0 / target_fps)))
+    if max_gap_ms > 0:
+        interval_ms = min(interval_ms, max_gap_ms) if interval_ms else max_gap_ms
+    if interval_ms > 0:
+        last_pts = frames[0].pts_ms
+        for frame in frames[1:]:
+            if frame.pts_ms - last_pts >= interval_ms:
+                _select(frame, "periodic_coverage")
+                last_pts = frame.pts_ms
+
+    frame_by_id = {frame.frame_id: frame for frame in frames}
+    for scene in scene_windows or []:
+        scene_frames = [
+            frame_by_id[frame_id]
+            for frame_id in scene.get("frame_ids", [])
+            if frame_id in frame_by_id
+        ]
+        for frame in select_evenly_spaced_frames(scene_frames, max(1, scene_keyframes)):
+            _select(frame, "scene_keyframe")
+
+    if change_threshold > 0 and len(frames) > 1:
+        vectors = [_thumbnail_vector(Path(frame.image_uri)) for frame in frames]
+        for index in range(1, len(frames)):
+            if _mean_abs_diff(vectors[index - 1], vectors[index]) >= change_threshold:
+                _select(frames[index], "visual_change")
+
+    selected = [frame for frame in frames if frame.frame_id in reasons]
+    selected_ids = {frame.frame_id for frame in selected}
+    previous_selected = selected[0]
+    for frame in frames:
+        if frame.frame_id in selected_ids:
+            frame.metadata["analysis_selected"] = True
+            frame.metadata["analysis_reasons"] = sorted(reasons[frame.frame_id])
+            previous_selected = frame
+            continue
+        frame.metadata["analysis_selected"] = False
+        frame.metadata["cached_from_frame_id"] = previous_selected.frame_id
+        frame.metadata["cache_reason"] = "adaptive_sampling"
+
+    return selected, _analysis_plan_report(frames, selected, enabled, target_fps, max_gap_ms, reasons)
+
+
+def _analysis_plan_report(
+    frames: list[FrameReference],
+    selected: list[FrameReference],
+    enabled: bool,
+    target_fps: float,
+    max_gap_ms: int,
+    reasons: dict[str, set[str]],
+) -> dict[str, Any]:
+    gaps = [
+        right.pts_ms - left.pts_ms
+        for left, right in zip(selected, selected[1:])
+    ]
+    reason_counts = Counter(
+        reason
+        for frame_reasons in reasons.values()
+        for reason in frame_reasons
+    )
+    sampled_count = len(frames)
+    selected_count = len(selected)
+    return {
+        "enabled": enabled,
+        "target_fps": target_fps,
+        "configured_max_gap_ms": max_gap_ms,
+        "sampled_frame_count": sampled_count,
+        "planned_analysis_frame_count": selected_count,
+        "avoided_picture_api_calls_before_duplicate_cache": max(0, sampled_count - selected_count),
+        "planned_reduction_ratio": round(1.0 - selected_count / max(1, sampled_count), 4),
+        "max_observed_analysis_gap_ms": max(gaps, default=0),
+        "selection_reasons": dict(reason_counts),
+    }
 
 
 def _scene_record(

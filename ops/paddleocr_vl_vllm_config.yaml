@@ -1,2 +1,3 @@
 gpu-memory-utilization: 0.12
-max-num-seqs: 128
+max-num-seqs: 8
+max-num-batched-tokens: 8192

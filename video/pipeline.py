@@ -13,14 +13,16 @@ from common.enums import TrustLevel
 from picture.infra.storage import LocalFileStorageBackend
 from video.application.action_planner import build_action_plan
 from video.application.clip_moderator import ClipModerationConfig, moderate_clip_windows
+from video.application.delivery_snapshot import build_delivery_snapshot, persist_delivery_snapshot
 from video.application.display_consolidation import consolidate_display_risks
 from video.application.exporter import export_governance_artifacts
+from video.application.media_observation import MediaObservation
 from video.application.operator_selection import resolve_operator_selection
 from video.application.redaction import render_redacted_derivative
 from video.application.risk_builder import build_audio_risks, build_frame_risks
-from video.application.picture_api_client import PictureApiConfig
+from video.application.picture_api_client import PictureApiConfig, PictureApiObservation
 from video.application.quality import build_quality_report, build_review_queue
-from video.application.scene_sampling import build_clip_windows, detect_scene_windows
+from video.application.scene_sampling import build_adaptive_analysis_plan, build_clip_windows, detect_scene_windows
 from video.application.sam3_video_tracker import Sam3VideoTrackerConfig, enrich_with_sam3_video_tracking
 from video.application.services import (
     aggregate_policy,
@@ -45,6 +47,19 @@ from video.domain.enums import VideoDecisionType, VideoJobStatus
 from video.domain.models import ComplianceOperatorSelection, TaskContext, VideoAsset, VideoJob, VideoReport
 
 logger = logging.getLogger(__name__)
+
+_DELIVERY_STAGES = (
+    "preprocess",
+    "media",
+    "picture",
+    "audio",
+    "policy",
+    "clip",
+    "sam",
+    "render",
+    "export",
+    "report",
+)
 
 
 class VideoCompliancePipeline:
@@ -80,10 +95,17 @@ class VideoCompliancePipeline:
         job.operator_selection = resolved_selection.selection
         job.preserved_training_targets = resolved_selection.preserved_targets(task_type=context.task_type)
         total_start = time.monotonic()
+        current_stage = "preprocess"
+        branch_status = {stage: "not_started" for stage in _DELIVERY_STAGES}
+        failure_reasons: list[dict[str, str]] = []
+        media_observation = MediaObservation()
+        picture_api_observation = PictureApiObservation()
+        job.asset = VideoAsset(original_uri=input_path)
 
         try:
+            branch_status["preprocess"] = "running"
             prepared_source = prepare_input_source(input_path, self.output_dir / "input")
-            job.asset = VideoAsset(original_uri=prepared_source)
+            job.asset.original_uri = prepared_source
             if asset_id:
                 job.asset.metadata["asset_id"] = asset_id
             if dataset_id:
@@ -91,6 +113,9 @@ class VideoCompliancePipeline:
             if cleaning_run_id:
                 job.asset.metadata["cleaning_run_id"] = cleaning_run_id
             self._set_status(job, VideoJobStatus.PREPROCESSING)
+            branch_status["preprocess"] = "completed"
+            current_stage = "media"
+            branch_status["media"] = "running"
 
             sequence = load_sequence(
                 prepared_source,
@@ -101,6 +126,7 @@ class VideoCompliancePipeline:
                 default_frame_duration_ms=int(options.get("default_frame_duration_ms", self.settings.default_frame_duration_ms)),
                 ffmpeg_bin=self.settings.ffmpeg_bin,
                 ffprobe_bin=self.settings.ffprobe_bin,
+                observer=media_observation,
             )
             job.frames = sequence.frames
             job.asset.normalized_uri = prepared_source
@@ -111,11 +137,16 @@ class VideoCompliancePipeline:
                 "has_native_audio": sequence.has_native_audio,
             })
             if sequence.source_kind == "video_container":
-                media_info = probe_media(Path(prepared_source), ffprobe_bin=self.settings.ffprobe_bin)
+                media_info = probe_media(
+                    Path(prepared_source),
+                    ffprobe_bin=self.settings.ffprobe_bin,
+                    observer=media_observation,
+                )
                 job.asset.metadata.update({key: value for key, value in media_info.items() if value not in (None, "")})
                 job.provider_versions["video_demux"] = "ffmpeg"
             else:
                 job.provider_versions["video_demux"] = sequence.source_kind
+            branch_status["media"] = "completed"
             job.step_latencies["source_prepare"] = (time.monotonic() - total_start) * 1000
 
             scene_start = time.monotonic()
@@ -130,13 +161,26 @@ class VideoCompliancePipeline:
                 max_window_ms=int(options.get("clip_window_ms", self.settings.clip_window_ms)),
                 overlap_ms=int(options.get("clip_window_overlap_ms", self.settings.clip_window_overlap_ms)),
             )
+            analysis_frames, analysis_plan = build_adaptive_analysis_plan(
+                sequence.frames,
+                scene_windows,
+                enabled=bool(options.get("adaptive_frame_sampling_enabled", self.settings.adaptive_frame_sampling_enabled)),
+                target_fps=float(options.get("analysis_sample_fps", self.settings.analysis_sample_fps)),
+                max_gap_ms=int(options.get("analysis_max_gap_ms", self.settings.analysis_max_gap_ms)),
+                scene_keyframes=int(options.get("analysis_scene_keyframes", self.settings.analysis_scene_keyframes)),
+                change_threshold=float(options.get("analysis_change_threshold", self.settings.analysis_change_threshold)),
+            )
             write_jsonl(scene_windows, self.output_dir / "scene_manifest.jsonl")
             write_jsonl(clip_windows, self.output_dir / "clip_windows.jsonl")
+            write_json(analysis_plan, self.output_dir / "analysis_frame_plan.json")
             job.asset.metadata["scene_count"] = len(scene_windows)
             job.asset.metadata["clip_window_count"] = len(clip_windows)
+            job.asset.metadata["analysis_frame_plan"] = analysis_plan
             job.step_latencies["scene_sampling"] = (time.monotonic() - scene_start) * 1000
 
             self._set_status(job, VideoJobStatus.DETECTING)
+            current_stage = "picture"
+            branch_status["picture"] = "running"
             detect_start = time.monotonic()
             frame_jobs = analyze_frames(
                 sequence.frames,
@@ -145,6 +189,8 @@ class VideoCompliancePipeline:
                 options=downstream_options,
                 max_workers=int(options.get("max_workers", self.settings.max_workers)),
                 picture_api_config=self._picture_api_config(options),
+                analysis_frames=analysis_frames,
+                observer=picture_api_observation,
             )
             job.step_latencies["frame_detect"] = (time.monotonic() - detect_start) * 1000
 
@@ -164,6 +210,9 @@ class VideoCompliancePipeline:
                     "reason_codes": frame_job.policy_result.reason_codes if frame_job.policy_result else [],
                     "findings": len(frame_job.findings),
                     "analysis_hash": frame.metadata.get("analysis_hash", ""),
+                    "analysis_selected": bool(frame.metadata.get("analysis_selected", False)),
+                    "analysis_reasons": frame.metadata.get("analysis_reasons", []),
+                    "picture_api_submitted": bool(frame.metadata.get("picture_api_submitted", False)),
                     "cached_from_frame_id": frame.metadata.get("cached_from_frame_id", ""),
                     "cache_reason": frame.metadata.get("cache_reason", ""),
                 }
@@ -172,18 +221,42 @@ class VideoCompliancePipeline:
             write_jsonl(frame_manifest, self.output_dir / "frame_manifest.jsonl")
             write_jsonl(job.segments, self.output_dir / "segment_manifest.jsonl")
             write_jsonl(job.findings, self.output_dir / "video_findings.jsonl")
+            branch_status["picture"] = "completed"
 
             audio_decision = None
             audio_work_dir = self.output_dir / "audio_work"
             render_audio_path = None
             audio_output_dir = None
+            current_stage = "audio"
+            branch_status["audio"] = "running"
             audio_path = resolve_sidecar_audio(prepared_source, options, enabled=bool(options.get("enable_audio_sidecar", self.settings.enable_audio_sidecar)), sidecar_extensions=list(self.settings.sidecar_audio_extensions))
-            if not audio_path and sequence.source_kind == "video_container" and bool(options.get("extract_native_audio", self.settings.extract_native_audio)):
+            native_audio_attempted = False
+            if sequence.source_kind == "video_container" and audio_path:
+                media_observation.mark_skipped("native_audio_extract", "sidecar_present")
+            elif sequence.source_kind == "video_container" and not bool(options.get("extract_native_audio", self.settings.extract_native_audio)):
+                media_observation.mark_skipped("native_audio_extract", "disabled")
+            elif sequence.source_kind == "video_container":
+                native_audio_attempted = True
                 extract_start = time.monotonic()
-                audio_path = extract_audio_track(prepared_source, self.output_dir / "native_audio", ffmpeg_bin=self.settings.ffmpeg_bin)
+                audio_path = extract_audio_track(
+                    prepared_source,
+                    self.output_dir / "native_audio",
+                    ffmpeg_bin=self.settings.ffmpeg_bin,
+                    observer=media_observation,
+                )
                 job.step_latencies["native_audio_extract"] = (time.monotonic() - extract_start) * 1000
                 if audio_path:
                     job.asset.metadata["native_audio_extracted"] = True
+            if not audio_path:
+                if native_audio_attempted:
+                    branch_status["audio"] = "partial"
+                    failure_reasons.append({
+                        "code": "native_audio_extract_failed",
+                        "stage": "audio",
+                        "error_type": "NativeAudioExtractionError",
+                    })
+                else:
+                    branch_status["audio"] = "not_requested"
 
             if audio_path:
                 job.asset.audio_uri = audio_path
@@ -205,14 +278,30 @@ class VideoCompliancePipeline:
                     if redacted_audio_path:
                         job.asset.metadata["redacted_audio_path"] = redacted_audio_path
                     render_audio_path = _choose_audio_for_render(audio_path, redacted_audio_path, audio_decision)
-                except Exception:
+                except Exception as audio_exc:
                     if self.settings.fail_on_audio_error:
+                        branch_status["audio"] = "failed"
+                        failure_reasons.append({
+                            "code": "audio_sidecar_failed",
+                            "stage": "audio",
+                            "error_type": type(audio_exc).__name__,
+                        })
                         raise
                     logger.exception("Audio sidecar processing failed for %s", audio_path)
                     job.asset.metadata["audio_error"] = "sidecar_processing_failed"
+                    branch_status["audio"] = "partial"
+                    failure_reasons.append({
+                        "code": "audio_sidecar_failed",
+                        "stage": "audio",
+                        "error_type": type(audio_exc).__name__,
+                    })
+                else:
+                    branch_status["audio"] = "completed"
                 job.step_latencies["audio_pipeline"] = (time.monotonic() - audio_start) * 1000
 
             self._set_status(job, VideoJobStatus.POLICY_EVALUATING)
+            current_stage = "policy"
+            branch_status["policy"] = "running"
             policy_start = time.monotonic()
             job.policy_result = aggregate_policy(frame_jobs, profile, audio_decision=audio_decision)
             frame_risks = build_frame_risks(
@@ -229,6 +318,8 @@ class VideoCompliancePipeline:
             clip_risks = []
             clip_moderation_audits = []
             clip_moderation_enabled = bool(options.get("enable_clip_moderation", self.settings.clip_moderation_enabled))
+            current_stage = "clip"
+            branch_status["clip"] = "running" if clip_moderation_enabled else "skipped"
             if clip_moderation_enabled:
                 clip_start = time.monotonic()
                 clip_risks, clip_moderation_audits = moderate_clip_windows(
@@ -239,6 +330,7 @@ class VideoCompliancePipeline:
                         endpoint=str(options.get("clip_moderation_endpoint") or self.settings.clip_moderation_endpoint),
                         timeout_seconds=int(options.get("clip_moderation_timeout_seconds", self.settings.clip_moderation_timeout_seconds)),
                         max_frames=int(options.get("clip_moderation_max_frames", self.settings.clip_moderation_max_frames)),
+                        max_workers=int(options.get("clip_moderation_max_workers", self.settings.clip_moderation_max_workers)),
                         confidence_threshold=float(options.get("clip_moderation_confidence_threshold", self.settings.clip_moderation_confidence_threshold)),
                         fail_on_error=bool(options.get("clip_moderation_fail_on_error", self.settings.clip_moderation_fail_on_error)),
                     ),
@@ -251,16 +343,44 @@ class VideoCompliancePipeline:
             else:
                 write_jsonl([], self.output_dir / "clip_moderation_audit.jsonl")
                 job.step_latencies["clip_moderation"] = 0.0
+            if clip_moderation_enabled:
+                failed_clip_count = sum(1 for item in clip_moderation_audits if item.get("status") == "failed")
+                if failed_clip_count:
+                    branch_status["clip"] = "partial"
+                    failure_reasons.append({
+                        "code": "clip_window_failed",
+                        "stage": "clip",
+                        "error_type": "ClipModerationError",
+                    })
+                else:
+                    branch_status["clip"] = "completed"
             job.risk_annotations = aggregate_risks(
                 frame_risks + audio_risks + clip_risks,
                 gap_tolerance_ms=int(options.get("risk_gap_tolerance_ms", self.settings.track_gap_tolerance_ms)),
                 iou_threshold=float(options.get("risk_iou_threshold", self.settings.track_iou_threshold)),
             )
             _attach_representative_frames(job.risk_annotations, sequence.frames)
+            current_stage = "sam"
+            branch_status["sam"] = "running"
             sam3_tracking_report = self._sam3_video_tracking_report(job.risk_annotations, sequence.frames, options)
             job.asset.metadata["sam3_video_tracking"] = sam3_tracking_report
             if sam3_tracking_report.get("applied"):
                 job.provider_versions["sam3_video_tracker"] = "sam3_video_tracker_api"
+                branch_status["sam"] = "completed"
+            elif not sam3_tracking_report.get("enabled"):
+                branch_status["sam"] = "skipped"
+            elif sam3_tracking_report.get("reason") in {"no_frames", "no_seeded_visual_risks"}:
+                branch_status["sam"] = "skipped"
+            else:
+                branch_status["sam"] = "partial"
+                failure_reasons.append({
+                    "code": "sam_tracking_fallback",
+                    "stage": "sam",
+                    "error_type": "SAMTrackingFallback",
+                })
+            # SAM is an optional enrichment branch; downstream enrichment, policy,
+            # and quality work all belong to the policy stage for delivery status.
+            current_stage = "policy"
             enrich_risk_tracks(
                 job.risk_annotations,
                 sequence.frames,
@@ -286,14 +406,20 @@ class VideoCompliancePipeline:
                 clip_windows,
                 clip_moderation_audits,
                 clip_moderation_enabled=clip_moderation_enabled,
+                analysis_plan=analysis_plan,
+                picture_api_observation=picture_api_observation.snapshot(),
+                media_observation=media_observation.snapshot(),
             )
             write_jsonl(review_queue, self.output_dir / "review_queue.jsonl")
             write_json(quality_report, self.output_dir / "quality_report.json")
+            branch_status["policy"] = "completed"
             job.step_latencies["policy"] = (time.monotonic() - policy_start) * 1000
 
             compliant_path = None
             preview_path = None
             if job.action_plan.render_redacted_asset:
+                current_stage = "render"
+                branch_status["render"] = "running"
                 self._set_status(job, VideoJobStatus.RENDERING)
                 render_start = time.monotonic()
                 compliant_path, preview_path = render_redacted_derivative(
@@ -306,9 +432,15 @@ class VideoCompliancePipeline:
                     audio_path=render_audio_path,
                 )
                 job.step_latencies["render"] = (time.monotonic() - render_start) * 1000
+                branch_status["render"] = "completed"
             else:
                 job.step_latencies["render"] = 0.0
+                branch_status["render"] = "skipped"
 
+            # Persisting rendered assets and manifests is part of export.  Set the
+            # stage before any storage call so failures are attributed correctly.
+            current_stage = "export"
+            branch_status["export"] = "running"
             if compliant_path:
                 compliant_suffix = Path(compliant_path).suffix or ".gif"
                 job.asset.compliant_video_uri = self.storage.save(compliant_path, f"{job.job_id}/compliant_video{compliant_suffix}")
@@ -336,6 +468,7 @@ class VideoCompliancePipeline:
                 extra_artifacts={
                     "frame_manifest": str((self.output_dir / "frame_manifest.jsonl").resolve()),
                     "scene_manifest": str((self.output_dir / "scene_manifest.jsonl").resolve()),
+                    "analysis_frame_plan": str((self.output_dir / "analysis_frame_plan.json").resolve()),
                     "clip_windows": str((self.output_dir / "clip_windows.jsonl").resolve()),
                     "clip_moderation_audit": str((self.output_dir / "clip_moderation_audit.jsonl").resolve()),
                     "segment_manifest": str((self.output_dir / "segment_manifest.jsonl").resolve()),
@@ -344,11 +477,15 @@ class VideoCompliancePipeline:
                     "display_risks": str((self.output_dir / "display_risks.jsonl").resolve()),
                     "review_queue": str((self.output_dir / "review_queue.jsonl").resolve()),
                     "quality_report": str((self.output_dir / "quality_report.json").resolve()),
+                    "phase0_delivery_snapshot": str((self.output_dir / "phase0_delivery_snapshot.json").resolve()),
                 },
             )
             write_json(job.risk_tracks, self.output_dir / "risk_tracks.json")
             job.asset.metadata["compliance_output_uri"] = str((self.output_dir / "compliance_output.json").resolve())
+            branch_status["export"] = "completed"
 
+            current_stage = "report"
+            branch_status["report"] = "running"
             report = VideoReport(
                 job_id=job.job_id,
                 route=job.route or resolve_video_route(frame_jobs),
@@ -360,6 +497,7 @@ class VideoCompliancePipeline:
                     "source": prepared_source,
                     "frame_manifest": str((self.output_dir / "frame_manifest.jsonl").resolve()),
                     "scene_manifest": str((self.output_dir / "scene_manifest.jsonl").resolve()),
+                    "analysis_frame_plan": str((self.output_dir / "analysis_frame_plan.json").resolve()),
                     "clip_windows": str((self.output_dir / "clip_windows.jsonl").resolve()),
                     "clip_moderation_audit": str((self.output_dir / "clip_moderation_audit.jsonl").resolve()),
                     "segment_manifest": str((self.output_dir / "segment_manifest.jsonl").resolve()),
@@ -381,6 +519,7 @@ class VideoCompliancePipeline:
                     "annotation_overlay": str((self.output_dir / "annotation_overlay.json").resolve()),
                     "audit_package": str((self.output_dir / "audit_package.jsonl").resolve()),
                     "compliance_output": str((self.output_dir / "compliance_output.json").resolve()),
+                    "phase0_delivery_snapshot": str((self.output_dir / "phase0_delivery_snapshot.json").resolve()),
                 },
                 latency_ms=dict(job.step_latencies),
                 risk_summary={
@@ -398,7 +537,21 @@ class VideoCompliancePipeline:
 
             job.completed_at = datetime.now(timezone.utc)
             job.step_latencies["total"] = (time.monotonic() - total_start) * 1000
-            self._set_status(job, VideoJobStatus.DROPPED if job.policy_result and job.policy_result.decision == VideoDecisionType.DROP else VideoJobStatus.DONE)
+            final_status = VideoJobStatus.DROPPED if job.policy_result and job.policy_result.decision == VideoDecisionType.DROP else VideoJobStatus.DONE
+            self._set_status(job, final_status)
+            branch_status["report"] = "completed"
+            current_stage = "completed"
+            delivery_status = "partial" if failure_reasons or any(status == "partial" for status in branch_status.values()) else "complete"
+            _persist_phase0_delivery(
+                job,
+                self.output_dir,
+                current_stage=current_stage,
+                branch_status=branch_status,
+                failure_reasons=failure_reasons,
+                delivery_status=delivery_status,
+                media_observation=media_observation.snapshot(),
+                picture_observation=picture_api_observation.snapshot(),
+            )
             return job
 
         except Exception as exc:
@@ -407,7 +560,25 @@ class VideoCompliancePipeline:
             job.error_detail = type(exc).__name__
             job.completed_at = datetime.now(timezone.utc)
             job.step_latencies["total"] = (time.monotonic() - total_start) * 1000
+            if current_stage in branch_status and branch_status[current_stage] in {"not_started", "running"}:
+                branch_status[current_stage] = "failed"
+            failure_reasons.append({
+                "code": "pipeline_stage_failed",
+                "stage": current_stage,
+                "error_type": type(exc).__name__,
+            })
             self._set_status(job, VideoJobStatus.FAILED)
+            delivery_status = "partial" if _has_delivery_evidence(job, self.output_dir) else "failed"
+            _persist_phase0_delivery(
+                job,
+                self.output_dir,
+                current_stage=current_stage,
+                branch_status=branch_status,
+                failure_reasons=failure_reasons,
+                delivery_status=delivery_status,
+                media_observation=media_observation.snapshot(),
+                picture_observation=picture_api_observation.snapshot(),
+            )
             return job
 
     def _set_status(self, job: VideoJob, status: VideoJobStatus) -> None:
@@ -439,6 +610,10 @@ class VideoCompliancePipeline:
                 timeout_seconds=int(options.get("sam3_video_tracker_timeout_seconds") or self.settings.sam3_video_tracker_timeout_seconds),
                 fail_on_error=bool(options.get("sam3_video_tracker_fail_on_error", self.settings.sam3_video_tracker_fail_on_error)),
                 return_masks=bool(options.get("sam3_video_tracker_return_masks", self.settings.sam3_video_tracker_return_masks)),
+                context_ms=int(options.get("sam3_video_tracker_context_ms", self.settings.sam3_video_tracker_context_ms)),
+                max_frames_per_request=int(options.get("sam3_video_tracker_max_frames_per_request", self.settings.sam3_video_tracker_max_frames_per_request)),
+                offload_video_to_cpu=bool(options.get("sam3_video_tracker_offload_video_to_cpu", self.settings.sam3_video_tracker_offload_video_to_cpu)),
+                offload_state_to_cpu=bool(options.get("sam3_video_tracker_offload_state_to_cpu", self.settings.sam3_video_tracker_offload_state_to_cpu)),
             ),
         )
 
@@ -449,6 +624,72 @@ def _choose_audio_for_render(original_audio_path: str, redacted_audio_path: str 
     if audio_decision in {None, AudioDecision.ALLOW} and Path(original_audio_path).exists():
         return original_audio_path
     return None
+
+
+def _has_delivery_evidence(job: VideoJob, output_dir: Path) -> bool:
+    if job.frames or job.findings or job.risk_annotations:
+        return True
+    for name in (
+        "analysis_frame_plan.json",
+        "frame_manifest.jsonl",
+        "segment_manifest.jsonl",
+        "video_findings.jsonl",
+        "quality_report.json",
+        "report.json",
+    ):
+        if (output_dir / name).exists():
+            return True
+    return False
+
+
+def _persist_phase0_delivery(
+    job: VideoJob,
+    output_dir: Path,
+    *,
+    current_stage: str,
+    branch_status: dict[str, str],
+    failure_reasons: list[dict[str, str]],
+    delivery_status: str,
+    media_observation: dict[str, object] | None,
+    picture_observation: dict[str, object] | None,
+) -> None:
+    snapshot: dict[str, object] | None = None
+    persisted_path: Path | None = None
+    try:
+        snapshot = build_delivery_snapshot(
+            output_dir,
+            pipeline_status=job.status,
+            delivery_status=delivery_status,
+            current_stage=current_stage,
+            branch_status=branch_status,
+            failure_reasons=failure_reasons,
+            media_observation=media_observation,
+            picture_observation=picture_observation,
+        )
+        try:
+            persisted_path = persist_delivery_snapshot(output_dir, snapshot)
+        except Exception as exc:
+            # Delivery indexing must never replace the original pipeline result/error.
+            logger.warning("Phase 0 delivery snapshot persist failed: %s", type(exc).__name__)
+    except Exception as exc:
+        # Delivery indexing must never replace the original pipeline result/error.
+        logger.warning("Phase 0 delivery snapshot build failed: %s", type(exc).__name__)
+
+    if snapshot is None or job.asset is None:
+        return
+
+    delivery_metadata = dict(snapshot)
+    if persisted_path is not None:
+        delivery_metadata["snapshot_write_status"] = "completed"
+        delivery_metadata["snapshot_uri"] = str(Path(persisted_path).resolve())
+    else:
+        delivery_metadata["snapshot_write_status"] = "failed"
+        delivery_metadata.pop("snapshot_uri", None)
+    try:
+        job.asset.metadata["phase0_delivery"] = delivery_metadata
+    except Exception as exc:
+        # Metadata indexing must never replace the original pipeline result/error.
+        logger.warning("Phase 0 delivery metadata update failed: %s", type(exc).__name__)
 
 
 def _video_trust_level(

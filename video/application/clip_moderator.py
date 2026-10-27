@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import json
 import logging
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from io import BytesIO
 from pathlib import Path
@@ -27,6 +28,7 @@ class ClipModerationConfig:
     endpoint: str = "/video/action-recognition"
     timeout_seconds: int = 120
     max_frames: int = 8
+    max_workers: int = 2
     confidence_threshold: float = 0.55
     fail_on_error: bool = False
     labels: list[str] = field(default_factory=lambda: [
@@ -62,53 +64,94 @@ def moderate_clip_windows(
     frame_by_id = {frame.frame_id: frame for frame in frames}
     risks: list[VideoRiskAnnotation] = []
     audits: list[dict[str, Any]] = []
-    for window in clip_windows:
-        window_frames = [frame_by_id[item] for item in window.get("frame_ids", []) if item in frame_by_id]
-        selected = select_evenly_spaced_frames(window_frames, max(1, config.max_frames))
-        if not selected:
+    workers = max(1, min(config.max_workers, len(clip_windows)))
+    ordered_results: list[tuple[list[VideoRiskAnnotation], dict[str, Any] | None] | None] = [None] * len(clip_windows)
+    if workers == 1:
+        for index, window in enumerate(clip_windows):
+            ordered_results[index] = _moderate_one_window(
+                frames, frame_by_id, window, config, asset_id, operator_selection
+            )
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as executor:
+            future_map = {
+                executor.submit(
+                    _moderate_one_window,
+                    frames,
+                    frame_by_id,
+                    window,
+                    config,
+                    asset_id,
+                    operator_selection,
+                ): index
+                for index, window in enumerate(clip_windows)
+            }
+            for future in as_completed(future_map):
+                ordered_results[future_map[future]] = future.result()
+
+    for result in ordered_results:
+        if result is None:
             continue
-        payload = _build_payload(selected, frames, window, config)
-        try:
-            response = _post_json(config, payload)
-        except Exception as exc:
-            logger.warning("Clip moderation failed for %s: %s", window.get("window_id"), exc)
-            audits.append({
-                "window_id": window.get("window_id", ""),
-                "status": "failed",
-                "error": str(exc),
-            })
-            if config.fail_on_error:
-                raise
-            continue
-        events = response.get("events") if isinstance(response.get("events"), list) else []
-        localization_audits: list[dict[str, Any]] = []
-        for event_index, event in enumerate(events):
-            if isinstance(event, dict):
-                localization_audit = _ensure_event_instances(event, event_index, selected, frames, window, config)
-                if localization_audit:
-                    localization_audits.append(localization_audit)
-        audits.append({
-            "window_id": window.get("window_id", ""),
-            "status": "completed",
-            "request_frame_count": len(selected),
-            "event_count": len(events),
-            "raw_response": response,
-            "localization_attempts": localization_audits,
-        })
-        for event_index, event in enumerate(events):
-            if not isinstance(event, dict):
-                continue
-            risk = _risk_from_event(event, event_index, window, selected, asset_id, config)
-            if risk is None:
-                continue
-            if _risk_allowed(risk, operator_selection):
-                risks.append(risk)
-                risks.extend(
-                    instance
-                    for instance in _instance_risks_from_event(event, event_index, window, selected, asset_id, config, risk)
-                    if _risk_allowed(instance, operator_selection)
-                )
+        window_risks, audit = result
+        risks.extend(window_risks)
+        if audit is not None:
+            audits.append(audit)
     return risks, audits
+
+
+def _moderate_one_window(
+    all_frames: list[FrameReference],
+    frame_by_id: dict[str, FrameReference],
+    window: dict[str, Any],
+    config: ClipModerationConfig,
+    asset_id: str,
+    operator_selection: Any | None,
+) -> tuple[list[VideoRiskAnnotation], dict[str, Any] | None]:
+    window_frames = [frame_by_id[item] for item in window.get("frame_ids", []) if item in frame_by_id]
+    selected = select_evenly_spaced_frames(window_frames, max(1, config.max_frames))
+    if not selected:
+        return [], None
+    payload = _build_payload(selected, all_frames, window, config)
+    try:
+        response = _post_json(config, payload)
+    except Exception as exc:
+        logger.warning("Clip moderation failed for %s: %s", window.get("window_id"), exc)
+        if config.fail_on_error:
+            raise
+        return [], {
+            "window_id": window.get("window_id", ""),
+            "status": "failed",
+            "error": str(exc),
+        }
+
+    events = response.get("events") if isinstance(response.get("events"), list) else []
+    localization_audits: list[dict[str, Any]] = []
+    for event_index, event in enumerate(events):
+        if isinstance(event, dict):
+            localization_audit = _ensure_event_instances(event, event_index, selected, all_frames, window, config)
+            if localization_audit:
+                localization_audits.append(localization_audit)
+    audit = {
+        "window_id": window.get("window_id", ""),
+        "status": "completed",
+        "request_frame_count": len(selected),
+        "event_count": len(events),
+        "raw_response": response,
+        "localization_attempts": localization_audits,
+    }
+    risks: list[VideoRiskAnnotation] = []
+    for event_index, event in enumerate(events):
+        if not isinstance(event, dict):
+            continue
+        risk = _risk_from_event(event, event_index, window, selected, asset_id, config)
+        if risk is None or not _risk_allowed(risk, operator_selection):
+            continue
+        risks.append(risk)
+        risks.extend(
+            instance
+            for instance in _instance_risks_from_event(event, event_index, window, selected, asset_id, config, risk)
+            if _risk_allowed(instance, operator_selection)
+        )
+    return risks, audit
 
 
 def _build_payload(

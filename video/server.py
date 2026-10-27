@@ -168,11 +168,25 @@ def _run_pipeline(task_id: str, request: CheckRequest) -> None:
             operator_selection=request.operator_selection,
             options=request.options,
         )
-        task.status = TaskStatus.COMPLETED
         task.result = result.model_dump(mode="json")
         task.completed_at = datetime.now(timezone.utc)
-        task.stage = "completed"
         task.progress = 100
+        result_status = getattr(result.status, "value", result.status)
+        if str(result_status) == "failed":
+            task.status = TaskStatus.FAILED
+            task.stage = "failed"
+            task.error = result.error or "Video pipeline failed"
+            task.error_info = _error_info(
+                "VIDEO_PIPELINE_FAILED",
+                "video_pipeline",
+                task.error,
+                retryable=False,
+            )
+            if result.error_detail:
+                task.error_info["error_type"] = result.error_detail
+        else:
+            task.status = TaskStatus.COMPLETED
+            task.stage = "completed"
         task.status_label = _status_label(task.status)
     except Exception as exc:
         logger.exception("Task %s failed", task_id)
