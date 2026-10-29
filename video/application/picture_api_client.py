@@ -5,11 +5,13 @@ from __future__ import annotations
 import json
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from threading import Lock
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
+from common.task_client import child_task_key, retry_delay
 from picture.domain.models import PictureJob
 
 
@@ -140,6 +142,14 @@ class PictureComplianceApiClient:
     ) -> PictureJob:
         self._record_logical_job_attempt()
         try:
+            deadline = time.monotonic() + max(1, self.config.task_timeout_seconds)
+            parent_id = str(options.get("_runtime_parent_task_id") or Path(image_uri).parent)
+            root_id = str(options.get("_runtime_root_task_id") or parent_id)
+            task_options = {key: value for key, value in options.items()
+                            if key not in {"idempotency_key", "platform_task_id", "root_task_id", "parent_task_id"}}
+            task_options.update(root_task_id=root_id, parent_task_id=parent_id)
+            task_options["idempotency_key"] = child_task_key("video-frame", parent_id, Path(image_uri).read_bytes(),
+                {"tenant_id": tenant_id, "profile": profile, "image_uri": image_uri, "options": task_options})
             submit_payload = {
                 "tenant_id": tenant_id,
                 "source": {
@@ -149,22 +159,24 @@ class PictureComplianceApiClient:
                 },
                 "mode": "compliance_only",
                 "profile": profile,
-                "options": options,
+                "options": task_options,
             }
             created = self._request(
                 "POST",
                 self._url(self.config.submit_path),
                 submit_payload,
                 operation="submit",
+                deadline=deadline,
             )
             job_id = str(created.get("job_id") or "")
             if not job_id:
                 raise RuntimeError(f"Picture compliance API did not return job_id: {created}")
-            self._wait_for_completion(job_id)
+            self._wait_for_completion(job_id, deadline=deadline)
             report = self._request(
                 "GET",
                 self._url(self.config.report_path, job_id=job_id),
                 operation="report",
+                deadline=deadline,
             )
             result = picture_job_from_api_report(report)
         except Exception:
@@ -173,20 +185,22 @@ class PictureComplianceApiClient:
         self._record_logical_job_completed()
         return result
 
-    def _wait_for_completion(self, job_id: str) -> None:
-        deadline = time.monotonic() + max(1, self.config.task_timeout_seconds)
+    def _wait_for_completion(self, job_id: str, *, deadline: float) -> None:
         while time.monotonic() < deadline:
             payload = self._request(
                 "GET",
                 self._url(self.config.status_path, job_id=job_id),
                 operation="status_poll",
+                deadline=deadline,
             )
             status = str(payload.get("status") or "").upper()
             if status in {"DONE", "DROPPED"}:
                 return
             if status == "FAILED":
                 raise RuntimeError(payload.get("error") or f"Picture compliance job failed: {job_id}")
-            time.sleep(max(0.1, self.config.poll_interval_seconds))
+            remaining = deadline - time.monotonic()
+            if remaining > 0:
+                time.sleep(min(max(0.1, self.config.poll_interval_seconds), remaining))
         raise TimeoutError(f"Picture compliance job timed out: {job_id}")
 
     def _url(self, path: str, **values: str) -> str:
@@ -200,7 +214,36 @@ class PictureComplianceApiClient:
         payload: dict[str, Any] | None = None,
         *,
         operation: str | None = None,
+        deadline: float | None = None,
     ) -> dict[str, Any]:
+        deadline = deadline if deadline is not None else time.monotonic() + max(1, self.config.timeout_seconds)
+        for attempt in range(6):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("Picture compliance task deadline exceeded")
+            try:
+                result = self._request_once(method, url, payload, operation=operation,
+                    timeout=min(max(1, self.config.timeout_seconds), remaining))
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("Picture compliance task deadline exceeded")
+                return result
+            except RuntimeError as exc:
+                cause = exc.__cause__
+                transient = isinstance(cause, HTTPError) and (
+                    cause.code == 429 or (method == "GET" and cause.code in {502, 503, 504}))
+                transient = transient or (method == "GET" and isinstance(cause, (URLError, OSError)) and not isinstance(cause, HTTPError))
+                # A POST transport failure can mean acceptance with a lost response. Never replay it.
+                if not transient or attempt == 5:
+                    raise
+                value = cause.headers.get("Retry-After", "") if isinstance(cause, HTTPError) and cause.headers else ""
+                delay = retry_delay(value, attempt)
+                if delay >= deadline - time.monotonic():
+                    raise TimeoutError("Insufficient time to retry picture admission/poll") from exc
+                time.sleep(delay)
+        raise AssertionError("Unreachable")
+
+    def _request_once(self, method: str, url: str, payload: dict[str, Any] | None, *,
+                      operation: str | None, timeout: float) -> dict[str, Any]:
         request_operation = operation or self._infer_operation(url)
         self._record_request_attempt(request_operation)
         try:
@@ -210,13 +253,17 @@ class PictureComplianceApiClient:
             if body is not None:
                 request.add_header("Content-Type", "application/json; charset=utf-8")
             try:
-                with urlopen(request, timeout=max(1, self.config.timeout_seconds)) as response:
+                with urlopen(request, timeout=timeout) as response:
                     raw = response.read().decode("utf-8")
             except HTTPError as exc:
-                detail = exc.read().decode("utf-8", errors="replace")
+                try:
+                    detail = exc.read().decode("utf-8", errors="replace")
+                finally:
+                    exc.close()
                 raise RuntimeError(f"Picture compliance API HTTP {exc.code}: {detail}") from exc
-            except URLError as exc:
-                raise RuntimeError(f"Picture compliance API request failed: {exc.reason}") from exc
+            except (URLError, OSError) as exc:
+                reason = exc.reason if isinstance(exc, URLError) else str(exc)
+                raise RuntimeError(f"Picture compliance API request failed: {reason}") from exc
             if not raw:
                 data: dict[str, Any] = {}
             else:

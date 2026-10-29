@@ -34,7 +34,9 @@ def _config() -> picture_api_client.PictureApiConfig:
     )
 
 
-def test_picture_observation_counts_health_and_concurrent_jobs(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_picture_observation_counts_health_and_concurrent_jobs(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    for index in range(4):
+        (tmp_path / f"frame_{index}.png").write_bytes(b"synthetic frame")
     calls: list[str] = []
 
     def fake_urlopen(request: object, timeout: int) -> _Response:
@@ -62,7 +64,7 @@ def test_picture_observation_counts_health_and_concurrent_jobs(monkeypatch: pyte
     with ThreadPoolExecutor(max_workers=4) as executor:
         jobs = list(executor.map(
             lambda index: client.run_frame(
-                image_uri=f"/private/frame_{index}.png",
+                image_uri=str(tmp_path / f"frame_{index}.png"),
                 tenant_id="private-tenant",
                 profile="default",
                 options={},
@@ -88,7 +90,9 @@ def test_picture_observation_counts_health_and_concurrent_jobs(monkeypatch: pyte
     assert "payload" not in snapshot
 
 
-def test_picture_observation_records_failure_and_preserves_exception(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_picture_observation_records_failure_and_preserves_exception(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    image = tmp_path / "frame.png"
+    image.write_bytes(b"synthetic frame")
     def fake_urlopen(request: object, timeout: int) -> _Response:
         del timeout
         if str(getattr(request, "full_url")).endswith("/api/v1/health"):
@@ -103,7 +107,7 @@ def test_picture_observation_records_failure_and_preserves_exception(monkeypatch
 
     with pytest.raises(RuntimeError, match="request failed: offline"):
         client.run_frame(
-            image_uri="/private/frame.png",
+            image_uri=str(image),
             tenant_id="private-tenant",
             profile="default",
             options={},

@@ -495,8 +495,9 @@ class AudioTextApiBridgeExecutor:
 
         from common.task_client import child_task_key, run_remote_task
 
-        payload["idempotency_key"] = child_task_key("audio-text", self.run_id, text_input_path.read_bytes(), remote_overrides)
-        payload["parent_task_id"] = self.run_id
+        parent_id = str(config_overrides.get("_runtime_parent_task_id") or self.run_id)
+        payload["idempotency_key"] = child_task_key("audio-text", parent_id, text_input_path.read_bytes(), remote_overrides)
+        payload["parent_task_id"] = parent_id
         payload["root_task_id"] = str(config_overrides.get("_runtime_root_task_id") or self.run_id)
         # Reuse one HTTP connection pool for submission, polling and delivery.
         with httpx.Client(headers=_text_api_headers(self.settings)) as client:

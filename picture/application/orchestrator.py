@@ -751,6 +751,9 @@ class PictureComplianceOrchestrator:
             timeout_seconds=float(getattr(self._settings, "text_api_timeout_seconds", 300.0)),
             poll_interval_seconds=float(getattr(self._settings, "text_api_poll_interval_seconds", 2.0)),
             config_overrides={
+                # Shared OCR payloads can retain text artifact paths. Scope reuse to
+                # one root so another root's retention cannot invalidate them.
+                "_runtime_root_task_id": str(job.options.get("root_task_id") or job.job_id),
                 "privacy_operator_ids": self._selected_list(job, "privacy_operator_ids"),
                 "privacy_target_types": self._selected_list(job, "privacy_target_types"),
                 "content_safety_operator_ids": self._selected_list(job, "content_safety_operator_ids"),

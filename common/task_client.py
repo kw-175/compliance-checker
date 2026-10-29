@@ -18,7 +18,11 @@ def child_task_key(kind: str, parent_id: str, content: bytes, options: dict[str,
 
 
 def _retry_delay(response: httpx.Response | None, attempt: int) -> float:
-    value = response.headers.get("Retry-After", "") if response is not None else ""
+    return retry_delay(response.headers.get("Retry-After", "") if response is not None else "", attempt)
+
+
+def retry_delay(value: str, attempt: int) -> float:
+    """Shared numeric/HTTP-date Retry-After policy for HTTPX and urllib callers."""
     try:
         seconds = float(value)
     except ValueError:

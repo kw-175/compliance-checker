@@ -87,6 +87,8 @@ class VideoCompliancePipeline:
         options: dict[str, object] | None = None,
     ) -> VideoJob:
         options = dict(options or {})
+        options.setdefault("_runtime_root_task_id", self.run_id)
+        options["_runtime_parent_task_id"] = self.run_id
         profile = profile or self.settings.default_profile
         context = task_context if isinstance(task_context, TaskContext) else TaskContext(**dict(task_context or {}))
         resolved_selection = resolve_operator_selection(operator_selection, options)
@@ -585,6 +587,8 @@ class VideoCompliancePipeline:
                 **resolved_selection.audio_config_overrides(),
                 "operator_id": operator_id,
                 "dataset_name": f"{operator_id}-{dataset_id or Path(prepared_source).stem}",
+                "_runtime_root_task_id": str(options.get("_runtime_root_task_id") or self.run_id),
+                "_runtime_parent_task_id": self.run_id,
             }
             audio_decision, audio_output_dir, redacted_audio_path = run_audio_sidecar(
                 audio_path,

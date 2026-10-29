@@ -31,6 +31,8 @@ class JobOptions(BaseModel):
     contract_version: str = "compliance-job.v1"
     platform_task_id: str = ""
     idempotency_key: str = ""
+    root_task_id: str = ""
+    parent_task_id: str = ""
     operator_id: str = ""
     operator_catalog_version: str = "image-compliance-operators.v1"
     # 中文说明：route_hint 用于提示系统优先走哪条处理链。
