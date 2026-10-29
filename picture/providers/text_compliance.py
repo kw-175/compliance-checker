@@ -13,6 +13,7 @@ from copy import deepcopy
 from pathlib import Path
 from typing import Any, Callable
 
+from common.task_client import child_task_key, run_remote_task
 # 同文本复用缓存：视频连续帧的内嵌文字（时间戳/台标/字幕）几乎不变，
 # 文本引擎对相同文本+档位+算子选择的结果可以跨帧复用；区域映射仍逐帧执行。
 _TEXT_PAYLOAD_CACHE_ENABLED = os.environ.get("PICTURE_OCR_TEXT_CACHE", "1") not in {"0", "false", "False"}
@@ -150,7 +151,7 @@ def run_text_pipeline_for_ocr(
             return _run_text_api(
                 package_path, profile=profile, base_url=backend,
                 timeout_seconds=timeout_seconds, poll_interval_seconds=poll_interval_seconds,
-                config_overrides=config_overrides,
+                config_overrides=config_overrides, parent_task_id=run_id,
             )
         from text.api_pipeline import APICompliancePipeline
 
@@ -191,40 +192,28 @@ def _run_text_api(
     timeout_seconds: float,
     poll_interval_seconds: float,
     config_overrides: dict[str, Any] | None = None,
+    parent_task_id: str = "",
 ) -> dict[str, Any]:
     import httpx
 
     normalized = base_url.strip().rstrip("/")
-    deadline = time.monotonic() + timeout_seconds
     overrides = {"pipeline_profile": profile, **dict(config_overrides or {})}
     overrides["pipeline_profile"] = profile
+    parent_id = parent_task_id or str(package_path.parent)
+    payload = {
+        "package_paths": [str(package_path)], "config_overrides": overrides,
+        "idempotency_key": child_task_key("ocr-text", parent_id, package_path.read_bytes(), overrides),
+        "parent_task_id": parent_id,
+        "root_task_id": str(overrides.get("_runtime_root_task_id") or parent_id),
+    }
     with httpx.Client(timeout=min(30.0, timeout_seconds)) as client:
-        response = client.post(
-            f"{normalized}/api/v1/check",
-            json={
-                "package_paths": [str(package_path)],
-                "config_overrides": overrides,
-            },
-        )
-        response.raise_for_status()
-        task_id = response.json()["task_id"]
-
-        while time.monotonic() < deadline:
-            status_response = client.get(f"{normalized}/api/v1/status/{task_id}")
-            status_response.raise_for_status()
-            status_payload = status_response.json()
-            status = str(status_payload.get("status", "")).lower()
-            if status == "completed":
-                result_response = client.get(f"{normalized}/api/v1/result/{task_id}")
-                result_response.raise_for_status()
-                result_payload = result_response.json()
-                result_payload["text_api_task_id"] = task_id
-                return result_payload
-            if status == "failed":
-                raise RuntimeError(status_payload.get("error") or f"text API task {task_id} failed")
-            time.sleep(poll_interval_seconds)
-
-    raise TimeoutError(f"text API task did not finish within {timeout_seconds:.1f}s")
+        result = run_remote_task(client,
+            submit_url=f"{normalized}/api/v1/check",
+            status_url=f"{normalized}/api/v1/status/{{task_id}}",
+            result_url=f"{normalized}/api/v1/result/{{task_id}}",
+            payload=payload, timeout_seconds=timeout_seconds, poll_interval=poll_interval_seconds)
+    result["text_api_task_id"] = result["remote_task_id"]
+    return result
 
 
 def _write_ocr_text_package(ocr_result: OCRLayoutResult, *, run_id: str, work_dir: str | Path) -> Path:

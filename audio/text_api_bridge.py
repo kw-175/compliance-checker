@@ -493,41 +493,19 @@ class AudioTextApiBridgeExecutor:
             "config_overrides": remote_overrides,
         }
 
-        headers = _text_api_headers(self.settings)
-        submit_timeout = httpx.Timeout(self.settings.text_api_submit_timeout_seconds)
-        poll_timeout = httpx.Timeout(self.settings.text_api_poll_timeout_seconds)
+        from common.task_client import child_task_key, run_remote_task
 
-        with httpx.Client(headers=headers, timeout=submit_timeout) as client:
-            response = client.post(submit_url, json=payload)
-            response.raise_for_status()
-            submit_body = response.json()
-        remote_task_id = str(submit_body.get("task_id") or "").strip()
-        if not remote_task_id:
-            raise RuntimeError("text API bridge did not return task_id")
-
-        deadline = time.monotonic() + max(float(self.settings.text_api_task_timeout_seconds or 0), 1.0)
-        while True:
-            if time.monotonic() > deadline:
-                raise TimeoutError(
-                    f"text API bridge task {remote_task_id} did not complete within "
-                    f"{self.settings.text_api_task_timeout_seconds}s"
-                )
-            with httpx.Client(headers=headers, timeout=poll_timeout) as client:
-                response = client.get(f"{status_url}/{remote_task_id}")
-                response.raise_for_status()
-                status_body = response.json()
-
-            remote_status = str(status_body.get("status") or "").strip().lower()
-            if remote_status == "completed":
-                with httpx.Client(headers=headers, timeout=poll_timeout) as client:
-                    response = client.get(f"{result_url}/{remote_task_id}")
-                    response.raise_for_status()
-                    result_body = response.json()
-                result_body["remote_task_id"] = remote_task_id
-                return result_body
-            if remote_status == "failed":
-                raise RuntimeError(str(status_body.get("error") or "text API bridge task failed"))
-            time.sleep(max(self.settings.text_api_poll_interval_millis, 500) / 1000.0)
+        payload["idempotency_key"] = child_task_key("audio-text", self.run_id, text_input_path.read_bytes(), remote_overrides)
+        payload["parent_task_id"] = self.run_id
+        payload["root_task_id"] = str(config_overrides.get("_runtime_root_task_id") or self.run_id)
+        # Reuse one HTTP connection pool for submission, polling and delivery.
+        with httpx.Client(headers=_text_api_headers(self.settings)) as client:
+            return run_remote_task(client,
+                submit_url=submit_url, status_url=status_url + "/{task_id}", result_url=result_url + "/{task_id}",
+                payload=payload, timeout_seconds=max(float(self.settings.text_api_task_timeout_seconds or 0), 1.0),
+                submit_timeout=self.settings.text_api_submit_timeout_seconds,
+                poll_timeout=self.settings.text_api_poll_timeout_seconds,
+                poll_interval=max(self.settings.text_api_poll_interval_millis, 500) / 1000.0)
 
     def _build_alignment_index(self, source_documents: list[dict[str, Any]]) -> list[dict[str, Any]]:
         rows: list[dict[str, Any]] = []
