@@ -317,27 +317,31 @@ def convert_text_evidence(
 
 
 def deduplicate_evidence_units(units: list[EvidenceUnit]) -> list[EvidenceUnit]:
-    """
-    去重与归并同一对象的多条命中。
+    """Merge only the same category at the same source and complete location.
 
-    去重策略：
-    - 同一 (doc_id, category, sub_category, start, end) 的命中合并为一条
-    - 保留 confidence 最高的记录
+    Missing coordinates do not prove two findings describe the same object.
+    When several modalities' coordinates coexist (e.g. OCR offsets + video
+    frame), all of them participate; keep the most confident exact duplicate.
     """
-    seen: dict[str, EvidenceUnit] = {}
+    def image_key(region: ImageRegion | None) -> tuple[Any, ...] | None:
+        if region is None:
+            return None
+        polygon = tuple(tuple(point) for point in region.polygon_points) if region.polygon_points else None
+        return (region.x, region.y, region.w, region.h, polygon, region.mask_uri)
+
+    seen: dict[tuple[Any, ...], EvidenceUnit] = {}
     for unit in units:
-        span_key = ""
-        if unit.text_span:
-            span_key = f"{unit.text_span.start}:{unit.text_span.end}"
-        elif unit.audio_span:
-            span_key = f"{unit.audio_span.start_ms}:{unit.audio_span.end_ms}"
-        elif unit.image_region:
-            span_key = f"{unit.image_region.x}:{unit.image_region.y}:{unit.image_region.w}:{unit.image_region.h}"
-        elif unit.video_region:
-            span_key = f"{unit.video_region.start_ms}:{unit.video_region.end_ms}"
-
-        key = f"{unit.doc_id or unit.source_id}|{unit.category}|{unit.sub_category}|{span_key}"
-
+        locations = (
+            (unit.text_span.start, unit.text_span.end) if unit.text_span else None,
+            (unit.audio_span.start_ms, unit.audio_span.end_ms) if unit.audio_span else None,
+            image_key(unit.image_region),
+            (unit.video_region.start_ms, unit.video_region.end_ms,
+             unit.video_region.frame_id, image_key(unit.video_region.region)) if unit.video_region else None,
+        )
+        key = (
+            unit.modality, unit.source_id, unit.doc_id, unit.category, unit.sub_category,
+            locations, unit.evidence_id if all(item is None for item in locations) else None,
+        )
         if key not in seen or unit.confidence > seen[key].confidence:
             seen[key] = unit
 
