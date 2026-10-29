@@ -255,6 +255,18 @@ class TaskStore:
             if not changed:
                 raise LeaseLost(f"Task {task_id} no longer belongs to this live execution")
 
+    def amend_completed(self, task_id: str, expected_data: dict[str, Any], data: dict[str, Any]) -> None:
+        """Compare-and-swap a human review; never bypass a running owner's lease."""
+        if not isinstance(expected_data, dict) or not isinstance(data, dict):
+            raise TypeError("Task public data must be a JSON object")
+        expected, encoded = _json(expected_data), _json(data)
+        with self._transaction() as db:
+            changed = db.execute("""UPDATE runtime_tasks SET data=?,updated_at=?
+                WHERE namespace=? AND task_id=? AND state='completed' AND data=?""",
+                (encoded, self.clock(), self.namespace, task_id, expected)).rowcount
+            if not changed:
+                raise IdentityConflict("Completed task changed during review")
+
     def purge(self, retention_seconds: float, *, limit: int = 100) -> int:
         """Explicit retention; remove records/keys, NEVER referenced input/output files.
 

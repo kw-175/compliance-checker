@@ -13,6 +13,7 @@ Endpoints:
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import json
 import shutil
@@ -21,7 +22,7 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from fastapi import APIRouter, BackgroundTasks, File, Form, HTTPException, UploadFile
+from fastapi import APIRouter, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse
 
 from picture.api.schemas import (
@@ -39,7 +40,9 @@ from picture.api.schemas import (
     ManualRedactionResponse,
 )
 from picture.application.services import build_redaction_operations, run_redaction
-from picture.application.use_cases import _get_default_repo, create_orchestrator
+from picture.application.use_cases import create_orchestrator
+from common.task_store import IdentityConflict, QueueFull
+from picture.api.task_runtime import PictureTaskRepository, enqueue
 from picture.domain.enums import FindingType, JobStatus, RedactionMode
 from picture.domain.exceptions import JobNotFoundError
 from picture.domain.models import BBox, PictureFinding, PictureJob, Polygon, RedactionOperation, RegionMask, SourceSpec
@@ -112,6 +115,8 @@ def _effective_request(job: PictureJob) -> dict[str, Any]:
         "platform_task_id": job.platform_task_id,
         "idempotency_key": job.idempotency_key,
         "remote_task_id": job.job_id,
+        "root_task_id": str(job.options.get("root_task_id") or job.job_id),
+        "parent_task_id": str(job.options.get("parent_task_id") or ""),
         "modality": "image",
         "operator_id": str(job.options.get("operator_id") or ""),
         "operator_catalog_version": str(job.options.get("operator_catalog_version") or _OPERATOR_CATALOG_VERSION),
@@ -131,15 +136,25 @@ def _error_info(code: str, stage: str, message: str, retryable: bool = False) ->
     }
 
 
-def _existing_job_for(repo: Any, platform_task_id: str, idempotency_key: str, tenant_id: str = "") -> PictureJob | None:
-    if not platform_task_id and not idempotency_key:
-        return None
-    for job in repo.list_jobs(tenant_id=tenant_id or None, limit=1000):
-        if idempotency_key and job.idempotency_key == idempotency_key:
-            return job
-        if platform_task_id and job.platform_task_id == platform_task_id:
-            return job
-    return None
+def _get_default_repo() -> PictureTaskRepository:
+    # Resolve lifespan state lazily; importing routes never opens a database.
+    from picture.api.app import app
+
+    repo = getattr(app.state, "task_repository", None)
+    if repo is None:
+        raise HTTPException(503, "Picture task runtime is not started", headers={"Retry-After": "1"})
+    return repo
+
+
+def _enqueue_job(job: PictureJob, *, upload_identity: str = "") -> tuple[PictureJob, bool]:
+    try:
+        return enqueue(_get_default_repo().store, job, upload_identity=upload_identity)
+    except QueueFull as exc:
+        raise HTTPException(429, str(exc), headers={"Retry-After": "1"}) from exc
+    except IdentityConflict as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(422, str(exc)) from exc
 
 
 def _create_job_response(job: PictureJob) -> CreateJobResponse:
@@ -180,22 +195,6 @@ def _result_consistency(job: PictureJob) -> dict[str, Any]:
     }
 
 
-def _run_job_background(job: PictureJob) -> None:
-    """Execute a job in the background."""
-    repo = _get_default_repo()
-    try:
-        # 中文说明：后台任务重新构造 orchestrator，避免把请求阶段对象跨线程直接复用。
-        settings = get_settings()
-        orchestrator = create_orchestrator(settings, repository=repo)
-        orchestrator.execute(job)
-    except Exception as exc:
-        # 中文说明：后台异常无法直接通过 HTTP 返回，因此必须打完整日志。
-        logger.exception("Background job %s failed: %s", job.job_id, exc)
-        job.status = JobStatus.FAILED
-        job.error = str(exc)
-        job.error_info = _error_info("PICTURE_PIPELINE_FAILED", "picture_pipeline", str(exc), retryable=False)
-        job.completed_at = datetime.now(timezone.utc)
-        repo.save_job(job)
 
 
 @router.post(
@@ -205,15 +204,8 @@ def _run_job_background(job: PictureJob) -> None:
     responses={400: {"model": ErrorResponse}},
     summary="Create a picture compliance job",
 )
-async def create_job(
-    request: CreateJobRequest,
-    background_tasks: BackgroundTasks,
-) -> CreateJobResponse:
-    """Create a new picture compliance processing job."""
-    # 中文说明：当前默认仓储是内存实现，适合单进程服务与测试环境。
-    repo = _get_default_repo()
-
-    # 中文说明：API 层请求模型在这里转换成领域层真正使用的 PictureJob。
+def create_job(request: CreateJobRequest) -> CreateJobResponse:
+    """Atomically admit a durable picture task without launching request work."""
     job = PictureJob(
         tenant_id=request.tenant_id,
         source=SourceSpec(
@@ -228,15 +220,7 @@ async def create_job(
     job.idempotency_key = str(job.options.get("idempotency_key") or "")
     job.contract_version = str(job.options.get("contract_version") or _CONTRACT_VERSION)
     job.effective_request = _effective_request(job)
-    existing_job = _existing_job_for(repo, job.platform_task_id, job.idempotency_key, request.tenant_id)
-    if existing_job is not None:
-        return _create_job_response(existing_job)
-
-    # 中文说明：先保存任务，再异步投递后台执行，保证状态查询立刻可见。
-    repo.save_job(job)
-    background_tasks.add_task(_run_job_background, job)
-
-    logger.info("Created job %s for tenant %s", job.job_id, request.tenant_id)
+    job, _ = _enqueue_job(job)
     return _create_job_response(job)
 
 
@@ -247,8 +231,7 @@ async def create_job(
     responses={400: {"model": ErrorResponse}},
     summary="Create a picture compliance job from an uploaded file",
 )
-async def create_job_file(
-    background_tasks: BackgroundTasks,
+def create_job_file(
     file: UploadFile = File(...),
     tenant_id: str = Form("default"),
     profile: str = Form("default_cn_enterprise"),
@@ -257,7 +240,6 @@ async def create_job_file(
     idempotency_key: str = Form(""),
     contract_version: str = Form(_CONTRACT_VERSION),
 ) -> CreateJobResponse:
-    repo = _get_default_repo()
     try:
         options_payload = json.loads(options or "{}")
     except json.JSONDecodeError as exc:
@@ -265,35 +247,34 @@ async def create_job_file(
     if not isinstance(options_payload, dict):
         raise HTTPException(status_code=400, detail="options must be a JSON object")
 
-    job = PictureJob(
-        tenant_id=tenant_id,
-        profile=profile,
-        options=JobOptions.model_validate(options_payload).model_dump(),
-    )
+    try:
+        job = PictureJob(tenant_id=tenant_id, profile=profile,
+            options=JobOptions.model_validate(options_payload).model_dump())
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
     job.platform_task_id = platform_task_id or str(options_payload.get("platform_task_id") or "")
     job.idempotency_key = idempotency_key or str(options_payload.get("idempotency_key") or "")
     job.contract_version = contract_version or str(options_payload.get("contract_version") or _CONTRACT_VERSION)
-    existing_job = _existing_job_for(repo, job.platform_task_id, job.idempotency_key, tenant_id)
-    if existing_job is not None:
-        return _create_job_response(existing_job)
     settings = get_settings()
     filename = Path(file.filename or "input.png").name
     upload_dir = settings.work_dir / "uploads" / job.job_id
     upload_dir.mkdir(parents=True, exist_ok=True)
     input_path = upload_dir / filename
-    with input_path.open("wb") as handle:
-        shutil.copyfileobj(file.file, handle)
-    job.source = SourceSpec(
-        type="file",
-        uri="local://" + str(input_path.resolve()),
-        mime_type=file.content_type or _mime_type_for(input_path),
-    )
-    job.effective_request = _effective_request(job)
-
-    repo.save_job(job)
-    background_tasks.add_task(_run_job_background, job)
-
-    logger.info("Created uploaded-file job %s for tenant %s", job.job_id, tenant_id)
+    try:
+        digest = hashlib.sha256()
+        with input_path.open("wb") as handle:
+            while chunk := file.file.read(1024 * 1024):
+                digest.update(chunk)
+                handle.write(chunk)
+        job.source = SourceSpec(type="file", uri="local://" + str(input_path.resolve()),
+            mime_type=file.content_type or _mime_type_for(input_path))
+        job.effective_request = _effective_request(job)
+        job, created = _enqueue_job(job, upload_identity=filename + ":" + digest.hexdigest())
+    except BaseException:
+        shutil.rmtree(upload_dir, ignore_errors=True)
+        raise
+    if not created:
+        shutil.rmtree(upload_dir, ignore_errors=True)
     return _create_job_response(job)
 
 
@@ -303,7 +284,7 @@ async def create_job_file(
     responses={404: {"model": ErrorResponse}},
     summary="Get job status",
 )
-async def get_job_status(job_id: str) -> JobStatusResponse:
+def get_job_status(job_id: str) -> JobStatusResponse:
     """Query the current status of a picture compliance job."""
     repo = _get_default_repo()
     try:
@@ -347,7 +328,7 @@ async def get_job_status(job_id: str) -> JobStatusResponse:
     },
     summary="Get job result",
 )
-async def get_job_result(job_id: str) -> JobResultResponse:
+def get_job_result(job_id: str) -> JobResultResponse:
     """Get the final result of a completed picture compliance job."""
     repo = _get_default_repo()
     try:
@@ -412,7 +393,7 @@ async def get_job_result(job_id: str) -> JobResultResponse:
     responses={404: {"model": ErrorResponse}},
     summary="Download a picture job artifact",
 )
-async def get_job_artifact(job_id: str, kind: str) -> FileResponse:
+def get_job_artifact(job_id: str, kind: str) -> FileResponse:
     repo = _get_default_repo()
     try:
         job = repo.get_job(job_id)
@@ -438,7 +419,7 @@ async def get_job_artifact(job_id: str, kind: str) -> FileResponse:
     responses={404: {"model": ErrorResponse}},
     summary="Get job findings",
 )
-async def get_job_findings(job_id: str) -> FindingsListResponse:
+def get_job_findings(job_id: str) -> FindingsListResponse:
     """Get detailed compliance findings for a job."""
     repo = _get_default_repo()
     try:
@@ -556,7 +537,7 @@ def _is_number(value: Any) -> bool:
     },
     summary="Get full picture compliance audit report",
 )
-async def get_job_report(job_id: str) -> dict[str, Any]:
+def get_job_report(job_id: str) -> dict[str, Any]:
     """Get the full audit report for a completed picture compliance job."""
     repo = _get_default_repo()
     try:
@@ -630,12 +611,18 @@ async def get_job_report(job_id: str) -> dict[str, Any]:
     responses={404: {"model": ErrorResponse}, 409: {"model": ErrorResponse}},
     summary="Apply manual picture review and regenerate redaction artifacts",
 )
-async def apply_manual_redaction(
-    job_id: str,
-    request: ManualRedactionRequest,
-) -> ManualRedactionResponse:
-    """Replace final findings with human-reviewed regions and regenerate artifacts."""
-    repo = _get_default_repo()
+def apply_manual_redaction(job_id: str, request: ManualRedactionRequest) -> ManualRedactionResponse:
+    try:
+        with _get_default_repo().review(job_id) as repo:
+            return _apply_manual_redaction(job_id, request, repo)
+    except JobNotFoundError:
+        raise HTTPException(404, f"Job '{job_id}' not found")
+    except IdentityConflict as exc:
+        raise HTTPException(409, str(exc)) from exc
+
+
+def _apply_manual_redaction(job_id: str, request: ManualRedactionRequest, repo: PictureTaskRepository) -> ManualRedactionResponse:
+    """Render and save a human review under the cross-process per-job lock."""
     try:
         job = repo.get_job(job_id)
     except JobNotFoundError:
@@ -657,7 +644,12 @@ async def apply_manual_redaction(
 
     settings = get_settings()
     orchestrator = create_orchestrator(settings, repository=repo)
-    work_dir = orchestrator._get_work_dir(job)
+    # Publish immutable review artifacts before atomically switching the DB references.
+    # A failed/crashed review may leave unreferenced files, but cannot damage the prior revision.
+    revision = uuid4().hex
+    storage_prefix = f"{job.job_id}/reviews/{revision}"
+    work_dir = orchestrator._get_work_dir(job) / "reviews" / revision
+    work_dir.mkdir(parents=True, exist_ok=True)
     source_path = _manual_source_path(job)
     manual_findings = [_manual_finding_to_domain(item) for item in request.findings]
     redaction_config = orchestrator._get_redaction_config(job)
@@ -677,9 +669,9 @@ async def apply_manual_redaction(
 
     job.findings = manual_findings
     job.redaction_operations = operations
-    job.compliant_image_uri = orchestrator._storage.save(rendered_path, f"{job.job_id}/manual_compliant.png")
+    job.compliant_image_uri = orchestrator._storage.save(rendered_path, f"{storage_prefix}/manual_compliant.png")
     if overlay_result:
-        job.overlay_image_uri = orchestrator._storage.save(overlay_result, f"{job.job_id}/manual_overlay.png")
+        job.overlay_image_uri = orchestrator._storage.save(overlay_result, f"{storage_prefix}/manual_overlay.png")
     else:
         job.overlay_image_uri = None
 
@@ -720,7 +712,9 @@ async def apply_manual_redaction(
     )
     job.completed_at = datetime.now(timezone.utc)
     job.step_latencies["manual_redaction"] = (job.completed_at - start).total_seconds() * 1000
-    orchestrator._generate_report(job, work_dir)
+    orchestrator._generate_report(job, work_dir, storage_prefix=storage_prefix)
+    job.annotation_package_uri = job.compliant_image_uri
+    job.audit_package_uri = job.report_uri
     repo.save_job(job)
 
     manual_review = {
@@ -830,10 +824,7 @@ def _apply_manual_redaction_modes(redaction_config: dict[str, str], findings: li
     responses={404: {"model": ErrorResponse}},
     summary="Re-run a job",
 )
-async def rerun_job(
-    job_id: str,
-    background_tasks: BackgroundTasks,
-) -> CreateJobResponse:
+def rerun_job(job_id: str) -> CreateJobResponse:
     """Re-run an existing job with the same parameters."""
     repo = _get_default_repo()
     try:
@@ -847,10 +838,12 @@ async def rerun_job(
         tenant_id=original.tenant_id,
         source=original.source,
         profile=original.profile,
-        options=original.options,
+        contract_version=original.contract_version,
+        options={key: value for key, value in original.options.items() if key not in
+            {"idempotency_key", "platform_task_id", "root_task_id", "parent_task_id"}},
     )
-    repo.save_job(new_job)
-    background_tasks.add_task(_run_job_background, new_job)
+    new_job.effective_request = _effective_request(new_job)
+    new_job, _ = _enqueue_job(new_job)
 
     logger.info("Re-running job %s as new job %s", job_id, new_job.job_id)
     return CreateJobResponse(job_id=new_job.job_id, status=new_job.status.value)

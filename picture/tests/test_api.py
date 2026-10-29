@@ -23,7 +23,7 @@ from picture.api.app import app
 
 pytestmark = [pytest.mark.integration, pytest.mark.slow]
 
-from picture.application.use_cases import _get_default_repo
+from picture.api.routes import _get_default_repo
 from picture.infra.config import get_settings
 from picture.domain.enums import DecisionType, FindingType, JobStatus
 from picture.domain.models import (
@@ -40,8 +40,17 @@ from picture.domain.models import (
 FIXTURES_DIR = Path(__file__).resolve().parent / "fixtures"
 
 
+def _seed_completed(repo, job):
+    # Stop consumers while seeding a synthetic terminal snapshot, not a real job.
+    app.state.task_runtime.stop()
+    data = job.model_dump(mode="json")
+    repo.store.submit(job.job_id, {}, data)
+    assert repo.store.claim("fixture").task_id == job.job_id
+    repo.store.update(job.job_id, "fixture", data, terminal=True)
+
+
 @pytest.fixture
-def client(monkeypatch: pytest.MonkeyPatch) -> TestClient:
+def client(monkeypatch: pytest.MonkeyPatch, tmp_path):
     # API endpoint tests exercise routing and repository behavior only; keep model
     # providers mocked so they do not require external PaddleOCR-VL/SAM3 services.
     monkeypatch.setenv("PICTURE_OCR_PROVIDER", "mock")
@@ -51,7 +60,10 @@ def client(monkeypatch: pytest.MonkeyPatch) -> TestClient:
     monkeypatch.setenv("PICTURE_VISION_PROVIDER", "mock")
     monkeypatch.setenv("PICTURE_SEGMENTATION_PROVIDER", "mock")
     get_settings.cache_clear()
-    return TestClient(app)
+    monkeypatch.setenv("COMPLIANCE_TASK_DB", str(tmp_path / "tasks.sqlite3"))
+    with TestClient(app) as client:
+        yield client
+    get_settings.cache_clear()
 
 
 class TestHealthEndpoint:
@@ -90,7 +102,7 @@ class TestJobCreation:
         assert response.status_code == 201
         data = response.json()
         assert "job_id" in data
-        assert data["status"] == "CREATED"
+        assert data["status"] == "QUEUED"
 
     def test_create_job_minimal(self, client: TestClient):
         """Should create a job with minimal request."""
@@ -160,7 +172,7 @@ class TestJobResult:
                 ),
             ],
         )
-        repo.save_job(job)
+        _seed_completed(repo, job)
 
         response = client.get(f"/v1/picture/jobs/{job.job_id}/result")
         assert response.status_code == 200
@@ -218,7 +230,7 @@ class TestJobFindings:
                 ),
             ],
         )
-        repo.save_job(job)
+        _seed_completed(repo, job)
 
         response = client.get(f"/v1/picture/jobs/{job.job_id}/findings")
         assert response.status_code == 200
@@ -275,7 +287,7 @@ class TestJobReport:
                 )
             ],
         )
-        repo.save_job(job)
+        _seed_completed(repo, job)
 
         response = client.get(f"/v1/picture/jobs/{job.job_id}/report")
         assert response.status_code == 200
@@ -306,10 +318,10 @@ class TestJobRerun:
             ),
             status=JobStatus.DONE,
         )
-        repo.save_job(job)
+        _seed_completed(repo, job)
 
         response = client.post(f"/v1/picture/jobs/{job.job_id}/rerun")
         assert response.status_code == 200
         data = response.json()
         assert data["job_id"] != job.job_id
-        assert data["status"] == "CREATED"
+        assert data["status"] == "QUEUED"

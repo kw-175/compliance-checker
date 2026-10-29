@@ -12,6 +12,9 @@ from typing import Any
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
+from starlette.concurrency import run_in_threadpool
+from common.task_runtime import TaskRuntime, runtime_store
+from picture.api.task_runtime import PictureTaskRepository, execute
 from picture.api.routes import router as picture_router
 from picture.infra.logging import setup_logging
 
@@ -24,9 +27,17 @@ async def lifespan(app: FastAPI):
     # 中文说明：启动阶段先初始化统一日志，这样后续各层日志格式保持一致。
     setup_logging()
     logger.info("Picture compliance service starting")
-    # 中文说明：yield 之前的代码属于启动阶段，yield 之后的代码属于关闭阶段。
-    yield
-    logger.info("Picture compliance service stopping")
+    runtime = TaskRuntime(runtime_store("picture"), execute)
+    app.state.task_runtime = runtime
+    app.state.task_repository = PictureTaskRepository(runtime.store)
+    runtime.start()
+    try:
+        yield
+    finally:
+        await run_in_threadpool(runtime.stop)
+        app.state.task_runtime = None
+        app.state.task_repository = None
+        logger.info("Picture compliance service stopping")
 
 
 # 中文说明：这里创建整个 picture 模块对外暴露的 FastAPI 应用对象。
@@ -56,19 +67,16 @@ app.include_router(picture_router)
 
 
 @app.get("/api/v1/health")
-async def health() -> dict[str, Any]:
-    """Health check endpoint."""
-    # 中文说明：这里只返回最基础的存活信息。
-    # 如果后续要增强健康检查，可以把 provider 状态、模型状态和存储状态也加入进来。
-    return {
-        "status": "healthy",
-        "service": "picture-compliance-checker",
-        "version": "0.1.0",
-    }
+def health() -> dict[str, Any]:
+    from picture.api.routes import _get_default_repo
+
+    counts = _get_default_repo().store.counts()
+    return {"status": "healthy", "service": "picture-compliance-checker", "version": "0.1.0",
+        "storage": "sqlite", "task_counts": counts, "model_readiness": "not_checked"}
 
 
 @app.get("/api/v1/readiness")
-async def readiness() -> dict[str, Any]:
+def readiness() -> dict[str, Any]:
     """Runtime readiness for the local picture compliance model stack."""
     from picture.infra.model_readiness import check_picture_model_readiness
 
@@ -115,5 +123,5 @@ if __name__ == "__main__":
         "picture.api.app:app",
         host=settings.server_host,
         port=settings.server_port,
-        reload=True,
+        reload=False,
     )

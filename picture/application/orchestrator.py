@@ -1538,7 +1538,7 @@ class PictureComplianceOrchestrator:
                         config[category] = job.options[key]
         return config
 
-    def _generate_report(self, job: PictureJob, work_dir: Path) -> None:
+    def _generate_report(self, job: PictureJob, work_dir: Path, *, storage_prefix: str = "") -> None:
         report = PictureReport(
             job_id=job.job_id,
             route=job.route or RouteType.UNIFIED,
@@ -1561,7 +1561,7 @@ class PictureComplianceOrchestrator:
         report_path.parent.mkdir(parents=True, exist_ok=True)
         with open(report_path, "w", encoding="utf-8") as handle:
             handle.write(report.model_dump_json(indent=2))
-        job.report_uri = self._storage.save(str(report_path), f"{job.job_id}/report.json")
+        job.report_uri = self._storage.save(str(report_path), f"{storage_prefix or job.job_id}/report.json")
 
     def _build_compliance_output(self, job: PictureJob) -> ComplianceOutput:
         from common.adapters import (
