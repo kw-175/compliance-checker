@@ -8,8 +8,10 @@ import threading
 import time
 import uuid
 from collections import OrderedDict
+from concurrent.futures import Future, TimeoutError as FutureTimeoutError
+from copy import deepcopy
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 # 同文本复用缓存：视频连续帧的内嵌文字（时间戳/台标/字幕）几乎不变，
 # 文本引擎对相同文本+档位+算子选择的结果可以跨帧复用；区域映射仍逐帧执行。
@@ -17,11 +19,16 @@ _TEXT_PAYLOAD_CACHE_ENABLED = os.environ.get("PICTURE_OCR_TEXT_CACHE", "1") not 
 _TEXT_PAYLOAD_CACHE_MAX = max(0, int(os.environ.get("PICTURE_OCR_TEXT_CACHE_ENTRIES", "512")))
 _TEXT_PAYLOAD_CACHE_LOCK = threading.Lock()
 _TEXT_PAYLOAD_CACHE: "OrderedDict[str, Any]" = OrderedDict()
+_TEXT_PAYLOAD_INFLIGHT: dict[str, Future[Any]] = {}
+_TEXT_PAYLOAD_CACHE_REVISION = os.environ.get("PICTURE_OCR_TEXT_CACHE_REVISION", "normal-input-v1")
 
 
-def _text_payload_cache_key(text: str, profile: str, config_overrides: dict[str, Any] | None) -> str:
+def _text_payload_cache_key(
+    text: str, profile: str, config_overrides: dict[str, Any] | None, *, backend: str = "local",
+) -> str:
     canonical = json.dumps(
-        {"profile": profile, "overrides": config_overrides or {}},
+        {"profile": profile, "overrides": config_overrides or {},
+         "backend": backend, "revision": _TEXT_PAYLOAD_CACHE_REVISION},
         sort_keys=True,
         ensure_ascii=False,
     )
@@ -47,6 +54,44 @@ def _store_text_payload(key: str, payload: Any) -> None:
         while len(_TEXT_PAYLOAD_CACHE) > _TEXT_PAYLOAD_CACHE_MAX:
             _TEXT_PAYLOAD_CACHE.popitem(last=False)
 
+
+def _shared_text_payload(key: str, loader: Callable[[], Any], timeout: float) -> tuple[Any, bool]:
+    """Single-flight raw text results, never shared image coordinates or mutations."""
+    if not _TEXT_PAYLOAD_CACHE_ENABLED or _TEXT_PAYLOAD_CACHE_MAX == 0:
+        return loader(), False
+    cached = _cached_text_payload(key)
+    if cached is not None:
+        return deepcopy(cached), True
+    with _TEXT_PAYLOAD_CACHE_LOCK:
+        future = _TEXT_PAYLOAD_INFLIGHT.get(key)
+        owner = future is None
+        if owner:
+            future = Future()
+            _TEXT_PAYLOAD_INFLIGHT[key] = future
+    assert future is not None
+    if not owner:
+        # A waiting frame timing out must not cancel the shared owner request.
+        try:
+            return deepcopy(future.result(timeout=timeout)), True
+        except FutureTimeoutError as exc:
+            raise TimeoutError("Timed out waiting for shared OCR text inference") from exc
+    try:
+        # Another owner may have finished between the first cache lookup and
+        # claiming this key. Recheck to avoid a redundant inference in that gap.
+        cached = _cached_text_payload(key)
+        payload = cached if cached is not None else loader()
+        if cached is None:
+            _store_text_payload(key, deepcopy(payload))
+        future.set_result(payload)
+        return deepcopy(payload), cached is not None
+    except BaseException as exc:
+        future.set_exception(exc)
+        raise
+    finally:
+        with _TEXT_PAYLOAD_CACHE_LOCK:
+            if _TEXT_PAYLOAD_INFLIGHT.get(key) is future:
+                del _TEXT_PAYLOAD_INFLIGHT[key]
+
 from picture.domain.enums import FindingType
 from picture.domain.models import BBox, OCRLayoutResult, OCRTextBlock, PictureFinding, Polygon, RegionMask
 
@@ -70,54 +115,56 @@ def run_text_pipeline_for_ocr(
     text-compliance Qwen endpoint.
     """
     audit_index = _build_ocr_audit_index(ocr_result)
-    text = str(audit_index.get("text") or "").strip()
+    text = str(audit_index.get("text") or "")
     block_spans = list(audit_index.get("block_spans") or [])
-    if not text or not block_spans:
+    if not text.strip() or not block_spans:
         return []
     metadata = dict(ocr_result.metadata or {})
     if metadata.get("valid_text") is False:
         return []
 
-    cache_key = _text_payload_cache_key(text, profile, config_overrides)
-    cached_payload = _cached_text_payload(cache_key)
-    if cached_payload is not None:
-        payload = dict(cached_payload)
-        payload_metadata = dict(payload.get("metadata") or {})
-        payload_metadata["ocr_text_payload_cache_hit"] = True
-        payload["metadata"] = payload_metadata
-        return _findings_from_text_payload(payload, ocr_result)
-
-    package_path = _write_ocr_text_package(ocr_result, run_id=run_id, work_dir=work_dir)
-
-    if text_api_base_url.strip():
-        payload = _run_text_api(
-            package_path,
-            profile=profile,
-            base_url=text_api_base_url,
-            timeout_seconds=timeout_seconds,
-            poll_interval_seconds=poll_interval_seconds,
-            config_overrides=config_overrides,
-        )
-    else:
-        from text.api_pipeline import APICompliancePipeline
+    backend = text_api_base_url.strip().rstrip("/")
+    cache_options = dict(config_overrides or {})
+    text_settings = None
+    if not backend:
         from text.config.settings import get_settings as get_text_settings
 
         base_text_settings = get_text_settings()
-        valid_overrides = {
-            key: value
-            for key, value in dict(config_overrides or {}).items()
-            if hasattr(base_text_settings, key)
-        }
+        valid_overrides = {key: value for key, value in cache_options.items() if hasattr(base_text_settings, key)}
         text_settings = base_text_settings.model_copy(update=valid_overrides)
+        # In-process calls can identify the actual model/settings and rule files.
+        # HTTP deployments must bump PICTURE_OCR_TEXT_CACHE_REVISION or restart
+        # picture workers together with changes to the remote text model/rules.
+        cache_options["_effective_settings"] = text_settings.model_dump(mode="json")
+        root = Path(__file__).resolve().parents[2] / "text"
+        cache_options["_resource_versions"] = {
+            str(path.relative_to(root)): (path.stat().st_mtime_ns, path.stat().st_size)
+            for folder, glob in (("config", "*.yaml"), ("prompts", "*.md"))
+            for path in sorted((root / folder).rglob(glob))
+        }
+    cache_key = _text_payload_cache_key(text, profile, cache_options, backend=backend or "local")
+
+    def load_payload() -> Any:
+        package_path = _write_ocr_text_package(ocr_result, run_id=run_id, work_dir=work_dir)
+        if backend:
+            return _run_text_api(
+                package_path, profile=profile, base_url=backend,
+                timeout_seconds=timeout_seconds, poll_interval_seconds=poll_interval_seconds,
+                config_overrides=config_overrides,
+            )
+        from text.api_pipeline import APICompliancePipeline
+
         pipeline = APICompliancePipeline(settings=text_settings, run_id=f"{run_id}_ocr_text_{uuid.uuid4().hex[:8]}")
         output = pipeline.execute([str(package_path)], profile=profile)
-        payload = {
+        return {
             "legacy_decision": output.legacy_decision,
             "metadata": dict(output.metadata or {}),
             "pipeline_run_id": output.pipeline_run_id,
         }
 
-    _store_text_payload(cache_key, payload)
+    payload, reused = _shared_text_payload(cache_key, load_payload, timeout_seconds)
+    if reused:
+        payload["metadata"] = {**dict(payload.get("metadata") or {}), "ocr_text_payload_cache_hit": True}
     return _findings_from_text_payload(payload, ocr_result)
 
 
