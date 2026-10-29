@@ -775,10 +775,13 @@ def test_pipeline_integration_cleaned_package(extended_cleaned_audio_package: Pa
     assert (pipeline.output_dir / "13_audit_package.jsonl").exists()
 
 
-def test_health_endpoint() -> None:
+def test_health_endpoint(monkeypatch, tmp_path: Path) -> None:
     from audio.server import app
 
-    client = TestClient(app)
-    response = client.get("/api/v1/health")
-    assert response.status_code == 200
-    assert response.json()["status"] == "healthy"
+    monkeypatch.setenv("COMPLIANCE_TASK_DB", str(tmp_path / "health.sqlite3"))
+    with TestClient(app) as client:
+        response = client.get("/api/v1/health")
+        assert response.status_code == 200
+        assert response.json()["status"] == "healthy"
+        assert response.json()["task_storage"] == "sqlite"
+        assert response.json()["model_readiness"] == "not_checked"
