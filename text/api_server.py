@@ -15,6 +15,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from starlette.concurrency import run_in_threadpool
 from common.contracts import ComplianceOutput
+from common.task_review import ReviewTaskNotFound, completed_task_review
 from common.task_runtime import ExecutionContext, ExecutionFailed, TaskRuntime, runtime_store
 from common.task_store import IdentityConflict, QueueFull, TaskRecord
 
@@ -394,6 +395,7 @@ def _artifact_path(task_id: str, name: str, task: dict[str, Any] | None = None) 
         "content_safety_review_tasks": "02d_content_safety_review_tasks.jsonl",
         "content_safety_review_results": "02e_content_safety_review_results.jsonl",
         "content_safety_final_decisions": "02f_content_safety_final_decisions.jsonl",
+        "privacy_decisions": "03c_privacy_policy_decisions.jsonl",
         "privacy_review_tasks": "03e_privacy_review_tasks.jsonl",
         "privacy_review_results": "03h_privacy_review_results.jsonl",
         "privacy_final_decisions": "03i_privacy_final_decisions.jsonl",
@@ -448,9 +450,11 @@ def _result_consistency(task_id: str, result_payload: dict[str, Any]) -> dict[st
 @app.get("/api/v1/review/tasks/{task_id}")
 def get_content_safety_review_tasks(task_id: str) -> dict[str, Any]:
     task = _load_task(task_id)
-    if task is not None and task["status"] in {TaskStatus.PENDING, TaskStatus.RUNNING}:
+    if task is None:
+        raise HTTPException(status_code=404, detail=f"Task {task_id} not found")
+    if task["status"] in {TaskStatus.PENDING, TaskStatus.RUNNING}:
         raise HTTPException(status_code=202, detail=f"Task is {task['status'].value}")
-    review_path = _artifact_path(task_id, "content_safety_review_tasks")
+    review_path = _artifact_path(task_id, "content_safety_review_tasks", task)
     if not review_path.exists():
         raise HTTPException(status_code=404, detail=f"Review tasks for {task_id} not found")
     tasks = read_jsonl(review_path)
@@ -463,36 +467,18 @@ def get_content_safety_review_tasks(task_id: str) -> dict[str, Any]:
 
 
 @app.post("/api/v1/review/tasks/{task_id}/decisions")
-async def submit_content_safety_review_decisions(task_id: str, submissions: list[dict[str, Any]]) -> dict[str, Any]:
-    review_path = _artifact_path(task_id, "content_safety_review_tasks")
-    result_path = _artifact_path(task_id, "content_safety_review_results")
-    initial_decision_path = _artifact_path(task_id, "content_safety_decisions")
-    final_decision_path = _artifact_path(task_id, "content_safety_final_decisions")
-    if not review_path.exists():
-        raise HTTPException(status_code=404, detail=f"Review tasks for {task_id} not found")
-    tasks = read_jsonl(review_path)
-    previous_results = read_jsonl(result_path) if result_path.exists() else []
-    results = list(previous_results) + merge_review_results(tasks, submissions)
-    initial_decisions = read_jsonl(initial_decision_path) if initial_decision_path.exists() else []
-    final_decisions = build_final_decisions(initial_decisions, tasks, results)
-    write_jsonl(results, result_path)
-    write_jsonl(final_decisions, final_decision_path)
-    return {
-        "task_id": task_id,
-        "review_result_count": len(results),
-        "artifact_path": str(result_path),
-        "final_decision_artifact_path": str(final_decision_path),
-        "results": results,
-        "final_decisions": final_decisions,
-    }
+def submit_content_safety_review_decisions(task_id: str, submissions: list[dict[str, Any]]) -> dict[str, Any]:
+    return _submit_review_decisions(task_id, submissions, kind="content_safety")
 
 
 @app.get("/api/v1/privacy/review/tasks/{task_id}")
 def get_privacy_review_tasks(task_id: str) -> dict[str, Any]:
     task = _load_task(task_id)
-    if task is not None and task["status"] in {TaskStatus.PENDING, TaskStatus.RUNNING}:
+    if task is None:
+        raise HTTPException(status_code=404, detail=f"Task {task_id} not found")
+    if task["status"] in {TaskStatus.PENDING, TaskStatus.RUNNING}:
         raise HTTPException(status_code=202, detail=f"Task is {task['status'].value}")
-    review_path = _artifact_path(task_id, "privacy_review_tasks")
+    review_path = _artifact_path(task_id, "privacy_review_tasks", task)
     if not review_path.exists():
         raise HTTPException(status_code=404, detail=f"Privacy review tasks for {task_id} not found")
     tasks = read_jsonl(review_path)
@@ -505,28 +491,50 @@ def get_privacy_review_tasks(task_id: str) -> dict[str, Any]:
 
 
 @app.post("/api/v1/privacy/review/tasks/{task_id}/decisions")
-async def submit_privacy_review_decisions(task_id: str, submissions: list[dict[str, Any]]) -> dict[str, Any]:
-    review_path = _artifact_path(task_id, "privacy_review_tasks")
-    result_path = _artifact_path(task_id, "privacy_review_results")
-    initial_decision_path = _artifact_path(task_id, "privacy_decisions")
-    final_decision_path = _artifact_path(task_id, "privacy_final_decisions")
-    if not review_path.exists():
-        raise HTTPException(status_code=404, detail=f"Privacy review tasks for {task_id} not found")
-    tasks = read_jsonl(review_path)
-    previous_results = read_jsonl(result_path) if result_path.exists() else []
-    results = list(previous_results) + merge_privacy_review_results(tasks, submissions)
-    initial_decisions = read_jsonl(initial_decision_path) if initial_decision_path.exists() else []
-    final_decisions = build_privacy_final_decisions(initial_decisions, tasks, results)
-    write_jsonl(results, result_path)
-    write_jsonl(final_decisions, final_decision_path)
-    return {
-        "task_id": task_id,
-        "review_result_count": len(results),
-        "artifact_path": str(result_path),
-        "final_decision_artifact_path": str(final_decision_path),
-        "results": results,
-        "final_decisions": final_decisions,
-    }
+def submit_privacy_review_decisions(task_id: str, submissions: list[dict[str, Any]]) -> dict[str, Any]:
+    return _submit_review_decisions(task_id, submissions, kind="privacy")
+
+
+def _submit_review_decisions(task_id: str, submissions: list[dict[str, Any]], *, kind: str) -> dict[str, Any]:
+    store = _runtime().store
+    try:
+        # Content and privacy review share one task lock; neither can lose the
+        # other's reference update. Old files stay immutable for concurrent GETs.
+        with completed_task_review(store, task_id) as record:
+            task = record.data
+            review_path = _artifact_path(task_id, f"{kind}_review_tasks", task)
+            result_path = _artifact_path(task_id, f"{kind}_review_results", task)
+            initial_path = _artifact_path(task_id, f"{kind}_decisions", task)
+            if not review_path.is_file():
+                raise HTTPException(status_code=404, detail=f"Review tasks for {task_id} not found")
+            tasks = read_jsonl(review_path)
+            previous = read_jsonl(result_path) if result_path.exists() else []
+            initial = read_jsonl(initial_path) if initial_path.exists() else []
+            merge = merge_privacy_review_results if kind == "privacy" else merge_review_results
+            finalize = build_privacy_final_decisions if kind == "privacy" else build_final_decisions
+            results = previous + merge(tasks, submissions)
+            final_decisions = finalize(initial, tasks, results)
+            revision_dir = review_path.parent / "reviews" / uuid.uuid4().hex
+            result_path = revision_dir / f"{kind}_review_results.jsonl"
+            final_path = revision_dir / f"{kind}_final_decisions.jsonl"
+            write_jsonl(results, result_path)
+            write_jsonl(final_decisions, final_path)
+            updates = {f"{kind}_review_results": str(result_path), f"{kind}_final_decisions": str(final_path)}
+            data = {**task, "artifact_paths": {**(task.get("artifact_paths") or {}), **updates}}
+            # Persist both reference views in one CAS. Original model decisions
+            # and exports are not silently recomputed by the review endpoint.
+            output = dict(task.get("compliance_output") or {})
+            metadata = dict(output.get("metadata") or {})
+            metadata["artifact_paths"] = {**(metadata.get("artifact_paths") or {}), **updates}
+            data["compliance_output"] = {**output, "metadata": metadata}
+            store.amend_completed(task_id, task, data)
+            return {"task_id": task_id, "review_result_count": len(results),
+                "artifact_path": str(result_path), "final_decision_artifact_path": str(final_path),
+                "results": results, "final_decisions": final_decisions}
+    except ReviewTaskNotFound as exc:
+        raise HTTPException(status_code=404, detail=f"Task {task_id} not found") from exc
+    except IdentityConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
 @app.get("/api/v1/tasks")

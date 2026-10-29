@@ -3,11 +3,11 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from datetime import datetime, timezone
-import fcntl
 import hashlib
 import json
 from typing import Any
 
+from common.task_review import ReviewTaskNotFound, completed_task_review
 from common.task_runtime import ExecutionContext, ExecutionFailed
 from common.task_store import IdentityConflict, TaskRecord, TaskStore
 from picture.application.use_cases import create_orchestrator
@@ -57,24 +57,11 @@ class PictureTaskRepository:
 
     @contextmanager
     def review(self, job_id: str):
-        # Local Linux filesystem lock: no SQLite write transaction during rendering.
-        lock_dir = self.store.path.parent / "review-locks"
-        lock_dir.mkdir(parents=True, exist_ok=True)
-        name = hashlib.sha256((self.store.namespace + ":" + job_id).encode()).hexdigest()
-        with (lock_dir / (name + ".lock")).open("a+b") as handle:
-            try:
-                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError as exc:
-                raise IdentityConflict("Picture review is already in progress") from exc
-            try:
-                record = self.store.get(job_id)
-                if record is None:
-                    raise JobNotFoundError(job_id)
-                if record.state != "completed":
-                    raise IdentityConflict("Only completed picture tasks can be reviewed")
+        try:
+            with completed_task_review(self.store, job_id) as record:
                 yield _ReviewRepository(self.store, record)
-            finally:
-                fcntl.flock(handle, fcntl.LOCK_UN)
+        except ReviewTaskNotFound as exc:
+            raise JobNotFoundError(job_id) from exc
 
 
 class _ReviewRepository(PictureTaskRepository):
