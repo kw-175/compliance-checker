@@ -6,6 +6,7 @@ import re
 from pathlib import Path
 from typing import Any
 
+from picture.domain.enums import FindingType
 from picture.domain.models import BBox, PictureFinding, PictureJob
 from video.application.operator_selection import ResolvedOperatorSelection
 from video.domain.models import FrameReference, TimeSpan, VideoRiskAnnotation
@@ -13,6 +14,7 @@ from video.domain.operators import CSA_LABELS, PII_TARGETS
 from video.domain.taxonomy import (
     map_moderation_category,
     map_picture_finding_category,
+    map_text_risk_category,
     recommended_actions_for_category,
     severity_for_category,
 )
@@ -151,17 +153,9 @@ def build_audio_risks(
 def _audio_bridge_category(record: dict[str, Any]) -> str:
     policy_tag = str(record.get("policy_tag") or "").strip().lower()
     risk_type = str(record.get("risk_type") or record.get("type") or "").strip().lower()
-    if policy_tag.startswith("content."):
-        return policy_tag
-    if policy_tag.startswith("pii."):
-        return "privacy." + policy_tag.split(".", 1)[1]
-    if risk_type.startswith("content."):
-        return risk_type
-    if risk_type:
-        if risk_type in {"violence", "hate_speech", "harassment", "self_harm", "illegal_instruction", "minor_harmful", "misleading", "values_violation", "jailbreak_attempt"}:
-            return "content." + risk_type.replace("hate_speech", "hate")
-        return "privacy." + risk_type
-    return "audio_pii"
+    return map_text_risk_category(risk_type, policy_tag) or (
+        "privacy." + risk_type if risk_type else "audio_pii"
+    )
 
 
 def _audio_bridge_span(record: dict[str, Any]) -> tuple[int, int]:
@@ -186,9 +180,10 @@ def _risk_from_picture_finding(
 ) -> VideoRiskAnnotation:
     category = map_picture_finding_category(finding)
     metadata = dict(finding.metadata or {})
-    source_modality = "ocr_text" if finding.text_span else "visual"
-    if str(finding.reason_code or "").startswith("OCR_"):
-        source_modality = "ocr_text"
+    source_modality = "ocr_text" if (
+        finding.finding_type in {FindingType.TEXT_PII, FindingType.TEXT_CONTENT}
+        or finding.text_span or str(finding.reason_code or "").startswith("OCR_")
+    ) else "visual"
     confidence = float(finding.score or 0.0)
     source_operator_id = str(metadata.get("operator_id") or "").strip().upper()
     if not source_operator_id:
@@ -359,6 +354,8 @@ def _safe_float(value: Any, default: float) -> float:
 
 
 def _source_operator_for_finding(category: str, finding: PictureFinding) -> str:
+    if finding.finding_type in {FindingType.TEXT_PII, FindingType.TEXT_CONTENT}:
+        return _source_operator_for_category(category)
     raw_category = str(finding.category or "").strip().lower()
     vpi_by_category = {
         "face": "VPI_001",
@@ -382,7 +379,7 @@ def _source_operator_for_category(category: str) -> str:
     normalized = str(category or "").strip().lower()
     if normalized.startswith("content."):
         for operator_id, label in CSA_LABELS.items():
-            if normalized == label or normalized == label.replace("content.pornographic", "content.sexual"):
+            if normalized == label or normalized.startswith(label + "."):
                 return operator_id
         aliases = {
             "content.sexual": "CSA_002",
@@ -399,7 +396,10 @@ def _source_operator_for_category(category: str) -> str:
             "content.scam": "CSA_009",
             "content.fraud": "CSA_009",
         }
-        return aliases.get(normalized, "")
+        for alias, operator_id in aliases.items():
+            if normalized == alias or normalized.startswith(alias + "."):
+                return operator_id
+        return ""
     privacy = normalized.replace("privacy.", "")
     for operator_id, targets in PII_TARGETS.items():
         if privacy in {str(item).lower() for item in targets}:

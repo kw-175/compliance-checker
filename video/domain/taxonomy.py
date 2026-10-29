@@ -5,8 +5,9 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from picture.domain.enums import SafetyCategory
+from picture.domain.enums import FindingType, SafetyCategory
 from picture.domain.models import PictureFinding, PictureModerationResult
+from video.domain.operators import CSA_LABELS, PII_TARGETS
 
 PRIVACY_CATEGORIES = {
     "privacy.face",
@@ -64,9 +65,51 @@ _SAFETY_CATEGORY_MAP = {
 }
 
 
+_TEXT_CONTENT_ALIASES = {
+    "political_sensitive": "content.political",
+    "pornographic_content": "content.pornographic",
+    "sexual": "content.pornographic",
+    "sexual_content": "content.pornographic",
+    "violence": "content.violent",
+    "hate_speech": "content.hate",
+    "jailbreak_attempt": "content.jailbreak",
+}
+_TEXT_CONTENT_ALIASES.update({label.split(".", 1)[1]: label for label in CSA_LABELS.values()})
+_TEXT_PRIVACY_TYPES = frozenset().union(*PII_TARGETS.values())
+
+
+def map_text_risk_category(risk_type: str, policy_tag: str = "", finding_type: str = "") -> str:
+    """Preserve text taxonomy and subtypes, without reclassifying the content."""
+    risk = str(risk_type or "").strip().lower()
+    policy = str(policy_tag or "").strip().lower()
+    for value in (policy, risk):
+        if value.startswith(("content.", "privacy.")):
+            return value
+        if value.startswith("pii."):
+            return "privacy." + value.split(".", 1)[1]
+    if finding_type == FindingType.TEXT_PII.value:
+        return "privacy." + (risk or "unknown")
+    if risk in _TEXT_CONTENT_ALIASES:
+        return _TEXT_CONTENT_ALIASES[risk]
+    if finding_type == FindingType.TEXT_CONTENT.value:
+        return "content." + (risk or "unknown")
+    if risk in _TEXT_PRIVACY_TYPES:
+        return "privacy." + risk
+    return ""
+
+
 def map_picture_finding_category(finding: PictureFinding) -> str:
     """Map a picture finding into the stable video risk taxonomy."""
     category = str(finding.category or "").strip().lower()
+    if finding.finding_type in {FindingType.TEXT_PII, FindingType.TEXT_CONTENT}:
+        raw = (finding.metadata or {}).get("text_pipeline_finding") or {}
+        if not isinstance(raw, dict):
+            raw = {}
+        return map_text_risk_category(
+            str(raw.get("risk_type") or category),
+            str(raw.get("policy_tag") or finding.label or ""),
+            finding.finding_type.value,
+        )
     if category in _PICTURE_CATEGORY_MAP:
         return _PICTURE_CATEGORY_MAP[category]
     reason = str(finding.reason_code or "").strip().lower()
