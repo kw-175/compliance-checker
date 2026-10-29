@@ -114,7 +114,7 @@ def run_text_pipeline_for_ocr(
     the configured local/API provider and therefore reuses the already running
     text-compliance Qwen endpoint.
     """
-    audit_index = _build_ocr_audit_index(ocr_result)
+    audit_index = _build_ocr_audit_index(ocr_result, include_offsets=False)
     text = str(audit_index.get("text") or "")
     block_spans = list(audit_index.get("block_spans") or [])
     if not text.strip() or not block_spans:
@@ -231,7 +231,7 @@ def _write_ocr_text_package(ocr_result: OCRLayoutResult, *, run_id: str, work_di
     package_dir = Path(work_dir) / "ocr_text_compliance"
     package_dir.mkdir(parents=True, exist_ok=True)
     package_path = package_dir / "cleaned_docs.jsonl"
-    audit_index = _build_ocr_audit_index(ocr_result)
+    audit_index = _build_ocr_audit_index(ocr_result, include_offsets=False)
     block_spans = list(audit_index.get("block_spans") or [])
     layout_path = package_dir / "ocr_layout_blocks.jsonl"
     layout_records = [
@@ -278,15 +278,17 @@ def _write_ocr_text_package(ocr_result: OCRLayoutResult, *, run_id: str, work_di
 
 
 def _build_ocr_block_spans(ocr_result: OCRLayoutResult) -> list[dict[str, Any]]:
-    return list(_build_ocr_audit_index(ocr_result).get("block_spans") or [])
+    return list(_build_ocr_audit_index(ocr_result, include_offsets=False).get("block_spans") or [])
 
 
-def _build_ocr_audit_index(ocr_result: OCRLayoutResult) -> dict[str, Any]:
+def _build_ocr_audit_index(ocr_result: OCRLayoutResult, *, include_offsets: bool = True) -> dict[str, Any]:
     """
     Build the exact text sent to text compliance and a deterministic OCR offset map.
 
     The text compliance service returns character spans against this virtual string,
     so every non-virtual character must be traceable back to one OCR block.
+    Text/span consumers skip the per-character dictionaries; explicit audit
+    callers retain the original detailed map without changing canonical offsets.
     """
     cursor = 0
     spans: list[dict[str, Any]] = []
@@ -298,21 +300,23 @@ def _build_ocr_audit_index(ocr_result: OCRLayoutResult) -> dict[str, Any]:
             continue
         if parts:
             parts.append("\n")
-            offset_map.append({"index": cursor, "virtual": True, "char": "\n"})
+            if include_offsets:
+                offset_map.append({"index": cursor, "virtual": True, "char": "\n"})
             cursor += 1
         start = cursor
         end = start + len(text)
-        for local_index, char in enumerate(text):
-            offset_map.append(
-                {
-                    "index": start + local_index,
-                    "virtual": False,
-                    "ocr_block_index": index,
-                    "block_id": f"ocr_block_{index + 1:04d}",
-                    "local_char_index": local_index,
-                    "char": char,
-                }
-            )
+        if include_offsets:
+            for local_index, char in enumerate(text):
+                offset_map.append(
+                    {
+                        "index": start + local_index,
+                        "virtual": False,
+                        "ocr_block_index": index,
+                        "block_id": f"ocr_block_{index + 1:04d}",
+                        "local_char_index": local_index,
+                        "char": char,
+                    }
+                )
         parts.append(text)
         cursor = max(cursor, end)
         spans.extend(_ocr_unit_spans_for_block(block, index, start))
@@ -1054,7 +1058,7 @@ def _map_text_to_spotting_instance(
             if key not in seen_boxes:
                 seen_boxes.add(key)
                 regions.append(region)
-    audit_text = str(_build_ocr_audit_index(ocr_result).get("text") or "")
+    audit_text = str(_build_ocr_audit_index(ocr_result, include_offsets=False).get("text") or "")
     span_end = end if end is not None else (start or 0) + len(text_span)
     if start is not None and 0 <= start < span_end <= len(audit_text) and audit_text[start:span_end] == text_span:
         units = _ocr_units_for_span(ocr_result, start=start, end=span_end)
