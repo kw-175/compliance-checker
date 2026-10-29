@@ -202,6 +202,15 @@ class TaskStore:
             rows = db.execute("SELECT state,count(*) FROM runtime_tasks WHERE namespace=? GROUP BY state", (self.namespace,)).fetchall()
         return {**dict.fromkeys(("queued", "running", "completed", "failed"), 0), **{r[0]: r[1] for r in rows}}
 
+    def summaries(self, limit: int = 50) -> list[dict[str, Any]]:
+        if not 1 <= limit <= 500:
+            raise ValueError("Summary limit must be between 1 and 500")
+        with self._transaction() as db:
+            self._expire(db)
+            rows = db.execute("""SELECT task_id,state,created_at,completed_at FROM runtime_tasks
+                WHERE namespace=? ORDER BY created_at DESC,rowid DESC LIMIT ?""", (self.namespace, limit)).fetchall()
+        return [dict(row) for row in rows]
+
     def claim(self, owner: str) -> TaskRecord | None:
         if not owner:
             raise ValueError("owner is required")

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import logging
 import json
 import shutil
@@ -9,8 +10,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+
+from starlette.concurrency import run_in_threadpool
+from common.contracts import ComplianceOutput
+from common.task_runtime import ExecutionContext, ExecutionFailed, TaskRuntime, runtime_store
+from common.task_store import IdentityConflict, QueueFull, TaskRecord
 
 from text.api_clients import resolve_provider_config
 from text.api_content_safety_service import check_content_safety
@@ -29,7 +35,6 @@ from text.steps.privacy_review import build_final_decisions as build_privacy_fin
 
 logger = logging.getLogger(__name__)
 
-_tasks: dict[str, dict[str, Any]] = {}
 _OPERATOR_PIPELINE_PROFILE = {
     "CMP_001": "privacy_only",
     "CMP_002": "safety_only",
@@ -59,6 +64,8 @@ def _effective_request(modality: str, task_id: str, payload: dict[str, Any]) -> 
         "idempotency_key": str(payload.get("idempotency_key") or ""),
         "remote_task_id": task_id,
         "modality": modality,
+        "root_task_id": str(payload.get("root_task_id") or task_id),
+        "parent_task_id": str(payload.get("parent_task_id") or ""),
         "operator_id": operator_id,
         "operator_catalog_version": str(payload.get("operator_catalog_version") or _OPERATOR_CATALOG_VERSION),
         "requested_operator_ids": requested,
@@ -77,7 +84,9 @@ def _error_info(code: str, stage: str, message: str, retryable: bool = False) ->
 
 
 def _task_info(task_id: str) -> CheckTaskInfo:
-    task = _tasks[task_id]
+    task = _load_task(task_id)
+    if task is None:
+        raise HTTPException(status_code=404, detail=f"Task {task_id} not found")
     status = task["status"]
     effective = dict(task.get("effective_request") or {})
     return CheckTaskInfo(
@@ -100,24 +109,81 @@ def _task_info(task_id: str) -> CheckTaskInfo:
     )
 
 
-def _existing_task_id_for(payload: dict[str, Any]) -> str:
-    idempotency_key = str(payload.get("idempotency_key") or "").strip()
-    platform_task_id = str(payload.get("platform_task_id") or "").strip()
-    if not idempotency_key and not platform_task_id:
-        return ""
-    for task_id, task in _tasks.items():
-        effective = dict(task.get("effective_request") or {})
-        if idempotency_key and effective.get("idempotency_key") == idempotency_key:
-            return task_id
-        if platform_task_id and effective.get("platform_task_id") == platform_task_id:
-            return task_id
-    return ""
+def _runtime() -> TaskRuntime:
+    runtime = getattr(app.state, "task_runtime", None)
+    if runtime is None:
+        raise HTTPException(status_code=503, detail="Task runtime is not ready", headers={"Retry-After": "1"})
+    return runtime
+
+
+def _snapshot(record: TaskRecord) -> dict[str, Any]:
+    task = dict(record.data)
+    task.update(task_id=record.task_id,
+        status=TaskStatus("pending" if record.state == "queued" else record.state),
+        created_at=datetime.fromtimestamp(record.created_at, timezone.utc),
+        completed_at=datetime.fromtimestamp(record.completed_at, timezone.utc) if record.completed_at is not None else None)
+    if record.state == "completed" and task.get("compliance_output"):
+        task["result"] = task["compliance_output"].get("legacy_decision")
+    if record.state == "failed":
+        task["error"] = record.error
+        task["error_info"] = _error_info(record.error_code, "text_pipeline", record.error,
+                                         retryable=record.error_code == "TASK_INTERRUPTED")
+    return task
+
+
+def _load_task(task_id: str) -> dict[str, Any] | None:
+    record = _runtime().store.get(task_id)
+    return _snapshot(record) if record is not None else None
+
+
+def _settings_fingerprint(overrides: dict[str, Any]) -> str:
+    # Hash, do not copy default credentials into persistent request metadata.
+    data = _settings_with_overrides(overrides).model_dump(mode="json")
+    return hashlib.sha256(json.dumps(data, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
+
+def _enqueue(task_id: str, paths: list[str], overrides: dict[str, Any], contract: dict[str, Any], *,
+             upload_identity: str = "") -> tuple[TaskRecord, bool]:
+    # Transport identity is not a model option. Keep lineage in the request
+    # fingerprint so a reused key cannot silently attach to a different root.
+    options = {key: value for key, value in overrides.items()
+               if key not in {"idempotency_key", "platform_task_id", "root_task_id", "parent_task_id"}}
+    try:
+        settings_hash = _settings_fingerprint(options)
+        request = {"package_paths": paths, "config_overrides": options, "settings_fingerprint": settings_hash,
+                   "root_task_id": str(contract.get("root_task_id") or ""),
+                   "parent_task_id": str(contract.get("parent_task_id") or "")}
+        identity = {**request, "package_paths": upload_identity or paths}
+        fingerprint = hashlib.sha256(json.dumps(identity, sort_keys=True, ensure_ascii=False,
+                                                allow_nan=False).encode()).hexdigest()
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(status_code=422, detail=f"Invalid task options: {exc}") from exc
+    data = {"result": None, "error": None, "compliance_output": None, "stage": "queued", "progress": 0,
+            "effective_request": _effective_request("text", task_id, contract), "warnings": [], "error_info": None}
+    try:
+        return _runtime().store.submit(task_id, request, data, fingerprint=fingerprint,
+            keys={"idempotency": str(contract.get("idempotency_key") or ""),
+                  "platform": str(contract.get("platform_task_id") or "")},
+            scope=str(overrides.get("tenant_id") or ""),
+            root_task_id=str(contract.get("root_task_id") or ""),
+            parent_task_id=str(contract.get("parent_task_id") or ""))
+    except QueueFull as exc:
+        raise HTTPException(status_code=429, detail=str(exc), headers={"Retry-After": "1"}) from exc
+    except IdentityConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
-    yield
+    runtime = TaskRuntime(runtime_store("text"), _run_api_pipeline)
+    app.state.task_runtime = runtime
+    runtime.start()
+    try:
+        yield
+    finally:
+        await run_in_threadpool(runtime.stop)
+        app.state.task_runtime = None
 
 
 app = FastAPI(
@@ -133,10 +199,6 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
-
-
-def _utcnow() -> datetime:
-    return datetime.now(timezone.utc)
 
 
 def _settings_with_overrides(config_overrides: dict[str, Any]):
@@ -158,34 +220,28 @@ def _resolve_pipeline_profile(config_overrides: dict[str, Any]) -> str:
     return _OPERATOR_PIPELINE_PROFILE.get(operator_id, "full")
 
 
-def _run_api_pipeline(task_id: str, package_paths: list[str], config_overrides: dict[str, Any]) -> None:
-    task = _tasks[task_id]
-    task["status"] = TaskStatus.RUNNING
-    task["stage"] = "pipeline"
-    task["progress"] = 35
+def _run_api_pipeline(context: ExecutionContext) -> dict[str, Any]:
+    request = context.record.request
+    task = dict(context.data)
+    task.update(stage="pipeline", progress=35)
+    context.publish(task)
+    overrides = request["config_overrides"]
+    if _settings_fingerprint(overrides) != request["settings_fingerprint"]:
+        raise ExecutionFailed("Effective settings changed while task was queued; resubmit with a new key",
+                              "TASK_CONFIGURATION_CHANGED")
     try:
-        settings = _settings_with_overrides(config_overrides)
-        pipeline_profile = _resolve_pipeline_profile(config_overrides)
-        pipeline = APICompliancePipeline(settings=settings, run_id=task_id)
-        compliance_output = pipeline.execute(package_paths, profile=pipeline_profile)
-
-        task["status"] = TaskStatus.COMPLETED
-        task["completed_at"] = _utcnow()
-        task["result"] = compliance_output.legacy_decision
-        task["compliance_output"] = compliance_output
-        task["artifact_paths"] = compliance_output.metadata.get("artifact_paths", {})
-        task["stage"] = "completed"
-        task["progress"] = 100
+        settings = _settings_with_overrides(overrides)
+        pipeline = APICompliancePipeline(settings=settings, run_id=context.record.task_id)
+        output = pipeline.execute(request["package_paths"], profile=_resolve_pipeline_profile(overrides))
     except Exception as exc:
-        logger.exception("API task %s failed", task_id)
-        task["status"] = TaskStatus.FAILED
-        task["completed_at"] = _utcnow()
-        task["error"] = str(exc)
-        task["error_info"] = _error_info("TEXT_PIPELINE_FAILED", "text_pipeline", str(exc), retryable=False)
+        raise ExecutionFailed(str(exc), "TEXT_PIPELINE_FAILED") from exc
+    task.update(result=None, compliance_output=output.model_dump(mode="json"),
+                artifact_paths=output.metadata.get("artifact_paths", {}), stage="completed", progress=100)
+    return task
 
 
 @app.get("/api/v1/health")
-async def health_check() -> dict[str, Any]:
+def health_check() -> dict[str, Any]:
     settings = get_settings()
     try:
         provider = resolve_provider_config(settings)
@@ -194,6 +250,7 @@ async def health_check() -> dict[str, Any]:
     except Exception:
         provider_mode = "unconfigured"
         provider_model = ""
+    counts = _runtime().store.counts()
     return {
         "status": "healthy",
         "service": "text-api-compliance-checker",
@@ -204,45 +261,26 @@ async def health_check() -> dict[str, Any]:
         "local_model_configured": bool(settings.local_compliance_model),
         "provider_mode": provider_mode,
         "provider_model": provider_model,
-        "active_tasks": sum(1 for task in _tasks.values() if task["status"] == TaskStatus.RUNNING),
+        "active_tasks": counts["running"],
+        "queued_tasks": counts["queued"],
+        "task_storage": "sqlite",
+        "model_readiness": "not_checked",
     }
 
 
 @app.post("/api/v1/check", response_model=CheckTaskInfo)
-async def submit_check(request: CheckRequest, background_tasks: BackgroundTasks) -> CheckTaskInfo:
-    contract_payload = {
-        **request.config_overrides,
-        "contract_version": request.contract_version,
-        "platform_task_id": request.platform_task_id,
-        "idempotency_key": request.idempotency_key,
-        "operator_id": request.operator_id,
-        "operator_catalog_version": request.operator_catalog_version,
-    }
-    existing_task_id = _existing_task_id_for(contract_payload)
-    if existing_task_id:
-        return _task_info(existing_task_id)
-    task_id = uuid.uuid4().hex
-    _tasks[task_id] = {
-        "task_id": task_id,
-        "status": TaskStatus.PENDING,
-        "created_at": _utcnow(),
-        "completed_at": None,
-        "result": None,
-        "error": None,
-        "compliance_output": None,
-        "stage": "accepted",
-        "progress": 0,
-        "effective_request": _effective_request("text", task_id, contract_payload),
-        "warnings": [],
-        "error_info": None,
-    }
-    background_tasks.add_task(_run_api_pipeline, task_id, request.package_paths, request.config_overrides)
-    return _task_info(task_id)
+def submit_check(request: CheckRequest) -> CheckTaskInfo:
+    overrides = dict(request.config_overrides)
+    if request.operator_id:
+        overrides["operator_id"] = request.operator_id
+    contract = {**overrides, **request.model_dump(exclude={"config_overrides", "package_paths", "input_paths"})}
+    contract["operator_id"] = request.operator_id or str(overrides.get("operator_id") or "")
+    record, _ = _enqueue(uuid.uuid4().hex, request.package_paths, overrides, contract)
+    return _task_info(record.task_id)
 
 
 @app.post("/api/v1/check-file", response_model=CheckTaskInfo)
-async def submit_check_file(
-    background_tasks: BackgroundTasks,
+def submit_check_file(
     file: UploadFile = File(...),
     config_overrides: str = Form("{}"),
 ) -> CheckTaskInfo:
@@ -252,9 +290,6 @@ async def submit_check_file(
         raise HTTPException(status_code=400, detail=f"config_overrides must be JSON: {exc}")
     if not isinstance(overrides, dict):
         raise HTTPException(status_code=400, detail="config_overrides must be a JSON object")
-    existing_task_id = _existing_task_id_for(overrides)
-    if existing_task_id:
-        return _task_info(existing_task_id)
 
     task_id = uuid.uuid4().hex
     settings = get_settings()
@@ -262,44 +297,36 @@ async def submit_check_file(
     upload_dir = Path(settings.upload_dir) / task_id
     upload_dir.mkdir(parents=True, exist_ok=True)
     input_path = upload_dir / filename
-    with input_path.open("wb") as handle:
-        shutil.copyfileobj(file.file, handle)
-
-    _tasks[task_id] = {
-        "task_id": task_id,
-        "status": TaskStatus.PENDING,
-        "created_at": _utcnow(),
-        "completed_at": None,
-        "result": None,
-        "error": None,
-        "compliance_output": None,
-        "stage": "accepted",
-        "progress": 0,
-        "effective_request": _effective_request("text", task_id, overrides),
-        "warnings": [],
-        "error_info": None,
-    }
-    background_tasks.add_task(_run_api_pipeline, task_id, [str(input_path)], overrides)
-    return _task_info(task_id)
+    digest = hashlib.sha256()
+    try:
+        with input_path.open("wb") as handle:
+            while chunk := file.file.read(1024 * 1024):
+                handle.write(chunk)
+                digest.update(chunk)
+        record, created = _enqueue(task_id, [str(input_path)], overrides, overrides,
+            upload_identity=json.dumps([filename, digest.hexdigest()]))
+    except BaseException:
+        shutil.rmtree(upload_dir)
+        raise
+    if not created:
+        shutil.rmtree(upload_dir)
+    return _task_info(record.task_id)
 
 
 @app.post("/api/v2/text/content-safety/check", response_model=ContentSafetyBatchCheckResponse)
-async def content_safety_check(request: ContentSafetyBatchCheckRequest) -> ContentSafetyBatchCheckResponse:
+def content_safety_check(request: ContentSafetyBatchCheckRequest) -> ContentSafetyBatchCheckResponse:
     settings = get_settings()
     return check_content_safety(request, settings=settings)
 
 
 @app.get("/api/v1/status/{task_id}", response_model=CheckTaskInfo)
-async def get_task_status(task_id: str) -> CheckTaskInfo:
-    task = _tasks.get(task_id)
-    if task is None:
-        raise HTTPException(status_code=404, detail=f"Task {task_id} not found")
+def get_task_status(task_id: str) -> CheckTaskInfo:
     return _task_info(task_id)
 
 
 @app.get("/api/v1/result/{task_id}")
-async def get_task_result(task_id: str) -> dict[str, Any]:
-    task = _tasks.get(task_id)
+def get_task_result(task_id: str) -> dict[str, Any]:
+    task = _load_task(task_id)
     if task is None:
         raise HTTPException(status_code=404, detail=f"Task {task_id} not found")
     if task["status"] in {TaskStatus.PENDING, TaskStatus.RUNNING}:
@@ -307,10 +334,10 @@ async def get_task_result(task_id: str) -> dict[str, Any]:
     if task["status"] == TaskStatus.FAILED:
         raise HTTPException(status_code=500, detail=task["error"] or "Task failed")
 
-    compliance_output = task["compliance_output"]
-    final_decision_path = _artifact_path(task_id, "content_safety_final_decisions")
+    compliance_output = ComplianceOutput.model_validate(task["compliance_output"])
+    final_decision_path = _artifact_path(task_id, "content_safety_final_decisions", task)
     final_decisions = read_jsonl(final_decision_path) if final_decision_path.exists() else []
-    privacy_final_decision_path = _artifact_path(task_id, "privacy_final_decisions")
+    privacy_final_decision_path = _artifact_path(task_id, "privacy_final_decisions", task)
     privacy_final_decisions = read_jsonl(privacy_final_decision_path) if privacy_final_decision_path.exists() else []
     user_document_explanations = [
         {
@@ -345,7 +372,7 @@ async def get_task_result(task_id: str) -> dict[str, Any]:
         "privacy_final_decisions": privacy_final_decisions,
         "privacy_review_task_count": sum(int(item.get("review_task_count", 0) or 0) for item in privacy_final_decisions),
         "legacy_decision": compliance_output.legacy_decision,
-        "artifact_records": _inline_artifact_records(task_id),
+        "artifact_records": _inline_artifact_records(task_id, task),
         "effective_request": task.get("effective_request") or {},
         "warnings": task.get("warnings") or [],
         "error_info": task.get("error_info"),
@@ -355,8 +382,9 @@ async def get_task_result(task_id: str) -> dict[str, Any]:
     return result_payload
 
 
-def _artifact_path(task_id: str, name: str) -> Path:
-    task = _tasks.get(task_id)
+def _artifact_path(task_id: str, name: str, task: dict[str, Any] | None = None) -> Path:
+    if task is None:
+        task = _load_task(task_id)
     artifact_paths = dict((task or {}).get("artifact_paths") or {})
     if artifact_paths.get(name):
         return Path(str(artifact_paths[name]))
@@ -373,8 +401,9 @@ def _artifact_path(task_id: str, name: str) -> Path:
     return settings.work_dir / task_id / default_names[name]
 
 
-def _inline_artifact_records(task_id: str) -> dict[str, Any]:
-    task = _tasks.get(task_id) or {}
+def _inline_artifact_records(task_id: str, task: dict[str, Any] | None = None) -> dict[str, Any]:
+    if task is None:
+        task = _load_task(task_id) or {}
     artifact_paths = dict(task.get("artifact_paths") or {})
     records: dict[str, Any] = {}
     for name, raw_path in artifact_paths.items():
@@ -392,7 +421,9 @@ def _inline_artifact_records(task_id: str) -> dict[str, Any]:
 
 
 def _result_consistency(task_id: str, result_payload: dict[str, Any]) -> dict[str, Any]:
-    artifact_records = _inline_artifact_records(task_id)
+    artifact_records = result_payload.get("artifact_records")
+    if not isinstance(artifact_records, dict):
+        artifact_records = _inline_artifact_records(task_id)
     evidence_count = 0
     for key in ("privacy", "content_safety", "annotation"):
         value = artifact_records.get(key)
@@ -415,8 +446,8 @@ def _result_consistency(task_id: str, result_payload: dict[str, Any]) -> dict[st
 
 
 @app.get("/api/v1/review/tasks/{task_id}")
-async def get_content_safety_review_tasks(task_id: str) -> dict[str, Any]:
-    task = _tasks.get(task_id)
+def get_content_safety_review_tasks(task_id: str) -> dict[str, Any]:
+    task = _load_task(task_id)
     if task is not None and task["status"] in {TaskStatus.PENDING, TaskStatus.RUNNING}:
         raise HTTPException(status_code=202, detail=f"Task is {task['status'].value}")
     review_path = _artifact_path(task_id, "content_safety_review_tasks")
@@ -457,8 +488,8 @@ async def submit_content_safety_review_decisions(task_id: str, submissions: list
 
 
 @app.get("/api/v1/privacy/review/tasks/{task_id}")
-async def get_privacy_review_tasks(task_id: str) -> dict[str, Any]:
-    task = _tasks.get(task_id)
+def get_privacy_review_tasks(task_id: str) -> dict[str, Any]:
+    task = _load_task(task_id)
     if task is not None and task["status"] in {TaskStatus.PENDING, TaskStatus.RUNNING}:
         raise HTTPException(status_code=202, detail=f"Task is {task['status'].value}")
     review_path = _artifact_path(task_id, "privacy_review_tasks")
@@ -499,16 +530,13 @@ async def submit_privacy_review_decisions(task_id: str, submissions: list[dict[s
 
 
 @app.get("/api/v1/tasks")
-async def list_tasks(limit: int = 50) -> list[dict[str, Any]]:
-    ordered = sorted(_tasks.values(), key=lambda task: task["created_at"], reverse=True)[:limit]
+def list_tasks(limit: int = Query(50, ge=1, le=500)) -> list[dict[str, Any]]:
     return [
-        {
-            "task_id": task["task_id"],
-            "status": task["status"].value,
-            "created_at": task["created_at"].isoformat(),
-            "completed_at": task["completed_at"].isoformat() if task["completed_at"] else None,
-        }
-        for task in ordered
+        {"task_id": row["task_id"],
+         "status": "pending" if row["state"] == "queued" else row["state"],
+         "created_at": datetime.fromtimestamp(row["created_at"], timezone.utc).isoformat(),
+         "completed_at": datetime.fromtimestamp(row["completed_at"], timezone.utc).isoformat() if row["completed_at"] is not None else None}
+        for row in _runtime().store.summaries(limit)
     ]
 
 
@@ -516,4 +544,4 @@ if __name__ == "__main__":
     import uvicorn
 
     settings = get_settings()
-    uvicorn.run("text.api_server:app", host=settings.server_host, port=settings.api_server_port, reload=True)
+    uvicorn.run("text.api_server:app", host=settings.server_host, port=settings.api_server_port, reload=False)
