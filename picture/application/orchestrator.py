@@ -113,7 +113,7 @@ _VISUAL_SAFETY_LABEL_ALIASES = {
     "visual.harassment": {"harassment", "abuse"},
     "visual.self_harm": {"self_harm", "suicide", SafetyCategory.SELF_HARM.value},
     "visual.illegal_instruction": {"dangerous", "weapon", "drug", SafetyCategory.DANGEROUS.value},
-    "visual.minor_harmful": {"minor_harmful", "minor"},
+    "visual.minor_harmful": {"minor_harmful", "minor", "child_harm", "未成年人有害内容"},
     "visual.misleading": {"misleading", "fraud", "scam"},
     "visual.values_violation": {"values_violation"},
     "visual.jailbreak": {"jailbreak", "prompt_injection"},
@@ -934,6 +934,7 @@ class PictureComplianceOrchestrator:
                         explanation=str((item.get("local_review") or {}).get("reason_zh") or item.get("description") or explanation or _default_safety_explanation(cat_value, object_name)),
                         metadata={
                             "moderation_result": True,
+                            "selected_visual_safety_labels": list((moderation.metadata or {}).get("selected_visual_safety_labels") or []),
                             "review_required": review_required,
                             "evidence_regions": [item],
                             "localization_status": str(item.get("localization_status") or ("localized_by_sam3_mask" if region and region.mask_path else "localized_by_sam3")),
@@ -983,6 +984,7 @@ class PictureComplianceOrchestrator:
                         explanation=explanation or _default_safety_explanation(cat_value, object_name),
                         metadata={
                             "moderation_result": True,
+                            "selected_visual_safety_labels": list((moderation.metadata or {}).get("selected_visual_safety_labels") or []),
                             "review_required": True,
                             "localization_status": "unlocalized",
                             "localization_required": True,
@@ -1034,6 +1036,7 @@ class PictureComplianceOrchestrator:
                     explanation=finding_explanation,
                     metadata={
                         "moderation_result": True,
+                        "selected_visual_safety_labels": list((moderation.metadata or {}).get("selected_visual_safety_labels") or []),
                         "review_required": review_required,
                         "evidence_regions": evidence_for_category,
                         "qwen_evidence_hints": qwen_hints_for_category,
@@ -1245,6 +1248,49 @@ class PictureComplianceOrchestrator:
             return findings
         return [finding for finding in findings if self._finding_matches(finding, targets)]
 
+    def _select_moderation_metadata(
+        self, metadata: dict[str, Any], aliases: set[str],
+    ) -> tuple[dict[str, Any], list[SafetyCategory]]:
+        """Match explicit category/subtype tokens, never free-form negated prose."""
+        selected = dict(metadata)
+        categories: list[SafetyCategory] = []
+
+        def matches(item: dict[str, Any], category: str = "") -> bool:
+            return bool(aliases.intersection({
+                str(category or item.get("category") or "").strip().lower(),
+                str(item.get("risk_subtype") or "").strip().lower(),
+                str(item.get("risk_subtype_zh") or "").strip().lower(),
+            }))
+
+        def add_category(value: Any) -> None:
+            for category in self._metadata_values_to_safety_categories([value]):
+                if category not in categories:
+                    categories.append(category)
+
+        details = metadata.get("category_details") or {}
+        selected["category_details"] = {}
+        for key, detail in details.items():
+            if _category_detail_substantive(detail) and matches(detail, str(key)):
+                selected["category_details"][key] = dict(detail)
+                add_category(key)
+
+        keys = ("violations", "localized_violations", "evidence_regions", "qwen_evidence_hints")
+        # Preserve localization records linked to a selected violation even when
+        # the localizer does not repeat the subtype in every record.
+        ids = {
+            str(item["violation_id"])
+            for key in keys for item in metadata.get(key) or []
+            if isinstance(item, dict) and item.get("violation_id") and matches(item)
+        }
+        for key in keys:
+            if key not in metadata:
+                continue
+            selected[key] = [dict(item) for item in metadata.get(key) or [] if isinstance(item, dict)
+                             and (matches(item) or (item.get("violation_id") and str(item["violation_id"]) in ids))]
+            for item in selected[key]:
+                add_category(item.get("category"))
+        return selected, categories
+
     def _filter_selected_moderation(
         self,
         job: PictureJob,
@@ -1255,13 +1301,14 @@ class PictureComplianceOrchestrator:
             return moderation
         aliases = self._expanded_aliases(labels, _VISUAL_SAFETY_LABEL_ALIASES)
         categories = [category for category in moderation.categories if str(category.value if hasattr(category, "value") else category).lower() in aliases]
-        metadata_categories = self._moderation_metadata_categories(moderation.metadata or {})
-        for category in metadata_categories:
-            if category.value in aliases and category not in categories:
+        metadata, selected_categories = self._select_moderation_metadata(moderation.metadata or {}, aliases)
+        metadata_categories = self._moderation_metadata_categories(metadata)
+        for category in metadata_categories + selected_categories:
+            if (category.value in aliases or category in selected_categories) and category not in categories:
                 categories.append(category)
         scores = {
             key: value for key, value in moderation.scores.items()
-            if str(key).lower() in aliases
+            if str(key).lower() in aliases | {category.value for category in categories}
         }
         for category in categories:
             if category != SafetyCategory.SAFE:
@@ -1276,7 +1323,6 @@ class PictureComplianceOrchestrator:
                 for category in categories
                 if category != SafetyCategory.SAFE
             ]
-        metadata = dict(moderation.metadata or {})
         if not categories and not reason_codes and not moderation.is_safe and (
             metadata.get("degraded") or metadata.get("review_required")
         ):

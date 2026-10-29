@@ -609,7 +609,7 @@ def _extract_findings(document: dict[str, Any], ocr_result: OCRLayoutResult) -> 
         text_span = text_span.strip()
         start = _optional_int(span.get("start") if span else item.get("start"))
         end = _optional_int(span.get("end") if span else item.get("end"))
-        dedupe_key = f"{finding_type.value}:{risk_type}:{text_span}:{item.get('finding_id', '')}"
+        dedupe_key = f"{finding_type.value}:{risk_type}:{text_span}:{start}:{end}:{item.get('finding_id', '')}"
         if dedupe_key in seen:
             continue
         seen.add(dedupe_key)
@@ -926,7 +926,7 @@ def _map_text_to_region(
     end: int | None = None,
 ) -> RegionMask | None:
     if text_span:
-        region = _map_text_to_spotting_instance(text_span, ocr_result)
+        region = _map_text_to_spotting_instance(text_span, ocr_result, start=start, end=end)
         if region is not None:
             return region
     if start is not None:
@@ -972,7 +972,9 @@ def _map_text_to_region(
     return None
 
 
-def _map_text_to_spotting_instance(text_span: str, ocr_result: OCRLayoutResult) -> RegionMask | None:
+def _map_text_to_spotting_instance(
+    text_span: str, ocr_result: OCRLayoutResult, *, start: int | None = None, end: int | None = None,
+) -> RegionMask | None:
     text_norm = _normalize_text_for_match(text_span)
     if not text_norm:
         return None
@@ -989,13 +991,44 @@ def _map_text_to_spotting_instance(text_span: str, ocr_result: OCRLayoutResult) 
             for block in _ocr_text_instance_blocks(ocr_result)
             if _text_similarity(text_norm, _normalize_text_for_match(block.text)) >= 0.72
         ]
+    # Keep spotting precision, but use the text engine's offsets to distinguish
+    # repeated values. Never send every occurrence to the first matching box.
+    regions: list[RegionMask] = []
+    seen_boxes: set[tuple[float, float, float, float]] = set()
     for block, _score in sorted(candidates, key=lambda item: item[1], reverse=True):
-        local = _find_local_text_span(block.text, text_span)
-        if local is not None:
-            return _region_from_block_char_range(block, local[0], local[1], "paddleocr_spotting")
-        if _normalize_text_for_match(block.text) == text_norm or text_norm in _normalize_text_for_match(block.text):
-            return _region_from_block(block, "paddleocr_spotting_full_instance")
-    return None
+        local_spans = [(match.start(), match.end()) for match in re.finditer(re.escape(text_span), block.text)]
+        if not local_spans:
+            local = _find_local_text_span(block.text, text_span)
+            local_spans = [local] if local is not None else []
+        for local_start, local_end in local_spans:
+            region = _region_from_block_char_range(block, local_start, local_end, "paddleocr_spotting")
+            box = region.bbox
+            key = (round(box.x, 2), round(box.y, 2), round(box.w, 2), round(box.h, 2))
+            if key not in seen_boxes:
+                seen_boxes.add(key)
+                regions.append(region)
+    audit_text = str(_build_ocr_audit_index(ocr_result).get("text") or "")
+    span_end = end if end is not None else (start or 0) + len(text_span)
+    if start is not None and 0 <= start < span_end <= len(audit_text) and audit_text[start:span_end] == text_span:
+        units = _ocr_units_for_span(ocr_result, start=start, end=span_end)
+        if len(units) != 1:
+            return None  # Let the offset mapper handle multi-line/block spans.
+        unit = units[0]
+        bbox = unit["bbox"]
+        scoped = [region for region in regions if (
+            bbox["x"] - 4 <= region.bbox.x + region.bbox.w / 2 <= bbox["x"] + bbox["w"] + 4
+            and bbox["y"] - 4 <= region.bbox.y + region.bbox.h / 2 <= bbox["y"] + bbox["h"] + 4
+        )]
+        unit_text = str(unit["text"])
+        occurrences = list(re.finditer(re.escape(text_span), unit_text))
+        if len(scoped) == len(occurrences) and occurrences:
+            local_start = start - int(unit["start"])
+            index = next((i for i, match in enumerate(occurrences) if match.start() == local_start), None)
+            if index is not None:
+                scoped.sort(key=lambda region: (region.bbox.y + region.bbox.h / 2, region.bbox.x))
+                return scoped[index]
+        return None  # Ambiguous spotting: trust the precise character span instead.
+    return regions[0] if regions else None
 
 
 def _ocr_text_instance_blocks(ocr_result: OCRLayoutResult) -> list[OCRTextBlock]:
@@ -1126,7 +1159,7 @@ def _address_recall_findings(
         text = "\n".join(str(item.get("text") or "").strip() for item in group if str(item.get("text") or "").strip())
         if not text:
             continue
-        dedupe_key = f"{FindingType.TEXT_PII.value}:address:{text}:ocr_address_recall"
+        dedupe_key = f"{FindingType.TEXT_PII.value}:address:{text}:{index}:ocr_address_recall"
         if dedupe_key in seen:
             continue
         seen.add(dedupe_key)
@@ -1682,8 +1715,8 @@ def _dedupe_picture_findings(findings: list[PictureFinding]) -> list[PictureFind
                 finding.finding_type.value,
                 finding.category,
                 finding.text_span or "",
-                str((finding.metadata or {}).get("char_start") or ""),
-                str((finding.metadata or {}).get("char_end") or ""),
+                str((finding.metadata or {}).get("char_start", "")),
+                str((finding.metadata or {}).get("char_end", "")),
             ]
         )
         if key in seen:
