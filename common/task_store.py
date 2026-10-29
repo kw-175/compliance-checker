@@ -57,6 +57,28 @@ def _record(row: sqlite3.Row) -> TaskRecord:
     return TaskRecord(**fields)
 
 
+def _enable_wal(db: sqlite3.Connection) -> None:
+    # A fresh-file journal-mode upgrade can return SQLITE_BUSY immediately,
+    # even with a connection busy timeout. Do not silently fall back to DELETE.
+    deadline = time.monotonic() + 10
+    while True:
+        try:
+            if db.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal":
+                return
+            mode = db.execute("PRAGMA journal_mode=WAL").fetchone()[0]
+            if mode.lower() != "wal":
+                raise RuntimeError(f"Task database requires WAL journal mode, got {mode}")
+            return
+        except sqlite3.OperationalError as exc:
+            # Python 3.10 does not expose sqlite_errorcode on all builds.
+            if str(exc) not in {"database is locked", "database table is locked"}:
+                raise
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise
+            time.sleep(min(.025, remaining))
+
+
 class TaskStore:
     def __init__(self, path: Path | str, namespace: str, *, concurrency: int = 2,
                  capacity: int = 32, lease_seconds: float = 60,
@@ -71,7 +93,7 @@ class TaskStore:
         self.clock = clock
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self._connection() as db:
-            db.execute("PRAGMA journal_mode=WAL")
+            _enable_wal(db)
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS runtime_limits (
                     namespace TEXT PRIMARY KEY, concurrency INTEGER NOT NULL, capacity INTEGER NOT NULL
