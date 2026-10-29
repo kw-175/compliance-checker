@@ -335,12 +335,7 @@ def _add_combined_identity_if_needed(
     findings: list[DetectionFinding],
     settings: Settings,
 ) -> None:
-    matched_base_types = {
-        COMBINATION_RISK_ALIASES.get(finding.risk_type, finding.risk_type)
-        for finding in findings
-        if finding.risk_type in COMBINATION_BASE_TYPES
-        or COMBINATION_RISK_ALIASES.get(finding.risk_type) in COMBINATION_BASE_TYPES
-    }
+    matched_base_types = local_privacy_detection.combination_types(findings, COMBINATION_BASE_TYPES)
     if len(matched_base_types) < settings.privacy_combination_threshold:
         return
     if any(finding.risk_type == "combined_identity" for finding in findings):
@@ -479,7 +474,7 @@ def _request_payload(
             "First recall all candidate privacy spans, then judge whether each span is real PII in context, "
             "whether it can be kept, or whether it must be redacted, generalized, reviewed, or excluded."
         )
-    else:
+    elif _selected_entity_types(settings):
         payload["target_entity_types"] = sorted(_selected_entity_types(settings))
         payload["selected_privacy_operators"] = list(settings.privacy_operator_ids)
     return payload

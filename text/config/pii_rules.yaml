@@ -129,7 +129,7 @@ patterns:
     policy_tag: pii.parent_contact
     risk_type: parent_contact
     severity: high
-    regex: "(?:家长(?:联系电话|电话|联系方式)|Parent(?:\\s+Contact|\\s+Phone)?)[:：\\s]{0,3}([+0-9A-Za-z@._ -]{5,40})"
+    regex: "(?:(?:家长|监护人)(?:联系电话|电话|联系方式|邮箱|电子邮箱)|Parent(?:\\s+Contact|\\s+Phone)?)[:：\\s]{0,3}([+0-9A-Za-z@._ -]{5,40})"
     flags:
       - IGNORECASE
     capture_group: 1
@@ -188,16 +188,41 @@ patterns:
     policy_tag: pii.secret
     risk_type: secret
     severity: critical
-    regex: "((?:sk|pk|ak|api[_-]?key|token|secret)[-_A-Za-z0-9]{8,}|(?:EduPass|Pass|Password|Pwd)[@:_-]?[A-Za-z0-9@#$%^&*._-]{4,})"
+    regex: "((?:sk|pk|ak|api[_-]?key|token|secret)[-_A-Za-z0-9]{8,}|(?:EduPass|Password|Pass(?!word)|Pwd)[@:_-]?[A-Za-z0-9@#$%^&*._-]{4,})"
     flags:
       - IGNORECASE
     capture_group: 1
     redaction: "<SECRET>"
+  secret_context_value:
+    policy_tag: pii.secret
+    risk_type: secret
+    severity: critical
+    regex: '(?:登录密码|账户密码|账号密码|系统口令|密码|口令|password|passwd|pwd|api[ _-]?key|access[ _-]?token)[\x22\x27]?[ \t]*(?:[:：=][ \t]*|(?:为|是)[ \t]*[:：]?[ \t]*)[\x22\x27“]?([A-Za-z0-9!@#$%^&*()_+=~`/\\|?.<>:-]{4,128})(?![A-Za-z0-9!@#$%^&*()_+=~`/\\|?.<>:-])'
+    flags:
+      - IGNORECASE
+    capture_group: 1
+    redaction: "<SECRET>"
+  education_result_context:
+    policy_tag: pii.education_record
+    risk_type: education_record
+    severity: medium
+    regex: '((?:(?:语文|数学|英语|物理|化学|生物|历史|地理|政治)(?:考试)?[ ：:]*(?:得了|考了|考得|成绩是)?|(?:考试|测验|测试)(?:中)?(?:得了|得分|考了|考得|成绩是))[零〇一二两三四五六七八九十百0-9]{1,6}分|(?:在)?(?:全班|班级|年级)[中里]?(?:排名|排|名列)第?[零〇一二两三四五六七八九十百0-9]{1,6}(?:名)?)'
+    capture_group: 1
+    requires_personal_context: true
+    redaction: "<EDU_RECORD>"
+  medical_diagnosis_context:
+    policy_tag: pii.medical_record
+    risk_type: medical_record
+    severity: high
+    regex: '((?:医院|医生)?(?:诊断为|确诊为|查出患有|患有)[^，。；;\n！？!?]{2,40})'
+    capture_group: 1
+    requires_personal_context: true
+    redaction: "<MEDICAL_RECORD>"
   minor_age:
     policy_tag: pii.minor_info
     risk_type: minor_info
     severity: high
-    regex: "((?:\\d{1,2}\\s*岁|[一二三四五六七八九]年级(?:[一二三四五六七八九十]+班)?|初[一二三四五六七八九][^，。；;\\n]{0,8}))"
+    regex: '((?:(?<![\d.零〇一二两三四五六七八九十百])(?:[0-9]|1[0-7]|[零〇一二两三四五六七八九]|十[一二三四五六七]?)[ \t]*(?:周)?岁|[一二三四五六七八九]年级(?:[一二三四五六七八九十]+班)?|初[一二三四五六七八九][^，。；;\n]{0,8}))'
     capture_group: 1
     redaction: "<MINOR_INFO>"
 

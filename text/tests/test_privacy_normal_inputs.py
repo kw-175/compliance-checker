@@ -1,0 +1,115 @@
+"""Normal-input regressions; no remote model or gateway required."""
+import hashlib
+
+import pytest
+
+from text.api_steps import api_privacy_detection
+from text.config.settings import Settings
+from text.models.schemas import IngestUnit
+from text.steps import f_privacy_detection
+
+
+def unit(text):
+    return IngestUnit(run_id="normal", package_id="normal", doc_id="doc", source_path="normal.txt",
+                      text=text, text_hash=hashlib.sha256(text.encode()).hexdigest(), language="zh")
+
+
+@pytest.fixture
+def settings(tmp_path):
+    return Settings(_env_file=None, work_dir=tmp_path, enable_presidio=False,
+                    compliance_provider_mode="local", local_compliance_base_url="http://unused/v1",
+                    local_compliance_model="unused")
+
+
+def detect(text, settings):
+    result = api_privacy_detection.run([unit(text)], settings)[0]
+    assert not result.is_degraded
+    for finding in result.findings:
+        if finding.span:
+            assert text[finding.span.start:finding.span.end] == finding.span.text
+    return result.findings
+
+
+@pytest.mark.parametrize("text,kind,operator", [
+    ("姓名：张文博。", "person_name", "PII_001"),
+    ("联系电话：13900001234。", "phone_number", "PII_002"),
+    ("邮箱：wenbo@example.com。", "email", "PII_002"),
+    ("微信号：wenbo_2026。", "social_account", "PII_002"),
+    ("身份证：110101199001011234。", "id_card", "PII_003"),
+    ("家庭住址：示例市育才路18号2栋301室。", "address", "PII_004"),
+    ("学号：S20260012。", "student_id", "PII_005"),
+    ("姓名：张文博。数学85分，英语90分。", "education_record", "PII_005"),
+    ("姓名：张文博。本次测验得了八十五分，在全班排第七。", "education_record", "PII_005"),
+    ("我本次考试得了八十五分。", "education_record", "PII_005"),
+    ("家长联系电话：13900001234。", "parent_contact", "PII_006"),
+    ("监护人邮箱：wenbo@example.com。", "parent_contact", "PII_006"),
+    ("银行卡号：4111111111111111。", "bank_card", "PII_007"),
+    ("支付宝：wenbo@example.com。", "payment_account", "PII_007"),
+    ("姓名：张文博。医院确诊为乙型肝炎，正在服药治疗。", "medical_record", "PII_008"),
+    ("我被医生诊断为糖尿病。", "medical_record", "PII_008"),
+    ("系统登录密码：B7!rK2@mQ9", "secret", "PII_009"),
+    ("密码是 q7Z!p8R@", "secret", "PII_009"),
+    ('{"password": "q7Z!p8R@"}', "secret", "PII_009"),
+    ("API Key：sk-demoABCDEFGH123456", "secret", "PII_009"),
+    ("姓名：张文博。电话：13900001234。地址：示例市育才路18号。", "combined_identity", "PII_010"),
+    ("这位学生今年15岁。", "minor_info", "PII_011"),
+])
+@pytest.mark.parametrize("single", [False, True])
+def test_ordinary_items_survive_full_and_single_selection(text, kind, operator, single, settings):
+    if single:
+        settings = settings.model_copy(update={"privacy_operator_ids": [operator]})
+    assert kind in {f.risk_type for f in detect(text, settings)}
+
+
+@pytest.mark.parametrize("age", ["0", "7", "15", "17", "七", "十", "十五", "十七"])
+def test_minor_age(age, settings):
+    assert "minor_info" in {f.risk_type for f in detect(f"今年{age}岁。", settings)}
+
+
+@pytest.mark.parametrize("age", ["18", "35", "99", "105", "十八", "三十五", "一百零五", "18.5"])
+def test_adult_age_is_not_a_minor_suffix(age, settings):
+    assert "minor_info" not in {f.risk_type for f in detect(f"这位员工今年{age}岁。", settings)}
+
+
+@pytest.mark.parametrize("text", [
+    "三角形的内角和为180度。", "请翻到课本第十二页。", "密码必须包含数字和字母。",
+    "密码：********", "password: required", "password: redacted",
+    "医院确诊为乙型肝炎后一般需要治疗，这是医学知识。",
+    "数学85分可以达到这次测试的录取线。",
+])
+def test_plain_controls(text, settings):
+    assert not detect(text, settings)
+
+
+def test_family_label_survives_gateway_phone_and_no_double_identity(settings, monkeypatch):
+    text = "姓名：张文博。家长联系电话：13900001234。"
+    start = text.index("139")
+    monkeypatch.setattr(f_privacy_detection, "_call_presidio_analyzer", lambda *a: ([
+        {"entity_type": "PHONE_NUMBER", "start": start, "end": start + 11, "score": .99}
+    ], ""))
+    settings = settings.model_copy(update={"privacy_combination_threshold": 3})
+    findings = detect(text, settings)
+    assert "parent_contact" in {f.risk_type for f in findings}
+    assert "combined_identity" not in {f.risk_type for f in findings}
+    selected = detect(text, settings.model_copy(update={"privacy_operator_ids": ["PII_006"]}))
+    assert {f.risk_type for f in selected} == {"parent_contact"}
+
+
+def test_external_default_payload_stays_minimal_but_selection_is_forwarded(settings):
+    settings = settings.model_copy(update={"compliance_provider_mode": "api", "api_compliance_base_url": "http://unused/v1", "api_compliance_model": "unused"})
+    assert set(api_privacy_detection._request_payload(unit("普通文本"), settings, None)) == {"language", "text"}
+    selected = settings.model_copy(update={"privacy_operator_ids": ["PII_006"]})
+    assert api_privacy_detection._request_payload(unit("普通文本"), selected, None)["target_entity_types"] == ["family_contact", "guardian_contact", "parent_contact"]
+
+
+@pytest.mark.parametrize("text", [
+    "我国介绍如何诊断为乙型肝炎以及治疗。",
+    "其他课程介绍医院确诊为乙型肝炎后的处理。",
+])
+def test_pronoun_substrings_are_not_personal_context(text, settings):
+    assert not detect(text, settings)
+
+
+def test_family_email_is_one_combination_attribute(settings):
+    findings = detect("姓名：张文博。家庭住址：示例市育才路18号。监护人邮箱：wenbo@example.com。", settings)
+    assert {"person_name", "address", "parent_contact", "combined_identity"} <= {f.risk_type for f in findings}

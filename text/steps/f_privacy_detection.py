@@ -489,15 +489,47 @@ def _post_process_findings(unit: IngestUnit, findings: list[DetectionFinding]) -
             continue
         if finding.risk_type == "phone_number" and _inside_any(span, strong_spans):
             continue
-        if finding.risk_type == "parent_contact" and any(
-            other.span is not None and other.risk_type in {"email", "phone", "phone_number"} and other.span.start <= span.start and span.end <= other.span.end
-            for other in normalized
-        ):
-            continue
+        # Parent contact is a semantic category, not a duplicate phone/email.
+        # Preserve both labels so PII_006-only selection retains this evidence.
         if finding.risk_type == "email" and not _EMAIL_RE.fullmatch(span.text):
             continue
         filtered.append(finding)
     return _deduplicate(filtered)
+
+
+def _has_personal_context(unit: IngestUnit, start: int, end: int, findings: list[DetectionFinding]) -> bool:
+    """Require a nearby person/record, not a generic lesson about scores/disease."""
+    left, right = max(0, start - 80), min(len(unit.text), end + 40)
+    context = unit.text[left:right]
+    if re.search(
+        r"姓名\s*[:：]|本人|(?:该|这[名个位])(?:学生|患者|员工)|"
+        r"(?:我|他|她)(?:今年|本次|被|患|确诊|诊断|得了|考了|考得|在|的|已|曾|最近|今天)",
+        context,
+    ):
+        return True
+    return any(
+        item.risk_type == "person_name" and item.span is not None
+        and item.span.start < right and item.span.end > left
+        for item in findings
+    )
+
+
+def combination_types(findings: list[DetectionFinding], base_types: set[str]) -> set[str]:
+    """Multiple labels on the same contact are not additional identity attributes."""
+    result: set[str] = set()
+    for finding in findings:
+        span = finding.span
+        if finding.risk_type == "parent_contact" and span is not None and any(
+            other.risk_type in {"phone", "phone_number", "email"} and other.span is not None
+            and COMBINATION_RISK_ALIASES.get(other.risk_type, other.risk_type) in base_types
+            and other.span.start <= span.start and span.end <= other.span.end
+            for other in findings
+        ):
+            continue
+        kind = COMBINATION_RISK_ALIASES.get(finding.risk_type, finding.risk_type)
+        if kind in base_types:
+            result.add(kind)
+    return result
 
 
 def run(
@@ -545,6 +577,13 @@ def run(
             for match in compiled.finditer(unit.text):
                 start, end = match.span(capture_group)
                 match_text = match.group(capture_group)
+                if rule.get("requires_personal_context") and not _has_personal_context(unit, start, end, findings):
+                    continue
+                if rule_name == "secret_context_value" and (
+                    match_text.casefold() in {"required", "redacted", "hidden", "unknown", "none", "null", "unchanged"}
+                    or set(match_text.casefold()) <= {"x", "*", "_"}
+                ):
+                    continue
                 needs_adjudication = risk_type in {"person_name", "education_record", "bank_card"}
                 hard_case_reason = "context_dependent_pii" if needs_adjudication else ""
                 if needs_adjudication and "context_dependent_pii" not in hard_case_reasons:
@@ -572,11 +611,7 @@ def run(
         combined_rule = combination_rules.get("combined_identity")
         if combined_rule:
             base_types = set(combined_rule.get("base_types", []))
-            matched_base_types = {
-                COMBINATION_RISK_ALIASES.get(finding.risk_type, finding.risk_type)
-                for finding in findings
-                if finding.risk_type in base_types or COMBINATION_RISK_ALIASES.get(finding.risk_type) in base_types
-            }
+            matched_base_types = combination_types(findings, base_types)
             if len(matched_base_types) >= settings.privacy_combination_threshold:
                 severity = Severity(combined_rule["severity"])
                 needs_adjudication = True
