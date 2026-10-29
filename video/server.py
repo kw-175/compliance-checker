@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import json
 import shutil
@@ -11,15 +12,17 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 
-from video.config.settings import get_settings
+from starlette.concurrency import run_in_threadpool
+from common.task_runtime import ExecutionContext, ExecutionFailed, TaskRuntime, runtime_store
+from common.task_store import IdentityConflict, QueueFull, TaskRecord
+from video.config.settings import Settings, get_settings
 from video.models.schemas import CheckRequest, CheckTaskInfo, TaskStatus
 from video.pipeline import VideoCompliancePipeline
 
 logger = logging.getLogger(__name__)
-_tasks: dict[str, CheckTaskInfo] = {}
 _CONTRACT_VERSION = "compliance-job.v1"
 _RESULT_CONTRACT_VERSION = "compliance-result.v1"
 _OPERATOR_CATALOG_VERSION = "video-compliance-operators.v1"
@@ -29,8 +32,15 @@ _OPERATOR_CATALOG_VERSION = "video-compliance-operators.v1"
 async def lifespan(app: FastAPI):
     logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
     logger.info("Video compliance service starting")
-    yield
-    logger.info("Video compliance service stopping")
+    runtime = TaskRuntime(runtime_store("video"), _run_pipeline)
+    app.state.task_runtime = runtime
+    runtime.start()
+    try:
+        yield
+    finally:
+        await run_in_threadpool(runtime.stop)
+        app.state.task_runtime = None
+        logger.info("Video compliance service stopping")
 
 
 app = FastAPI(
@@ -71,6 +81,8 @@ def _effective_request(task_id: str, request: CheckRequest) -> dict[str, Any]:
         "idempotency_key": request.idempotency_key,
         "remote_task_id": task_id,
         "modality": "video",
+        "root_task_id": request.root_task_id or task_id,
+        "parent_task_id": request.parent_task_id,
         "operator_id": operator_id,
         "operator_catalog_version": request.operator_catalog_version or _OPERATOR_CATALOG_VERSION,
         "requested_operator_ids": requested,
@@ -96,7 +108,7 @@ def _apply_task_contract(task: CheckTaskInfo, effective_request: dict[str, Any])
     task.platform_task_id = effective_request.get("platform_task_id", "")
     task.idempotency_key = effective_request.get("idempotency_key", "")
     task.modality = "video"
-    task.stage = "accepted"
+    task.stage = "queued"
     task.progress = 0
     task.status_label = _status_label(task.status)
     task.effective_request = effective_request
@@ -121,39 +133,80 @@ def _result_consistency(result: dict[str, Any] | None) -> dict[str, Any]:
     }
 
 
-def _existing_task_for(effective_request: dict[str, Any]) -> CheckTaskInfo | None:
-    idempotency_key = str(effective_request.get("idempotency_key") or "").strip()
-    platform_task_id = str(effective_request.get("platform_task_id") or "").strip()
-    if not idempotency_key and not platform_task_id:
-        return None
-    for task in _tasks.values():
-        effective = dict(task.effective_request or {})
-        if idempotency_key and effective.get("idempotency_key") == idempotency_key:
-            return task
-        if platform_task_id and effective.get("platform_task_id") == platform_task_id:
-            return task
-    return None
+def _runtime() -> TaskRuntime:
+    runtime = getattr(app.state, "task_runtime", None)
+    if runtime is None:
+        raise HTTPException(status_code=503, detail="Task runtime is not ready", headers={"Retry-After": "1"})
+    return runtime
 
 
-def _existing_task_for_payload(payload: dict[str, Any]) -> CheckTaskInfo | None:
-    return _existing_task_for({
-        "idempotency_key": payload.get("idempotency_key", ""),
-        "platform_task_id": payload.get("platform_task_id", ""),
-    })
+def _snapshot(record: TaskRecord) -> CheckTaskInfo:
+    data = dict(record.data)
+    data.update(task_id=record.task_id, status="pending" if record.state == "queued" else record.state,
+                created_at=datetime.fromtimestamp(record.created_at, timezone.utc),
+                completed_at=datetime.fromtimestamp(record.completed_at, timezone.utc) if record.completed_at is not None else None)
+    if record.state == "failed":
+        info = dict(data.get("error_info") or {})
+        info.update(_error_info(record.error_code, "video_pipeline", record.error,
+                               retryable=record.error_code == "TASK_INTERRUPTED"))
+        data.update(error=record.error, error_info=info, stage="failed")
+    data["status_label"] = _status_label(data["status"])
+    return CheckTaskInfo.model_validate(data)
 
 
-def _run_pipeline(task_id: str, request: CheckRequest) -> None:
-    task = _tasks[task_id]
-    task.status = TaskStatus.RUNNING
-    task.stage = "pipeline"
-    task.progress = 35
-    task.status_label = _status_label(task.status)
+def _load_task(task_id: str) -> CheckTaskInfo | None:
+    record = _runtime().store.get(task_id)
+    return _snapshot(record) if record is not None else None
+
+
+def _effective_settings(overrides: dict[str, Any]) -> Settings:
+    settings = get_settings()
+    values = settings.model_dump()
+    values.update({key: value for key, value in overrides.items() if key in type(settings).model_fields})
+    return Settings.model_validate(values)
+
+
+def _settings_fingerprint(settings: Settings) -> str:
+    return hashlib.sha256(json.dumps(settings.model_dump(mode="json"), sort_keys=True,
+                                    ensure_ascii=False, allow_nan=False).encode()).hexdigest()
+
+
+def _enqueue(task_id: str, request: CheckRequest, *, upload_identity: str = "") -> tuple[TaskRecord, bool]:
     try:
-        settings = get_settings()
-        if request.config_overrides:
-            settings = settings.model_copy(
-                update={key: value for key, value in request.config_overrides.items() if hasattr(settings, key)}
-            )
+        payload = request.model_dump(mode="json", exclude={"idempotency_key", "platform_task_id"})
+        stored = {"payload": payload, "settings_fingerprint": _settings_fingerprint(_effective_settings(request.config_overrides))}
+        identity = {**stored, "payload": {**payload, "input_path": upload_identity or request.input_path}}
+        fingerprint = hashlib.sha256(json.dumps(identity, sort_keys=True, ensure_ascii=False,
+                                                allow_nan=False).encode()).hexdigest()
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(status_code=422, detail=f"Invalid task options: {exc}") from exc
+    task = CheckTaskInfo(task_id=task_id)
+    _apply_task_contract(task, _effective_request(task_id, request))
+    try:
+        return _runtime().store.submit(task_id, stored, task.model_dump(mode="json"), fingerprint=fingerprint,
+            keys={"idempotency": request.idempotency_key, "platform": request.platform_task_id},
+            scope=request.tenant_id, root_task_id=request.root_task_id, parent_task_id=request.parent_task_id)
+    except QueueFull as exc:
+        raise HTTPException(status_code=429, detail=str(exc), headers={"Retry-After": "1"}) from exc
+    except IdentityConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+def _run_pipeline(context: ExecutionContext) -> dict[str, Any]:
+    task_id = context.record.task_id
+    request = CheckRequest.model_validate(context.record.request["payload"])
+    task = dict(context.data)
+    task.update(stage="pipeline", progress=35)
+    context.publish(task)
+    settings = _effective_settings(request.config_overrides)
+    if _settings_fingerprint(settings) != context.record.request["settings_fingerprint"]:
+        raise ExecutionFailed("Effective settings changed while task was queued; resubmit with a new key",
+                              "TASK_CONFIGURATION_CHANGED")
+    options = {**request.options, "_runtime_root_task_id": context.record.root_task_id,
+               "_runtime_parent_task_id": task_id}
+    if request.operator_id:
+        options["operator_id"] = request.operator_id
+    try:
         pipeline = VideoCompliancePipeline(settings=settings)
         pipeline.run_id = task_id
         pipeline.output_dir = settings.work_dir / task_id
@@ -166,110 +219,90 @@ def _run_pipeline(task_id: str, request: CheckRequest) -> None:
             cleaning_run_id=request.cleaning_run_id,
             task_context=request.task_context,
             operator_selection=request.operator_selection,
-            options=request.options,
+            options=options,
         )
-        task.result = result.model_dump(mode="json")
-        task.completed_at = datetime.now(timezone.utc)
-        task.progress = 100
-        result_status = getattr(result.status, "value", result.status)
-        if str(result_status) == "failed":
-            task.status = TaskStatus.FAILED
-            task.stage = "failed"
-            task.error = result.error or "Video pipeline failed"
-            task.error_info = _error_info(
-                "VIDEO_PIPELINE_FAILED",
-                "video_pipeline",
-                task.error,
-                retryable=False,
-            )
-            if result.error_detail:
-                task.error_info["error_type"] = result.error_detail
-        else:
-            task.status = TaskStatus.COMPLETED
-            task.stage = "completed"
-        task.status_label = _status_label(task.status)
     except Exception as exc:
         logger.exception("Task %s failed", task_id)
-        task.status = TaskStatus.FAILED
-        task.error = str(exc)
-        task.error_info = _error_info("VIDEO_PIPELINE_FAILED", "video_pipeline", str(exc), retryable=False)
-        task.completed_at = datetime.now(timezone.utc)
-        task.status_label = _status_label(task.status)
+        raise ExecutionFailed(str(exc), "VIDEO_PIPELINE_FAILED") from exc
+    task.update(result=result.model_dump(mode="json"), progress=100)
+    if str(getattr(result.status, "value", result.status)) == "failed":
+        # A pipeline may return a failed result rather than raise: retain its diagnostics.
+        task.update(stage="failed", error_info={"error_type": result.error_detail} if result.error_detail else {})
+        context.publish(task)
+        raise ExecutionFailed(result.error or "Video pipeline failed", "VIDEO_PIPELINE_FAILED")
+    task["stage"] = "completed"
+    return task
 
 
 @app.get("/api/v1/health")
-async def health() -> dict[str, Any]:
+def health() -> dict[str, Any]:
+    counts = _runtime().store.counts()
     return {
         "status": "healthy",
         "service": "video-compliance-checker",
         "version": "0.1.0",
-        "active_tasks": sum(1 for task in _tasks.values() if task.status == TaskStatus.RUNNING),
+        "active_tasks": counts["running"],
+        "queued_tasks": counts["queued"],
+        "task_storage": "sqlite",
+        "model_readiness": "not_checked",
     }
 
 
 @app.post("/api/v1/check", response_model=CheckTaskInfo)
-async def submit_check(request: CheckRequest, background_tasks: BackgroundTasks) -> CheckTaskInfo:
-    effective_request = _effective_request(uuid.uuid4().hex, request)
-    existing_task = _existing_task_for(effective_request)
-    if existing_task is not None:
-        return existing_task
-    task_id = uuid.uuid4().hex
-    effective_request["remote_task_id"] = task_id
-    task = CheckTaskInfo(task_id=task_id, status=TaskStatus.PENDING)
-    _apply_task_contract(task, effective_request)
-    _tasks[task_id] = task
-    background_tasks.add_task(_run_pipeline, task_id, request)
-    return task
+def submit_check(request: CheckRequest) -> CheckTaskInfo:
+    record, _ = _enqueue(uuid.uuid4().hex, request)
+    return _snapshot(record)
 
 
 @app.post("/api/v1/check-file", response_model=CheckTaskInfo)
-async def submit_check_file(
-    background_tasks: BackgroundTasks,
+def submit_check_file(
     file: UploadFile = File(...),
     request: str = Form("{}"),
 ) -> CheckTaskInfo:
     try:
         payload = json.loads(request or "{}")
     except json.JSONDecodeError as exc:
-        raise HTTPException(status_code=400, detail=f"request must be JSON: {exc}")
+        raise HTTPException(status_code=400, detail=f"request must be JSON: {exc}") from exc
     if not isinstance(payload, dict):
         raise HTTPException(status_code=400, detail="request must be a JSON object")
-    existing_task = _existing_task_for_payload(payload)
-    if existing_task is not None:
-        return existing_task
-
     task_id = uuid.uuid4().hex
     settings = get_settings()
     filename = Path(file.filename or "input.dat").name
     upload_dir = settings.work_dir / "uploads" / task_id
     upload_dir.mkdir(parents=True, exist_ok=True)
     input_path = upload_dir / filename
-    with input_path.open("wb") as handle:
-        shutil.copyfileobj(file.file, handle)
-
-    payload["input_path"] = str(input_path)
-
-    check_request = CheckRequest.model_validate(payload)
-    effective_request = _effective_request(task_id, check_request)
-    task = CheckTaskInfo(task_id=task_id, status=TaskStatus.PENDING)
-    effective_request["remote_task_id"] = task_id
-    _apply_task_contract(task, effective_request)
-    _tasks[task_id] = task
-    background_tasks.add_task(_run_pipeline, task_id, check_request)
-    return task
+    digest = hashlib.sha256()
+    try:
+        with input_path.open("wb") as handle:
+            while chunk := file.file.read(1024 * 1024):
+                handle.write(chunk)
+                digest.update(chunk)
+        payload["input_path"] = str(input_path)
+        try:
+            check_request = CheckRequest.model_validate(payload)
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=422, detail=f"Invalid task request: {exc}") from exc
+        record, created = _enqueue(task_id, check_request,
+            upload_identity=json.dumps([filename, digest.hexdigest()]))
+    except BaseException:
+        shutil.rmtree(upload_dir)
+        raise
+    if not created:
+        shutil.rmtree(upload_dir)
+    return _snapshot(record)
 
 
 @app.get("/api/v1/status/{task_id}", response_model=CheckTaskInfo)
-async def get_status(task_id: str) -> CheckTaskInfo:
-    task = _tasks.get(task_id)
+def get_status(task_id: str) -> CheckTaskInfo:
+    task = _load_task(task_id)
     if task is None:
         raise HTTPException(status_code=404, detail=f"Task {task_id} not found")
     return task
 
 
 @app.get("/api/v1/result/{task_id}")
-async def get_result(task_id: str) -> dict[str, Any]:
-    task = _tasks.get(task_id)
+def get_result(task_id: str) -> dict[str, Any]:
+    task = _load_task(task_id)
     if task is None:
         raise HTTPException(status_code=404, detail=f"Task {task_id} not found")
     if task.status in {TaskStatus.PENDING, TaskStatus.RUNNING}:
@@ -298,4 +331,4 @@ if __name__ == "__main__":
     import uvicorn
 
     settings = get_settings()
-    uvicorn.run("video.server:app", host=settings.server_host, port=settings.server_port, reload=True)
+    uvicorn.run("video.server:app", host=settings.server_host, port=settings.server_port, reload=False)

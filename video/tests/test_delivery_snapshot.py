@@ -13,7 +13,7 @@ from video.application.services import SequenceBundle
 from video.config.settings import Settings
 from video.domain.enums import VideoJobStatus
 from video.domain.models import FrameReference, VideoAsset, VideoJob
-from video.models.schemas import CheckRequest, CheckTaskInfo, TaskStatus
+from video.models.schemas import CheckRequest, TaskStatus
 from video.pipeline import VideoCompliancePipeline
 
 
@@ -184,6 +184,7 @@ def test_pipeline_error_survives_snapshot_persist_failure(monkeypatch: pytest.Mo
 
 def test_server_preserves_failed_result_when_optional_dependency_is_available(
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
     try:
         import video.server as server
@@ -200,13 +201,20 @@ def test_server_preserves_failed_result_when_optional_dependency_is_available(
             del kwargs
             return VideoJob(status=VideoJobStatus.FAILED, error="kept failure", error_detail="RuntimeError")
 
-    task = CheckTaskInfo(task_id="task_1", status=TaskStatus.PENDING)
-    server._tasks["task_1"] = task
+    from common.task_runtime import TaskRuntime
+    from common.task_store import TaskStore
+
     monkeypatch.setattr(server, "VideoCompliancePipeline", FakePipeline)
-    monkeypatch.setattr(server, "get_settings", lambda: Settings())
-    server._run_pipeline("task_1", CheckRequest(input_path="/tmp/input.mp4"))
+    monkeypatch.setattr(server, "get_settings", lambda: _settings(tmp_path))
+    runtime = TaskRuntime(TaskStore(tmp_path / "tasks.sqlite3", "video"), server._run_pipeline)
+    monkeypatch.setattr(server.app.state, "task_runtime", runtime, raising=False)
+    server._enqueue("task_1", CheckRequest(input_path="/tmp/input.mp4"))
+    runtime._execute(runtime.store.claim(runtime.owner))
+    task = server._load_task("task_1")
 
     assert task.status == TaskStatus.FAILED
     assert task.stage == "failed"
     assert task.result is not None
     assert task.error == "kept failure"
+    assert task.error_info["error_type"] == "RuntimeError"
+    assert task.error_info["code"] == "VIDEO_PIPELINE_FAILED"
