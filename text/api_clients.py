@@ -8,6 +8,7 @@ from typing import Any
 
 import httpx
 
+from common.resource_budget import model_permit
 from text.config.settings import Settings, get_settings
 
 logger = logging.getLogger(__name__)
@@ -167,15 +168,17 @@ def post_chat_completion(
 ) -> httpx.Response:
     """POST a chat completion; if the endpoint rejects chat_template_kwargs, retry once without it."""
     request_payload = with_thinking_disabled(payload, provider, settings, url)
-    response = httpx.post(url, headers=headers, json=request_payload, timeout=timeout)
-    if getattr(response, "status_code", 200) in {400, 422} and "chat_template_kwargs" in request_payload and "chat_template_kwargs" not in payload:
-        retry = httpx.post(url, headers=headers, json=payload, timeout=timeout)
-        if getattr(retry, "status_code", 200) < 400:
-            with _THINKING_KWARGS_LOCK:
-                _THINKING_KWARGS_UNSUPPORTED.add(url)
-            logger.warning("Endpoint %s rejected chat_template_kwargs; sending requests without it", url)
-        return retry
-    return response
+    with model_permit("qwen", timeout=timeout) as permit:
+        response = httpx.post(url, headers=headers, json=request_payload, timeout=permit.remaining())
+        if getattr(response, "status_code", 200) in {400, 422} and "chat_template_kwargs" in request_payload and "chat_template_kwargs" not in payload:
+            retry = httpx.post(url, headers=headers, json=payload, timeout=permit.remaining())
+            if getattr(retry, "status_code", 200) < 400:
+                with _THINKING_KWARGS_LOCK:
+                    _THINKING_KWARGS_UNSUPPORTED.add(url)
+                logger.warning("Endpoint %s rejected chat_template_kwargs; sending requests without it", url)
+            response = retry
+        permit.remaining()
+        return response
 
 
 class OpenAICompatibleComplianceClient:

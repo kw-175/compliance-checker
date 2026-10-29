@@ -120,16 +120,19 @@ def transcribe_endpoint(record: NormalizedAudioRecord, settings: Settings) -> li
         return None
 
     import httpx
+    from common.resource_budget import model_permit
 
-    response = httpx.post(
-        settings.qwen_asr_endpoint,
-        json={
-            "source_id": record.source_id,
-            "audio_path": record.normalized_path,
-            "duration_seconds": record.duration_seconds,
-        },
-        timeout=settings.qwen_asr_timeout_seconds,
-    )
+    with model_permit("asr", timeout=settings.qwen_asr_timeout_seconds) as permit:
+        response = httpx.post(
+            settings.qwen_asr_endpoint,
+            json={
+                "source_id": record.source_id,
+                "audio_path": record.normalized_path,
+                "duration_seconds": record.duration_seconds,
+            },
+            timeout=permit.remaining(),
+        )
+        permit.remaining()
     response.raise_for_status()
     payload = response.json()
     if not isinstance(payload, dict):

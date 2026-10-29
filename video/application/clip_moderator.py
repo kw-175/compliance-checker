@@ -15,6 +15,7 @@ from urllib.request import Request, urlopen
 
 from PIL import Image, ImageChops
 
+from common.resource_budget import model_permit
 from video.application.scene_sampling import select_evenly_spaced_frames
 from video.domain.models import FrameReference, TimeSpan, VideoRiskAnnotation
 from video.domain.taxonomy import recommended_actions_for_category, severity_for_category
@@ -294,8 +295,10 @@ def _post_json(config: ClipModerationConfig, payload: dict[str, Any]) -> dict[st
     request.add_header("Accept", "application/json")
     request.add_header("Content-Type", "application/json; charset=utf-8")
     try:
-        with urlopen(request, timeout=max(1, config.timeout_seconds)) as response:
-            raw = response.read().decode("utf-8")
+        with model_permit("qwen", timeout=max(1, config.timeout_seconds)) as permit:
+            with urlopen(request, timeout=permit.remaining()) as response:
+                raw = response.read().decode("utf-8")
+            permit.remaining()
     except HTTPError as exc:
         detail = exc.read().decode("utf-8", errors="replace")
         raise RuntimeError(f"Qwen video API HTTP {exc.code}: {detail}") from exc

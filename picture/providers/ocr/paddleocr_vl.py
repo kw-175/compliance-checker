@@ -366,7 +366,11 @@ class PaddleOCRVLProvider(OCRLayoutProvider):
             "max_tokens": self._qwen_max_tokens,
             "response_format": {"type": "json_object"},
         }
-        response = httpx.post(url, headers=headers, json=payload, timeout=self._qwen_timeout_seconds)
+        from common.resource_budget import model_permit
+
+        with model_permit("qwen", timeout=self._qwen_timeout_seconds) as permit:
+            response = httpx.post(url, headers=headers, json=payload, timeout=permit.remaining())
+            permit.remaining()
         response.raise_for_status()
         content = response.json()["choices"][0]["message"]["content"]
         data = _extract_json(content)

@@ -6,6 +6,7 @@ import logging
 from dataclasses import dataclass
 from typing import Any
 
+from common.resource_budget import model_permit
 from video.domain.models import FrameReference, VideoRiskAnnotation
 
 logger = logging.getLogger(__name__)
@@ -76,7 +77,9 @@ def enrich_with_sam3_video_tracking(
     for request_frames, request_risks in tracking_requests:
         payload = _build_payload(request_frames, request_risks, config)
         try:
-            response = httpx.post(report["endpoint"], json=payload, timeout=config.timeout_seconds)
+            with model_permit("sam3", timeout=config.timeout_seconds) as permit:
+                response = httpx.post(report["endpoint"], json=payload, timeout=permit.remaining())
+                permit.remaining()
             response.raise_for_status()
             data = response.json()
         except Exception as exc:

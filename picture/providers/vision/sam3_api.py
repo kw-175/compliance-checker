@@ -4,6 +4,7 @@ from typing import Any
 
 import httpx
 
+from common.resource_budget import model_permit
 from picture.domain.enums import FindingType
 from picture.domain.models import BBox, PictureFinding, Polygon, RegionMask
 from picture.providers.base import VisionDetector
@@ -31,7 +32,9 @@ class SAM3APIVisionDetector(VisionDetector):
         return "SAM3API"
 
     def warmup(self) -> dict[str, Any]:
-        response = httpx.post(f"{self._base_url}/warmup", timeout=self._timeout_seconds)
+        with model_permit("sam3", timeout=self._timeout_seconds) as permit:
+            response = httpx.post(f"{self._base_url}/warmup", timeout=permit.remaining())
+            permit.remaining()
         response.raise_for_status()
         return response.json()
 
@@ -64,11 +67,13 @@ class SAM3APIVisionDetector(VisionDetector):
         ]
         if not prompt_payload:
             return []
-        response = httpx.post(
-            f"{self._base_url}/v1/sam3/detect",
-            json={"image_path": image_path, "prompts": prompt_payload, "return_masks": True, "return_polygons": True},
-            timeout=self._timeout_seconds,
-        )
+        with model_permit("sam3", timeout=self._timeout_seconds) as permit:
+            response = httpx.post(
+                f"{self._base_url}/v1/sam3/detect",
+                json={"image_path": image_path, "prompts": prompt_payload, "return_masks": True, "return_polygons": True},
+                timeout=permit.remaining(),
+            )
+            permit.remaining()
         response.raise_for_status()
         findings: list[PictureFinding] = []
         for item in response.json().get("detections", []):
@@ -119,11 +124,13 @@ class SAM3APIVisionDetector(VisionDetector):
         ]
         if not payload:
             return []
-        response = httpx.post(
-            f"{self._base_url}/v1/sam3/detect",
-            json={"image_path": image_path, "prompts": payload, "return_masks": True, "return_polygons": True},
-            timeout=self._timeout_seconds,
-        )
+        with model_permit("sam3", timeout=self._timeout_seconds) as permit:
+            response = httpx.post(
+                f"{self._base_url}/v1/sam3/detect",
+                json={"image_path": image_path, "prompts": payload, "return_masks": True, "return_polygons": True},
+                timeout=permit.remaining(),
+            )
+            permit.remaining()
         response.raise_for_status()
         return self._findings_from_detections(response.json().get("detections", []))
 
@@ -148,11 +155,13 @@ class SAM3APIVisionDetector(VisionDetector):
             )
         if not payload:
             return []
-        response = httpx.post(
-            f"{self._base_url}/v1/sam3/point-detect",
-            json={"image_path": image_path, "point_prompts": payload, "return_masks": True, "return_polygons": True},
-            timeout=self._timeout_seconds,
-        )
+        with model_permit("sam3", timeout=self._timeout_seconds) as permit:
+            response = httpx.post(
+                f"{self._base_url}/v1/sam3/point-detect",
+                json={"image_path": image_path, "point_prompts": payload, "return_masks": True, "return_polygons": True},
+                timeout=permit.remaining(),
+            )
+            permit.remaining()
         response.raise_for_status()
         return self._findings_from_detections(response.json().get("detections", []))
 
@@ -170,7 +179,9 @@ class SAM3APIVisionDetector(VisionDetector):
                 for region in regions
             ],
         }
-        response = httpx.post(f"{self._base_url}/v1/sam3/refine", json=payload, timeout=self._timeout_seconds)
+        with model_permit("sam3", timeout=self._timeout_seconds) as permit:
+            response = httpx.post(f"{self._base_url}/v1/sam3/refine", json=payload, timeout=permit.remaining())
+            permit.remaining()
         response.raise_for_status()
         refined: list[RegionMask] = []
         for original, item in zip(regions, response.json().get("regions", [])):

@@ -11,6 +11,7 @@ from typing import Any
 
 import httpx
 
+from common.resource_budget import model_permit
 from picture.domain.exceptions import ProviderNotAvailableError
 from picture.domain.models import BBox, LayoutRegion, OCRLayoutResult, OCRTextBlock, Polygon
 from picture.providers.base import OCRLayoutProvider
@@ -82,8 +83,10 @@ class PaddleOCRVLAPIProvider(OCRLayoutProvider):
         }
 
         def _post_layout(request_payload: dict[str, Any]) -> dict[str, Any]:
-            with httpx.Client(timeout=self._timeout_seconds) as client:
-                response = client.post(f"{self._base_url}/layout-parsing", json=request_payload)
+            with model_permit("ocr", timeout=self._timeout_seconds) as permit:
+                with httpx.Client(timeout=permit.remaining()) as client:
+                    response = client.post(f"{self._base_url}/layout-parsing", json=request_payload)
+                permit.remaining()
             response.raise_for_status()
             return response.json()
 

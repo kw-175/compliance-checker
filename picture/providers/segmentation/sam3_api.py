@@ -4,6 +4,7 @@ from typing import Any
 
 import httpx
 
+from common.resource_budget import model_permit
 from picture.domain.models import BBox, Polygon, RegionMask
 from picture.providers.base import SegmentationProvider
 
@@ -27,7 +28,9 @@ class SAM3APISegmentationProvider(SegmentationProvider):
         return "SAM3API"
 
     def warmup(self) -> dict[str, Any]:
-        response = httpx.post(f"{self._base_url}/warmup", timeout=self._timeout_seconds)
+        with model_permit("sam3", timeout=self._timeout_seconds) as permit:
+            response = httpx.post(f"{self._base_url}/warmup", timeout=permit.remaining())
+            permit.remaining()
         response.raise_for_status()
         return response.json()
 
@@ -49,7 +52,9 @@ class SAM3APISegmentationProvider(SegmentationProvider):
                 for region in regions
             ],
         }
-        response = httpx.post(f"{self._base_url}/v1/sam3/refine", json=payload, timeout=self._timeout_seconds)
+        with model_permit("sam3", timeout=self._timeout_seconds) as permit:
+            response = httpx.post(f"{self._base_url}/v1/sam3/refine", json=payload, timeout=permit.remaining())
+            permit.remaining()
         response.raise_for_status()
         refined: list[RegionMask] = []
         for original, item in zip(regions, response.json().get("regions", [])):
