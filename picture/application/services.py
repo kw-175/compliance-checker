@@ -8,6 +8,7 @@ No side-effects beyond what is documented.
 # 这样做的好处是：一方面 orchestrator 更清晰，另一方面测试时也可以单测每一步。
 from __future__ import annotations
 
+import inspect
 import logging
 import re
 import time
@@ -73,7 +74,17 @@ def run_ocr_layout(
     # 中文说明：OCR 不只提取文字，还可能同时输出文本块位置和版面区域，
     # 后续 PII 映射与版面理解都依赖这一步的结构化结果。
     start = time.monotonic()
-    result = provider.analyze(image_path, use_ocr_for_image_block=use_ocr_for_image_block)
+    # Image-block OCR is a PaddleX extension; legacy/cloud providers implement
+    # the base analyze(image_path) contract. Do not retry on TypeError, which
+    # could hide an error inside a provider and invoke expensive inference twice.
+    parameters = inspect.signature(provider.analyze).parameters
+    supports_option = "use_ocr_for_image_block" in parameters or any(
+        item.kind == inspect.Parameter.VAR_KEYWORD for item in parameters.values()
+    )
+    if supports_option:
+        result = provider.analyze(image_path, use_ocr_for_image_block=use_ocr_for_image_block)
+    else:
+        result = provider.analyze(image_path)
     elapsed = (time.monotonic() - start) * 1000
     logger.info(
         "OCR completed in %.1fms: %d text blocks, %d layout regions (engine=%s)",

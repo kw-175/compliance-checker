@@ -18,6 +18,8 @@ def test_smoke_all_processing_chains(tmp_path: Path) -> None:
         work_dir=tmp_path / "work",
         storage_base_path=tmp_path / "storage",
         policy_config_dir=Path(__file__).resolve().parent.parent / "configs",
+        ocr_provider="mock", pii_provider="mock", text_compliance_provider="none",
+        safety_provider="mock", vision_provider="mock", segmentation_provider="mock",
     )
     fixtures = Path(__file__).resolve().parent / "fixtures"
 

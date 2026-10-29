@@ -45,6 +45,8 @@ def client(monkeypatch: pytest.MonkeyPatch) -> TestClient:
     # API endpoint tests exercise routing and repository behavior only; keep model
     # providers mocked so they do not require external PaddleOCR-VL/SAM3 services.
     monkeypatch.setenv("PICTURE_OCR_PROVIDER", "mock")
+    monkeypatch.setenv("PICTURE_PII_PROVIDER", "mock")
+    monkeypatch.setenv("PICTURE_TEXT_COMPLIANCE_PROVIDER", "none")
     monkeypatch.setenv("PICTURE_SAFETY_PROVIDER", "mock")
     monkeypatch.setenv("PICTURE_VISION_PROVIDER", "mock")
     monkeypatch.setenv("PICTURE_SEGMENTATION_PROVIDER", "mock")

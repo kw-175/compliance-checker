@@ -26,6 +26,7 @@ def openai_settings(tmp_path: Path) -> PictureSettings:
         policy_config_dir=Path(__file__).resolve().parent.parent / "configs",
         ocr_provider="openai_gpt52",
         pii_provider="openai_gpt52",
+        text_compliance_provider="none",
         safety_provider="openai_gpt52",
         vision_provider="openai_gpt52",
         segmentation_provider="mock",
