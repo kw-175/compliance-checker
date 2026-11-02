@@ -78,3 +78,21 @@ def test_qwen_preserves_review_boolean_tristate(image, monkeypatch, raw, expecte
     review=moderator.verify_local_violation(image,{"category":"other_nsfw"})
     assert review["is_target_region"] is expected
     assert review["is_authentic_violation"] is None
+
+
+def test_only_verified_nonempty_matching_safety_mask_skips_generic_refine(tmp_path):
+    from picture.application.orchestrator import PictureComplianceOrchestrator
+    from PIL import ImageDraw
+    item=finding([10,10,50,50]); item.finding_type=FindingType.SAFETY
+    item.metadata['localization_status']='localized_by_qwen_point_sam3_verified'
+    path=tmp_path/'mask.png'; item.region.mask_path=str(path)
+    orchestrator=PictureComplianceOrchestrator.__new__(PictureComplianceOrchestrator)
+    assert orchestrator._should_refine_with_segmentation(item)
+    path.write_text('corrupt')
+    assert orchestrator._should_refine_with_segmentation(item)
+    mask=Image.new('L',(100,100)); mask.save(path)
+    assert orchestrator._should_refine_with_segmentation(item)
+    ImageDraw.Draw(mask).rectangle((10,10,59,59),fill=255);mask.save(path)
+    assert not orchestrator._should_refine_with_segmentation(item)
+    item.metadata['localization_status']='coarse_localization_from_qwen_rough_bbox'
+    assert orchestrator._should_refine_with_segmentation(item)

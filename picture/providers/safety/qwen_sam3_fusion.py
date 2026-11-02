@@ -563,6 +563,7 @@ def _refine_verified_evidence_with_sam3(
         region = RegionMask(
             bbox=BBox(x=float(bbox[0]), y=float(bbox[1]), w=float(bbox[2]), h=float(bbox[3])),
             confidence=float(evidence.get("confidence") or 0.0),
+            mask_path=str(evidence.get("mask_path") or "") or None,
         )
         target_text = str((violation or {}).get("sam_prompt_text") or (violation or {}).get("entity_label_en") or "")
         if isinstance(sam3, SAM3APIVisionDetector):
@@ -647,7 +648,7 @@ def _select_violation_candidates(
                       and _bbox_intersection_area(box, other["bbox"]) >= other["bbox"][2] * other["bbox"][3] * .90
                       and float(candidate.get("confidence") or 0) >= float(other.get("confidence") or 0) * .80]
             separate_targets = any(_bbox_iou(a["bbox"], b["bbox"]) < .05 for i, a in enumerate(nested) for b in nested[i+1:])
-            if nested and not separate_targets:
+            if family and nested and not separate_targets:
                 score += .30
                 candidate["target_coverage_preference"] = "credible_containing_gun_candidate"
             ranked.append((score, candidate))

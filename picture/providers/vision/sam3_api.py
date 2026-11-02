@@ -176,6 +176,7 @@ class SAM3APIVisionDetector(VisionDetector):
                     "bbox": region.bbox.model_dump(),
                     "confidence": region.confidence,
                     **({"safety_refine_mode": "target_preserving", "safety_target_text": safety_target_text} if safety_target_text else {}),
+                    **({"mask_path": region.mask_path} if safety_target_text and region.mask_path else {}),
                 }
                 for region in regions
             ],

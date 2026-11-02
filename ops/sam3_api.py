@@ -1045,8 +1045,10 @@ async def refine(request: RefineRequest) -> dict[str, Any]:
     return await run_in_threadpool(_refine_sync, request)
 
 
-def _refine_candidate_index(boxes: list[Any], scores: list[Any], masks: list[Any], original: BBoxModel, *, safety: bool) -> int | None:
+def _refine_candidate_index(boxes: list[Any], scores: list[Any], masks: list[Any], original: BBoxModel, *, safety: bool, original_mask: Any = None) -> int | None:
     """Bounded geometric/score selection; no inference, no fabricated larger mask."""
+    if not safety:
+        return 0 if boxes else None  # Preserve the pre-existing generic/OCR contract.
     best: tuple[float, int] | None = None
     area = max(1.0, original.w * original.h)
     for index, box in enumerate(boxes[:64]):
@@ -1059,11 +1061,25 @@ def _refine_candidate_index(boxes: list[Any], scores: list[Any], masks: list[Any
         candidate_area = bbox.w * bbox.h
         if safety and (mask is None or coverage < .65 or candidate_area > area * 1.8):
             continue
+        if safety and original_mask is not None:
+            import numpy as np
+            candidate_pixels = np.asarray(mask).squeeze() > 0
+            if candidate_pixels.shape != original_mask.shape or np.count_nonzero(candidate_pixels & original_mask) < np.count_nonzero(original_mask) * .65:
+                continue
         score = float(scores[index]) if index < len(scores) else 0.0
         quality = coverage + intersection / max(1.0, area+candidate_area-intersection) + score * .25
         if best is None or quality > best[0]:
             best = (quality, index)
     return best[1] if best is not None else None
+
+
+def _run_refine_prompt(processor: Any, state: dict[str, Any], box: list[float], target_text: str) -> Any:
+    # Audited Sam3Processor.add_geometric_prompt uses existing language_features.
+    # Seed the target features directly: set_text_prompt would execute a redundant
+    # grounding decoder before the geometric prompt (two forwards instead of one).
+    if target_text:
+        state["backbone_out"].update(processor.model.backbone.forward_text([target_text], device=processor.device))
+    return processor.add_geometric_prompt(box=box, label=True, state=state)
 
 
 def _refine_sync(request: RefineRequest) -> dict[str, Any]:
@@ -1086,12 +1102,22 @@ def _refine_locked(request: RefineRequest) -> dict[str, Any]:
             box = _normalized_cxcywh_box(bbox, width, height)
             with _inference_context():
                 safety = region.safety_refine_mode == "target_preserving" and bool(region.safety_target_text.strip())
-                if safety:
-                    processor.set_text_prompt(prompt=region.safety_target_text.strip(), state=state)
-                output = processor.add_geometric_prompt(box=box, label=True, state=state)
+                output = _run_refine_prompt(processor, state, box, region.safety_target_text.strip() if safety else "")
             boxes, scores = _extract_boxes_scores(output)
             masks = _extract_masks(output)
-            index = _refine_candidate_index(boxes, scores, masks, bbox, safety=safety)
+            original_mask = None
+            if safety and region.mask_path:
+                try:
+                    import numpy as np
+                    from PIL import Image
+                    with Image.open(region.mask_path) as reference:
+                        if reference.size == (width,height):
+                            pixels = np.asarray(reference.convert("L")) > 0
+                            if pixels.any():
+                                original_mask = pixels
+                except (OSError, ValueError):
+                    pass
+            index = _refine_candidate_index(boxes, scores, masks, bbox, safety=safety, original_mask=original_mask)
             if index is not None:
                 mask = masks[index] if index < len(masks) else None
                 new_bbox = _bbox_from_mask(mask) or _bbox_from_box(boxes[index])

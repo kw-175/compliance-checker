@@ -1094,9 +1094,19 @@ class PictureComplianceOrchestrator:
                     and item.get("bbox") == [finding.region.bbox.x, finding.region.bbox.y, finding.region.bbox.w, finding.region.bbox.h]
                     for item in metadata.get("evidence_regions", []))
             bbox = finding.region.bbox
-            if verified and finding.region.mask_path and Path(finding.region.mask_path).is_file() and all(
+            if verified and finding.region.mask_path and all(
                     math.isfinite(float(v)) for v in (bbox.x,bbox.y,bbox.w,bbox.h)) and bbox.w > 0 and bbox.h > 0:
-                return False
+                try:
+                    from PIL import Image
+                    with Image.open(finding.region.mask_path) as mask:
+                        measured = mask.convert("L").getbbox()
+                        if measured and bbox.x >= 0 and bbox.y >= 0 and bbox.x+bbox.w <= mask.width and bbox.y+bbox.h <= mask.height:
+                            intersection = max(0.,min(bbox.x+bbox.w,measured[2])-max(bbox.x,measured[0])) * max(0.,min(bbox.y+bbox.h,measured[3])-max(bbox.y,measured[1]))
+                            union = bbox.w*bbox.h+(measured[2]-measured[0])*(measured[3]-measured[1])-intersection
+                            if union > 0 and intersection/union >= .65:
+                                return False
+                except (OSError, ValueError):
+                    pass  # Missing/corrupt/empty/mismatched masks still need normal refinement.
             return category in {"dangerous", "explicit", "graphic_violence", "hate_symbol", "self_harm", "other_nsfw"}
         if finding.finding_type in {FindingType.TEXT_PII, FindingType.TEXT_CONTENT}:
             return False
