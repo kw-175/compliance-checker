@@ -713,6 +713,30 @@ def _extract_findings(document: dict[str, Any], ocr_result: OCRLayoutResult) -> 
     return results
 
 
+def _isolated_name_region(text: str, ocr_result: OCRLayoutResult, unit: dict[str, Any]) -> RegionMask | None:
+    """Only real spotting geometry or an entire, original single-line OCR block."""
+    exact = [block for block in _ocr_text_instance_blocks(ocr_result)
+             if _normalize_text_for_match(block.text) == _normalize_text_for_match(text)
+             and block.bbox.w > 0 and block.bbox.h > 0]
+    if len(exact) == 1:
+        return _map_text_to_spotting_instance(text, ocr_result)
+    if exact:
+        return None  # Repeated text without a reliable instance identity is ambiguous.
+    # Unlike virtual lines, an original standalone block has measured geometry.
+    blocks = [block for block in ocr_result.text_blocks if block.text.strip() == text and "\n" not in block.text.strip()]
+    if len(blocks) == 1 and blocks[0].bbox.w > 0 and blocks[0].bbox.h > 0:
+        return _region_from_block_char_range(blocks[0], 0, len(blocks[0].text), "ocr_original_single_line")
+    return None
+
+
+def _isolated_name_is_merchant(text: str, context: str) -> bool:
+    if re.search(r"(?:分店|饭店|酒店|酒楼|餐厅|餐馆|超市|商行|公司|门店)$", text):
+        return True
+    commercial = re.search(r"订餐|订座|外卖|营业|门店|分店|加盟|餐馆|餐厅|酒楼", context)
+    personal = re.search(r"姓名|联系人|学生|班级|小组|学号|身份证", context)
+    return bool(commercial and not personal)
+
+
 def _isolated_ocr_name_findings(
     ocr_result: OCRLayoutResult,
     artifact_paths: dict[str, str] | None = None,
@@ -734,11 +758,9 @@ def _isolated_ocr_name_findings(
             for item in units[max(0, index - 2): min(len(units), index + 4)]
             if item is not unit
         )
-        if not _isolated_name_context_supports_pii(context):
+        if not _isolated_name_context_supports_pii(context) or _isolated_name_is_merchant(text, context):
             continue
-        region = _region_from_ocr_span_items([unit], "ocr_isolated_name_recall")
-        if region is None:
-            continue
+        region = _isolated_name_region(text, ocr_result, unit)
         start = _optional_int(unit.get("start"))
         end = _optional_int(unit.get("end"))
         findings.append(
@@ -769,16 +791,16 @@ def _isolated_ocr_name_findings(
                     "artifact_paths": dict(artifact_paths or {}),
                     "char_start": start,
                     "char_end": end,
-                    "region_source": "ocr_isolated_name_line",
-                    "region_missing": False,
-                    "requires_manual_region_review": False,
+                    "region_source": "ocr_real_text_instance" if region else "unlocalized",
+                    "region_missing": region is None,
+                    "requires_manual_region_review": region is None,
                     "ocr_unit_ids": [str(unit.get("block_id") or "")],
                     "ocr_unit_texts": [str(unit.get("text") or "")],
-                    "ocr_region_source": "ocr_isolated_name_line",
-                    "ocr_region_quality": "medium",
+                    "ocr_region_source": "ocr_real_text_instance" if region else "unlocalized",
+                    "ocr_region_quality": "high" if region else "unknown",
                     "operator_id": "PII_001",
                     "operator_name_zh": "姓名检测",
-                    "privacy_action": "mask",
+                    "privacy_action": "mask" if region else "manual_review",
                     "dataset_route": "training_after_redaction",
                     "sensitivity_level": "S2",
                 },
