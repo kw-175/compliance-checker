@@ -96,3 +96,39 @@ def test_only_verified_nonempty_matching_safety_mask_skips_generic_refine(tmp_pa
     assert not orchestrator._should_refine_with_segmentation(item)
     item.metadata['localization_status']='coarse_localization_from_qwen_rough_bbox'
     assert orchestrator._should_refine_with_segmentation(item)
+
+
+@pytest.mark.parametrize('category,target,region_type', [
+    ('self_harm','self injury on arm','arm'),
+    ('hate_symbol','hate symbol on hat','hat'),
+    ('graphic_violence','injured person','background_person'),
+])
+def test_valid_semantic_target_is_not_rejected_by_upper_body_part_rules(image,category,target,region_type):
+    review={'is_authentic_violation':True,'is_target_region':True,'confidence':.9,
+            'boundary_status':'complete','main_region_type':region_type,'wrong_region_type':region_type}
+    candidate={'bbox':[70.,40.,120.,180.],'category':category,'label':target,'confidence':.9}
+    violation={'category':category,'entity_label_en':target,'sam_prompt_text':target}
+    result=fusion._review_and_refine_candidate(SimpleNamespace(refine_regions=lambda *a:[]),
+        SimpleNamespace(verify_local_violation=lambda *a:review),image,candidate,violation,320,320)
+    assert result is not None
+    assert result['local_review']['is_target_region'] is True
+
+
+def test_upper_body_hand_remains_rejected_even_when_review_booleans_are_true(image):
+    review={'is_authentic_violation':True,'is_target_region':True,'confidence':.9,
+            'boundary_status':'complete','main_region_type':'hand'}
+    evidence={'bbox':[70.,40.,120.,180.],'category':'other_nsfw','label':'bare torso','confidence':.9}
+    violation={'category':'other_nsfw','entity_label_en':'bare torso','risk_subtype':'exposed_upper_body'}
+    assert fusion._review_and_refine_candidate(SimpleNamespace(),SimpleNamespace(verify_local_violation=lambda *a:review),
+        image,evidence,violation,320,320) is None
+    assert evidence['review_failure_reason']=='explicit_local_rejection'
+
+
+@pytest.mark.parametrize('original,refined', [
+    ([],[10,10,50,50]),([10,10,50],[10,10,50,50]),([10,10,50,50],[10,10]),
+    ([float('nan'),10,50,50],[10,10,50,50]),([10,10,50,50],[10,10,float('nan'),50]),
+    ([10,10,float('inf'),50],[10,10,50,50]),([10,10,-50,50],[10,10,50,50]),
+    ([10,10,0,50],[10,10,50,50]),
+])
+def test_refine_base_geometry_rejects_malformed_values_before_gun_math(original,refined):
+    assert not fusion._refined_bbox_is_reliable(original,refined,{'category':'dangerous','entity_label_en':'pistol'},320,320)

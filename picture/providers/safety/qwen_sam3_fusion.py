@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import os
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -1289,7 +1290,9 @@ def _upper_body_candidate_can_bypass_local_rejection(
 def _local_review_hard_rejection(review: Any) -> bool:
     if not isinstance(review, dict) or review.get("review_error"):
         return False
-    negative = {"background", "background_person", "floor", "wall", "arm", "hand", "head", "face", "limb", "skin_patch", "cap", "hat"}
+    # Body parts and background people can be valid targets for other risks.
+    # Torso-specific exclusions belong only in _upper_body_review_rejects_candidate.
+    negative = {"background", "floor", "wall"}
     return (review.get("is_target_region") is False
             or review.get("is_authentic_violation") is False
             or str(review.get("main_region_type") or "").strip().lower() in negative
@@ -1591,16 +1594,23 @@ def _refined_bbox_is_reliable(
     image_width: int,
     image_height: int,
 ) -> bool:
+    if not isinstance(original_bbox, (list, tuple)) or not isinstance(refined_bbox, (list, tuple)):
+        return False
+    if len(original_bbox) != 4 or len(refined_bbox) != 4:
+        return False
+    if not all(isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+               for value in (*original_bbox, *refined_bbox)):
+        return False
+    if original_bbox[2] <= 0.0 or original_bbox[3] <= 0.0 or refined_bbox[2] <= 1.0 or refined_bbox[3] <= 1.0:
+        return False
+    original_area = original_bbox[2] * original_bbox[3]
+    refined_area = refined_bbox[2] * refined_bbox[3]
+    if not math.isfinite(original_area) or not math.isfinite(refined_area):
+        return False
     if _gun_target_family(str(violation.get("entity_label_en") or violation.get("sam_prompt_text") or "")):
-        original_area = max(1.0, original_bbox[2] * original_bbox[3])
-        refined_area = max(1.0, refined_bbox[2] * refined_bbox[3])
         coverage = _bbox_intersection_area(original_bbox, refined_bbox) / original_area
         if coverage < .65 or refined_area > original_area * 1.8:
             return False
-    if len(original_bbox) != 4 or len(refined_bbox) != 4:
-        return False
-    if refined_bbox[2] <= 1.0 or refined_bbox[3] <= 1.0:
-        return False
     category = str(violation.get("category") or "").lower()
     refined_area = max(1.0, refined_bbox[2] * refined_bbox[3])
     original_area = max(1.0, original_bbox[2] * original_bbox[3])

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+from copy import deepcopy
 import json
 import logging
 import math
@@ -115,6 +116,7 @@ def _moderate_one_window(
     payload = _build_payload(selected, all_frames, window, config)
     try:
         response = _post_json(config, payload)
+        raw_response = deepcopy(response)  # Immutable audit snapshot, before any geometry mutation.
     except Exception as exc:
         logger.warning("Clip moderation failed for %s: %s", window.get("window_id"), exc)
         if config.fail_on_error:
@@ -138,7 +140,8 @@ def _moderate_one_window(
         "status": "completed",
         "request_frame_count": len(selected),
         "event_count": len(events),
-        "raw_response": response,
+        "raw_response": raw_response,
+        "validated_response": response,
         "localization_attempts": localization_audits,
     }
     risks: list[VideoRiskAnnotation] = []
@@ -377,6 +380,7 @@ def _ensure_event_instances(
     }
     try:
         response = _post_json(config, payload)
+        raw_response = deepcopy(response)  # Keep secondary coordinates/frame identity exactly as returned.
     except Exception as exc:
         event["localization_attempted"] = True
         event["localization_status"] = "secondary_localization_failed"
@@ -386,13 +390,14 @@ def _ensure_event_instances(
             raise
         return audit
     _sanitize_event_geometry(response, selected, payload["frames"])
+    audit.update({"raw_response": raw_response, "validated_response": response})
     instances = _localized_instances_from_response(response)
     if instances:
         event["instances"] = instances
         event["localization_attempted"] = True
         event["localization_status"] = "secondary_localization_succeeded"
         event["review_required"] = False
-        audit.update({"status": "completed", "instance_count": len(instances), "raw_response": response})
+        audit.update({"status": "completed", "instance_count": len(instances)})
     else:
         fallback_instances = _fallback_event_instances_from_motion(event, selected, window)
         event["localization_attempted"] = True
@@ -403,7 +408,6 @@ def _ensure_event_instances(
             audit.update({
                 "status": "fallback_motion_seeded",
                 "instance_count": len(fallback_instances),
-                "raw_response": response,
                 "fallback": {
                     "method": "frame_motion_saliency",
                     "reason": "secondary_localization_empty",
@@ -411,7 +415,7 @@ def _ensure_event_instances(
             })
         else:
             event["localization_status"] = "secondary_localization_empty"
-            audit.update({"status": "empty", "instance_count": 0, "raw_response": response})
+            audit.update({"status": "empty", "instance_count": 0})
     return audit
 
 
