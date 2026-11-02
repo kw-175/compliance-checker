@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import json
 import logging
+import math
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from io import BytesIO
@@ -124,6 +125,7 @@ def _moderate_one_window(
             "error": str(exc),
         }
 
+    _sanitize_event_geometry(response, selected, payload["frames"])
     events = response.get("events") if isinstance(response.get("events"), list) else []
     localization_audits: list[dict[str, Any]] = []
     for event_index, event in enumerate(events):
@@ -167,11 +169,7 @@ def _build_payload(
     fps = len(selected) / max(0.001, window_end - window_start)
     return {
         "frames": [
-            {
-                "frame_index": frame.frame_index,
-                "timestamp": frame.pts_ms / 1000.0,
-                "image_base64": _image_to_base64(frame.image_uri),
-            }
+            _encoded_frame_payload(frame)
             for frame in selected
         ],
         "fps": fps,
@@ -312,6 +310,55 @@ def _post_json(config: ClipModerationConfig, payload: dict[str, Any]) -> dict[st
     return data
 
 
+def _bounded_bbox(value: Any, width: float, height: float) -> tuple[list[float] | None, bool]:
+    bbox = _bbox_value(value)
+    if bbox is None or width <= 0 or height <= 0:
+        return None, False
+    x, y, w, h = bbox
+    # Only endpoint floating arithmetic drift, at most .001 encoded pixels.
+    # This is NOT a normalization or repair policy for out-of-canvas outputs.
+    if x >= width or y >= height or x+w > width+.001 or y+h > height+.001:
+        return None, False
+    adjusted = x+w > width or y+h > height
+    return [x,y,min(w,width-x),min(h,height-y)], adjusted
+
+
+def _sanitize_event_geometry(response: dict[str, Any], selected: list[FrameReference], canvases: list[dict[str, Any]]) -> None:
+    """Validate before any normalization/union/interpolation; preserve event semantics."""
+    by_index = {item["frame_index"]: item for item in canvases}
+    frame_by_id = {frame.frame_id: frame for frame in selected}
+    errors: list[dict[str, Any]] = []
+    def visit(record: dict[str, Any], inherited_format: str, path: str) -> None:
+        own_format = record.get("coordinate_format", inherited_format)
+        format_valid = inherited_format == "xywh_pixels" and own_format == "xywh_pixels"
+        for key in ("bbox", "rough_bbox"):
+            if key not in record:
+                continue
+            frame = _frame_for_instance_item(record, selected, frame_by_id)
+            canvas = by_index.get(frame.frame_index) if frame else None
+            bbox, adjusted = _bounded_bbox(record[key], canvas["width"], canvas["height"]) if canvas and format_valid else (None, False)
+            if bbox is None:
+                errors.append({"path": path+"."+key, "reason": "invalid_format_frame_or_bounds"})
+                record.pop(key, None)
+                record["review_required"] = True
+                continue
+            sx, sy = canvas["original_width"]/canvas["width"], canvas["original_height"]/canvas["height"]
+            record[key] = [bbox[0]*sx,bbox[1]*sy,bbox[2]*sx,bbox[3]*sy]
+            record["frame_id"] = frame.frame_id
+            record["coordinate_validation"] = {"input_format": "xywh_pixels", "canvas": [canvas["width"],canvas["height"]],
+                "original_canvas": [canvas["original_width"],canvas["original_height"]], "scale": [sx,sy], "edge_adjusted": adjusted,
+                "source": "qwen_response_validated_against_request"}
+        for key in ("events", "keyframes", "instances", "objects", "localized_objects", "localized_violations", "evidence_regions", "regions", "tracks", "object_tracks"):
+            values = record.get(key)
+            if isinstance(values, list):
+                for index, child in enumerate(values):
+                    if isinstance(child, dict):
+                        visit(child, own_format if format_valid else "invalid", f"{path}.{key}[{index}]")
+    visit(response, "xywh_pixels", "response")
+    if errors:
+        response["coordinate_validation_errors"] = errors
+
+
 def _ensure_event_instances(
     event: dict[str, Any],
     event_index: int,
@@ -338,6 +385,7 @@ def _ensure_event_instances(
         if config.fail_on_error:
             raise
         return audit
+    _sanitize_event_geometry(response, selected, payload["frames"])
     instances = _localized_instances_from_response(response)
     if instances:
         event["instances"] = instances
@@ -375,15 +423,12 @@ def _needs_secondary_localization(event: dict[str, Any]) -> bool:
 
 
 def _event_has_structured_instances(event: dict[str, Any]) -> bool:
-    if event.get("bbox") is not None or event.get("rough_bbox") is not None or isinstance(event.get("keyframes"), list):
+    if _bbox_value(event.get("bbox")) is not None or _bbox_value(event.get("rough_bbox")) is not None:
         return True
-    for key in ("instances", "objects", "localized_objects", "localized_violations", "evidence_regions", "regions", "tracks", "object_tracks"):
+    for key in ("keyframes", "instances", "objects", "localized_objects", "localized_violations", "evidence_regions", "regions", "tracks", "object_tracks"):
         value = event.get(key)
-        if not isinstance(value, list):
-            continue
-        for item in value:
-            if isinstance(item, dict) and (item.get("bbox") is not None or item.get("rough_bbox") is not None or isinstance(item.get("keyframes"), list)):
-                return True
+        if isinstance(value, list) and any(isinstance(item, dict) and _event_has_structured_instances(item) for item in value):
+            return True
     return False
 
 
@@ -778,7 +823,7 @@ def _merge_keyframe_boxes(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
             "bbox": [min(xs), min(ys), max(x2s) - min(xs), max(y2s) - min(ys)],
             "confidence": max(_confidence(item) for item in group),
         }
-        for key in ("frame_id", "frame_index", "timestamp", "time", "pts"):
+        for key in ("frame_id", "frame_index", "timestamp", "time", "pts", "coordinate_validation"):
             if first.get(key) is not None:
                 item[key] = first.get(key)
         merged.append(item)
@@ -838,12 +883,20 @@ def _region_from_qwen_bbox(
     frame = _frame_for_instance_item(item, selected_frames, frame_by_id)
     if frame is None:
         return None
+    try:
+        with Image.open(frame.image_uri) as image:
+            bbox, _ = _bounded_bbox(bbox, *image.size)
+    except (OSError, ValueError):
+        return None
+    if bbox is None or item.get("coordinate_format", parent.get("coordinate_format", "xywh_pixels")) != "xywh_pixels":
+        return None
     label_zh = str(parent.get("entity_label_zh") or parent.get("label_zh") or parent.get("label") or parent.get("object_name_zh") or "")
     label_en = str(parent.get("entity_label_en") or parent.get("label_en") or parent.get("object") or parent.get("category") or "")
     return {
         "frame_id": frame.frame_id,
         "pts_ms": frame.pts_ms,
         "bbox": {"x": bbox[0], "y": bbox[1], "w": bbox[2], "h": bbox[3]},
+        "coordinate_validation": dict(item.get("coordinate_validation") or parent.get("coordinate_validation") or {}),
         "confidence": _confidence(item) or _confidence(parent) or 0.0,
         "source": str(item.get("source") or parent.get("source") or "qwen_video_keyframe_bbox"),
         "localization_status": str(item.get("localization_status") or parent.get("localization_status") or "localized_by_qwen_video_keyframes"),
@@ -859,44 +912,44 @@ def _frame_for_instance_item(
     selected_frames: list[FrameReference],
     frame_by_id: dict[str, FrameReference],
 ) -> FrameReference | None:
+    candidates = list(selected_frames)
     frame_id = str(item.get("frame_id") or "")
-    if frame_id and frame_id in frame_by_id:
-        return frame_by_id[frame_id]
+    if frame_id:
+        candidates = [frame for frame in candidates if frame.frame_id == frame_id]
     if item.get("frame_index") is not None:
-        try:
-            frame_index = int(item.get("frame_index"))
-            for frame in selected_frames:
-                if frame.frame_index == frame_index:
-                    return frame
-        except (TypeError, ValueError):
-            pass
+        index = item["frame_index"]
+        if isinstance(index, bool) or not isinstance(index, (int,float)) or not math.isfinite(index) or int(index) != index:
+            return None
+        candidates = [frame for frame in candidates if frame.frame_index == int(index)]
     timestamp = item.get("timestamp", item.get("time", item.get("pts")))
     if timestamp is not None:
         try:
-            pts_ms = int(round(float(timestamp) * 1000))
-            return min(selected_frames, key=lambda frame: abs(frame.pts_ms - pts_ms))
-        except (TypeError, ValueError):
-            pass
-    return selected_frames[0] if selected_frames else None
+            value = float(timestamp)
+            if isinstance(timestamp, bool) or not math.isfinite(value) or not candidates:
+                return None
+            pts_ms = value*1000
+            if pts_ms < min(frame.pts_ms for frame in selected_frames)-.001 or pts_ms > max(_frame_end_ms(frame) for frame in selected_frames)+.001:
+                return None
+            return min(candidates, key=lambda frame: abs(frame.pts_ms-pts_ms))
+        except (TypeError, ValueError, OverflowError):
+            return None
+    return candidates[0] if len(candidates) == 1 else None
 
 
 def _bbox_value(value: Any) -> list[float] | None:
     if isinstance(value, dict):
-        try:
-            x = float(value.get("x", 0))
-            y = float(value.get("y", 0))
-            w = float(value.get("w", 0))
-            h = float(value.get("h", 0))
-        except (TypeError, ValueError):
-            return None
+        raw = [value.get(key) for key in ("x", "y", "w", "h")]
     elif isinstance(value, list) and len(value) == 4:
-        try:
-            x, y, w, h = [float(item) for item in value]
-        except (TypeError, ValueError):
-            return None
+        raw = value
     else:
         return None
-    if w <= 0 or h <= 0:
+    if any(isinstance(item, bool) or not isinstance(item, (int, float)) for item in raw):
+        return None
+    try:
+        x, y, w, h = [float(item) for item in raw]
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not all(math.isfinite(item) for item in (x,y,w,h)) or x < 0 or y < 0 or w <= 0 or h <= 0:
         return None
     return [x, y, w, h]
 
@@ -1007,13 +1060,21 @@ def _risk_allowed(risk: VideoRiskAnnotation, operator_selection: Any | None) -> 
     ))
 
 
-def _image_to_base64(image_uri: str) -> str:
-    with Image.open(Path(image_uri)) as image:
-        image = image.convert("RGB")
+def _encoded_frame_payload(frame: FrameReference) -> dict[str, Any]:
+    with Image.open(Path(frame.image_uri)) as source:
+        original_width, original_height = source.size
+        image = source.convert("RGB")
         image.thumbnail((768, 768))
+        width, height = image.size
         buffer = BytesIO()
         image.save(buffer, format="JPEG", quality=82)
-    return base64.b64encode(buffer.getvalue()).decode("ascii")
+    return {"frame_index": frame.frame_index, "frame_id": frame.frame_id, "timestamp": frame.pts_ms/1000.0,
+            "width": width, "height": height, "original_width": original_width, "original_height": original_height,
+            "coordinate_format": "xywh_pixels", "image_base64": base64.b64encode(buffer.getvalue()).decode("ascii")}
+
+
+def _image_to_base64(image_uri: str) -> str:
+    return _encoded_frame_payload(FrameReference(frame_index=0,pts_ms=0,image_uri=image_uri))["image_base64"]
 
 
 def _video_end_ms(frames: list[FrameReference]) -> int:
