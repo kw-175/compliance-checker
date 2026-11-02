@@ -11,6 +11,7 @@ from picture.domain.models import BBox, PictureModerationResult, RegionMask
 from picture.providers.base import SafetyModerator
 from picture.providers.safety.qwen35_vl import Qwen35VLSafetyModerator
 from picture.providers.vision.sam3_api import SAM3APIVisionDetector
+from picture.providers.vision.sam3 import _gun_target_family
 
 
 _VIOLATION_LOCALIZATION_WORKERS = max(1, int(os.getenv("PICTURE_VIOLATION_LOCALIZATION_WORKERS", "3")))
@@ -390,13 +391,8 @@ def _localize_violation(
         accepted = evidence
         break
     if accepted is None:
-        coarse = _coarse_evidence_from_violation(violation, width, height)
-        if coarse is not None:
-            coarse["localization_status"] = "coarse_localization_after_sam3_rejections"
-            coarse["review_required"] = True
-            selected.append(coarse)
-            reviewed.append({**violation, "localization_status": coarse["localization_status"], "review_required": True, "bbox": coarse.get("bbox")})
-            return selected, rejected, reviewed
+        # A rejected/unknown candidate is not authorization to resurrect its rough box.
+        # Other candidates have already had independent, bounded review above.
         reviewed.append({**violation, "localization_status": "unlocalized", "review_required": True})
         return selected, rejected, reviewed
     selected.append(accepted)
@@ -490,7 +486,15 @@ def _review_and_refine_candidate(
         current["review_failure_reason"] = "explicit_body_candidate_too_local"
         return None
     for round_index in range(2):
-        crop_info = _crop_for_local_review(image_path, current["bbox"], image_width, image_height)
+        review_bbox = list(current["bbox"])
+        if _gun_target_family(str(violation.get("entity_label_en") or violation.get("sam_prompt_text") or "")):
+            context = _bbox(violation.get("rough_bbox"))
+            if context is not None:
+                x1, y1 = min(review_bbox[0], context[0]), min(review_bbox[1], context[1])
+                x2 = max(review_bbox[0] + review_bbox[2], context[0] + context[2])
+                y2 = max(review_bbox[1] + review_bbox[3], context[1] + context[3])
+                review_bbox = [x1, y1, x2-x1, y2-y1]
+        crop_info = _crop_for_local_review(image_path, review_bbox, image_width, image_height)
         if crop_info is None:
             current["review_failure_reason"] = "crop_failed"
             return None
@@ -500,12 +504,13 @@ def _review_and_refine_candidate(
         current["crop_path"] = crop_info["crop_path"]
         current["local_review_round"] = round_index + 1
         last_review = review
-        if _upper_body_review_rejects_candidate(current, violation) or not bool(review.get("is_authentic_violation")) or float(review.get("confidence") or 0.0) < 0.35:
-            current["review_failure_reason"] = "not_same_violation"
-            if _upper_body_candidate_can_bypass_local_rejection(current, violation, image_width, image_height):
-                current["local_review_bypassed"] = True
-                current["local_review_bypass_reason"] = "sam3_upper_body_geometry_preserved"
-                break
+        if _local_review_hard_rejection(review) or _upper_body_review_rejects_candidate(current, violation):
+            evidence["local_review"] = review
+            evidence["review_failure_reason"] = "explicit_local_rejection"
+            return None
+        if str(review.get("boundary_status") or "uncertain").lower() == "uncertain" or review.get("is_authentic_violation") is not True or review.get("is_target_region") is not True or float(review.get("confidence") or 0.0) < 0.35:
+            evidence["local_review"] = review
+            evidence["review_failure_reason"] = "uncertain_local_review"
             return None
         local_bbox = review.get("local_bbox")
         if _local_bbox_is_usable(local_bbox, crop_info, original_bbox, violation):
@@ -515,8 +520,11 @@ def _review_and_refine_candidate(
                 float(local_bbox[2]),
                 float(local_bbox[3]),
             ]
-            current["qwen_local_bbox_applied"] = True
-            current["bbox"] = suggested_bbox
+            if not _gun_target_family(str(violation.get("entity_label_en") or violation.get("sam_prompt_text") or "")) or _refined_bbox_is_reliable(original_bbox, suggested_bbox, violation, image_width, image_height):
+                current["qwen_local_bbox_applied"] = True
+                current["bbox"] = suggested_bbox
+            else:
+                current["qwen_local_bbox_rejected"] = local_bbox
         else:
             current["qwen_local_bbox_rejected"] = local_bbox
         if str(review.get("boundary_status") or "").lower() in {"truncated", "uncertain"} and round_index == 0:
@@ -556,7 +564,11 @@ def _refine_verified_evidence_with_sam3(
             bbox=BBox(x=float(bbox[0]), y=float(bbox[1]), w=float(bbox[2]), h=float(bbox[3])),
             confidence=float(evidence.get("confidence") or 0.0),
         )
-        refined = sam3.refine_regions(image_path, [region])
+        target_text = str((violation or {}).get("sam_prompt_text") or (violation or {}).get("entity_label_en") or "")
+        if isinstance(sam3, SAM3APIVisionDetector):
+            refined = sam3.refine_regions(image_path, [region], safety_target_text=target_text)
+        else:
+            refined = sam3.refine_regions(image_path, [region])
     except Exception as exc:
         evidence["sam3_refine_error"] = f"{type(exc).__name__}: {exc}"
         return
@@ -574,7 +586,8 @@ def _refine_verified_evidence_with_sam3(
         evidence["mask_path"] = item.mask_path
     if item.polygon is not None and item.polygon.points:
         evidence["polygon"] = [[float(x), float(y)] for x, y in item.polygon.points]
-        evidence.setdefault("polygons", [evidence["polygon"]])
+        evidence["polygons"] = [evidence["polygon"]]
+    evidence.pop("mask_area", None)  # Previous mask measurements must not describe a new mask.
     evidence["confidence"] = max(float(evidence.get("confidence") or 0.0), float(item.confidence or 0.0))
 
 
@@ -621,6 +634,24 @@ def _select_violation_candidates(
             rejected.append({**evidence, "rejection_reason": reason, "localization_status": "rejected_unreliable"})
             continue
         accepted.append((score, evidence))
+    if _gun_target_family(str(violation.get("entity_label_en") or violation.get("sam_prompt_text") or "")):
+        # Prefer a credible whole-object hypothesis over a nested part, without merging
+        # distinct guns or rewarding a scene/hand box merely for being large.
+        ranked = []
+        for score, candidate in accepted:
+            box = candidate["bbox"]
+            family = _gun_target_family(str(candidate.get("label") or ""))
+            nested = [other for _, other in accepted if other is not candidate
+                      and _gun_target_family(str(other.get("label") or "")) == family
+                      and box[2] * box[3] >= other["bbox"][2] * other["bbox"][3] * 1.5
+                      and _bbox_intersection_area(box, other["bbox"]) >= other["bbox"][2] * other["bbox"][3] * .90
+                      and float(candidate.get("confidence") or 0) >= float(other.get("confidence") or 0) * .80]
+            separate_targets = any(_bbox_iou(a["bbox"], b["bbox"]) < .05 for i, a in enumerate(nested) for b in nested[i+1:])
+            if nested and not separate_targets:
+                score += .30
+                candidate["target_coverage_preference"] = "credible_containing_gun_candidate"
+            ranked.append((score, candidate))
+        accepted = ranked
     accepted.sort(key=lambda item: item[0], reverse=True)
     return [item[1] for item in accepted], rejected
 
@@ -1017,7 +1048,13 @@ def _violation_candidate_quality(
             return False, "safety_bbox_too_large", confidence
     elif area_ratio > 0.60:
         return False, "safety_bbox_too_large", confidence
-    quality = confidence + _prompt_specificity_bonus(category, prompt) + distance_score - max(0.0, area_ratio - 0.20)
+    gun_target = _gun_target_family(str(violation.get("entity_label_en") or violation.get("sam_prompt_text") or ""))
+    if gun_target and category == SafetyCategory.DANGEROUS.value:
+        if not _gun_target_family(prompt):
+            return False, "non_object_gun_prompt", confidence
+        distance_score *= 0.15  # A point is an anchor, not a completeness measurement.
+    area_penalty = 0.0 if gun_target else max(0.0, area_ratio - 0.20)
+    quality = confidence + _prompt_specificity_bonus(category, prompt) + distance_score - area_penalty
     if quality < 0.45:
         return False, "low_localization_quality", quality
     return True, "accepted", quality
@@ -1227,7 +1264,8 @@ def _upper_body_candidate_can_bypass_local_rejection(
 ) -> bool:
     if not _is_exposed_upper_body_violation(violation) or not _is_exposed_upper_body_evidence(evidence):
         return False
-    if _local_review_explicitly_rejects_torso(evidence.get("local_review")):
+    review = evidence.get("local_review")
+    if not isinstance(review, dict) or _local_review_hard_rejection(review) or review.get("is_authentic_violation") is not True or review.get("is_target_region") is not True or _local_review_explicitly_rejects_torso(review):
         return False
     bbox = evidence.get("bbox")
     if not isinstance(bbox, list) or len(bbox) != 4 or not all(_is_number(item) for item in bbox):
@@ -1245,6 +1283,16 @@ def _upper_body_candidate_can_bypass_local_rejection(
     if rough is not None:
         return _bbox_iou([float(item) for item in bbox], rough) >= 0.03
     return True
+
+
+def _local_review_hard_rejection(review: Any) -> bool:
+    if not isinstance(review, dict) or review.get("review_error"):
+        return False
+    negative = {"background", "background_person", "floor", "wall", "arm", "hand", "head", "face", "limb", "skin_patch", "cap", "hat"}
+    return (review.get("is_target_region") is False
+            or review.get("is_authentic_violation") is False
+            or str(review.get("main_region_type") or "").strip().lower() in negative
+            or str(review.get("wrong_region_type") or "").strip().lower() in negative)
 
 
 def _upper_body_review_rejects_candidate(evidence: dict[str, Any], violation: dict[str, Any]) -> bool:
@@ -1542,6 +1590,12 @@ def _refined_bbox_is_reliable(
     image_width: int,
     image_height: int,
 ) -> bool:
+    if _gun_target_family(str(violation.get("entity_label_en") or violation.get("sam_prompt_text") or "")):
+        original_area = max(1.0, original_bbox[2] * original_bbox[3])
+        refined_area = max(1.0, refined_bbox[2] * refined_bbox[3])
+        coverage = _bbox_intersection_area(original_bbox, refined_bbox) / original_area
+        if coverage < .65 or refined_area > original_area * 1.8:
+            return False
     if len(original_bbox) != 4 or len(refined_bbox) != 4:
         return False
     if refined_bbox[2] <= 1.0 or refined_bbox[3] <= 1.0:

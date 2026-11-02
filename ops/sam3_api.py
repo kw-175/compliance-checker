@@ -87,6 +87,9 @@ class RegionModel(BaseModel):
     pts_ms: int | None = None
     mask_path: str = ""
     polygon: list[list[float]] | None = None
+    # Deliberately distinct from legacy OCR extras (text_prompt/refine_mode).
+    safety_refine_mode: str = ""
+    safety_target_text: str = ""
 
 
 class RefineRequest(BaseModel):
@@ -1042,6 +1045,27 @@ async def refine(request: RefineRequest) -> dict[str, Any]:
     return await run_in_threadpool(_refine_sync, request)
 
 
+def _refine_candidate_index(boxes: list[Any], scores: list[Any], masks: list[Any], original: BBoxModel, *, safety: bool) -> int | None:
+    """Bounded geometric/score selection; no inference, no fabricated larger mask."""
+    best: tuple[float, int] | None = None
+    area = max(1.0, original.w * original.h)
+    for index, box in enumerate(boxes[:64]):
+        mask = masks[index] if index < len(masks) else None
+        bbox = _bbox_from_mask(mask) or _bbox_from_box(box)
+        if bbox is None or bbox.w <= 0 or bbox.h <= 0:
+            continue
+        intersection = max(0.0, min(original.x+original.w, bbox.x+bbox.w)-max(original.x,bbox.x)) * max(0.0, min(original.y+original.h,bbox.y+bbox.h)-max(original.y,bbox.y))
+        coverage = intersection / area
+        candidate_area = bbox.w * bbox.h
+        if safety and (mask is None or coverage < .65 or candidate_area > area * 1.8):
+            continue
+        score = float(scores[index]) if index < len(scores) else 0.0
+        quality = coverage + intersection / max(1.0, area+candidate_area-intersection) + score * .25
+        if best is None or quality > best[0]:
+            best = (quality, index)
+    return best[1] if best is not None else None
+
+
 def _refine_sync(request: RefineRequest) -> dict[str, Any]:
     with _image_inference_lock:
         return _refine_locked(request)
@@ -1061,13 +1085,17 @@ def _refine_locked(request: RefineRequest) -> dict[str, Any]:
             bbox = region.bbox
             box = _normalized_cxcywh_box(bbox, width, height)
             with _inference_context():
+                safety = region.safety_refine_mode == "target_preserving" and bool(region.safety_target_text.strip())
+                if safety:
+                    processor.set_text_prompt(prompt=region.safety_target_text.strip(), state=state)
                 output = processor.add_geometric_prompt(box=box, label=True, state=state)
             boxes, scores = _extract_boxes_scores(output)
             masks = _extract_masks(output)
-            if boxes:
-                mask = masks[0] if masks else None
-                new_bbox = _bbox_from_mask(mask) or _bbox_from_box(boxes[0])
-                score = float(scores[0]) if scores else region.confidence
+            index = _refine_candidate_index(boxes, scores, masks, bbox, safety=safety)
+            if index is not None:
+                mask = masks[index] if index < len(masks) else None
+                new_bbox = _bbox_from_mask(mask) or _bbox_from_box(boxes[index])
+                score = float(scores[index]) if index < len(scores) else region.confidence
                 if new_bbox is not None:
                     mask_payload = _mask_payload(
                         mask,

@@ -13,6 +13,7 @@ import mimetypes
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+import math
 from pathlib import Path
 from typing import Any
 
@@ -1085,9 +1086,16 @@ class PictureComplianceOrchestrator:
             return category in {"id_card", "badge", "signature", "stamp", "avatar", "account_region"}
         if finding.finding_type == FindingType.SAFETY:
             metadata = finding.metadata or {}
-            if bool(metadata.get("sam3_refine_rejected", False)):
-                return False
-            if bool(metadata.get("sam3_refined", False)) and finding.region.mask_path:
+            verified = str(metadata.get("localization_status") or "") in {
+                "localized_by_qwen_point_sam3_refined_mask_verified", "localized_by_qwen_point_sam3_verified"}
+            if not verified:
+                verified = any(isinstance(item, dict) and str(item.get("localization_status") or "") in {
+                    "localized_by_qwen_point_sam3_refined_mask_verified", "localized_by_qwen_point_sam3_verified"}
+                    and item.get("bbox") == [finding.region.bbox.x, finding.region.bbox.y, finding.region.bbox.w, finding.region.bbox.h]
+                    for item in metadata.get("evidence_regions", []))
+            bbox = finding.region.bbox
+            if verified and finding.region.mask_path and Path(finding.region.mask_path).is_file() and all(
+                    math.isfinite(float(v)) for v in (bbox.x,bbox.y,bbox.w,bbox.h)) and bbox.w > 0 and bbox.h > 0:
                 return False
             return category in {"dangerous", "explicit", "graphic_violence", "hate_symbol", "self_harm", "other_nsfw"}
         if finding.finding_type in {FindingType.TEXT_PII, FindingType.TEXT_CONTENT}:

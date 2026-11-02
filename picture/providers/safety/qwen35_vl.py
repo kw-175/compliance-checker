@@ -336,7 +336,9 @@ class Qwen35VLSafetyModerator(SafetyModerator):
         except Exception as exc:
             logger.warning("Qwen3.5-VL local safety review failed: %s", exc)
             return {
-                "is_authentic_violation": False,
+                "is_authentic_violation": None,
+                "is_target_region": None,
+                "review_boolean_fields_valid": False,
                 "boundary_status": "uncertain",
                 "confidence": 0.0,
                 "reason_zh": f"局部复核失败：{type(exc).__name__}",
@@ -346,10 +348,11 @@ class Qwen35VLSafetyModerator(SafetyModerator):
         raw_local_bbox = [float(v) for v in bbox] if isinstance(bbox, list) and len(bbox) == 4 and all(_is_number(v) for v in bbox) else None
         local_bbox = _scale_bbox_from_qwen_input(raw_local_bbox, image_payload) if raw_local_bbox is not None else None
         return {
-            "is_authentic_violation": bool(data.get("is_authentic_violation", False)),
+            "is_authentic_violation": data.get("is_authentic_violation") if isinstance(data.get("is_authentic_violation"), bool) else None,
             "entity_label_en": str(data.get("entity_label_en") or entity_en),
             "entity_label_zh": str(data.get("entity_label_zh") or entity_zh),
-            "is_target_region": bool(data.get("is_target_region", data.get("is_authentic_violation", False))),
+            "is_target_region": data.get("is_target_region") if isinstance(data.get("is_target_region"), bool) else None,
+            "review_boolean_fields_valid": all(key not in data or isinstance(data[key], bool) for key in ("is_authentic_violation", "is_target_region")),
             "main_region_type": str(data.get("main_region_type") or ""),
             "wrong_region_type": str(data.get("wrong_region_type") or ""),
             "boundary_status": str(data.get("boundary_status") or "uncertain"),

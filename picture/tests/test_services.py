@@ -1874,7 +1874,7 @@ def test_upper_body_local_bbox_never_overrides_sam3_geometry() -> None:
     )
 
 
-def test_upper_body_sam3_candidate_survives_qwen_local_review_rejection(tmp_path) -> None:
+def test_upper_body_sam3_candidate_rejects_explicit_false_instead_of_geometry_bypass(tmp_path) -> None:
     image_path = tmp_path / "upper_body.png"
     from PIL import Image
 
@@ -1911,9 +1911,9 @@ def test_upper_body_sam3_candidate_survives_qwen_local_review_rejection(tmp_path
         1000,
     )
 
-    assert result is not None
-    assert result["local_review_bypassed"] is True
-    assert result["bbox"] == [297.0, 340.0, 466.0, 441.0]
+    # Explicit provider rejection must never be overridden by geometry.
+    assert result is None
+    assert evidence["review_failure_reason"] == "explicit_local_rejection"
 
 
 def test_upper_body_limb_like_candidate_is_rejected() -> None:
@@ -2075,7 +2075,7 @@ def test_qwen_sam3_safety_fusion_uses_point_guided_object_violation(monkeypatch,
     monkeypatch.setattr(
         moderator._sam3,
         "refine_regions",
-        lambda path, regions: [
+        lambda path, regions, **kwargs: [
             regions[0].model_copy(
                 update={
                     "bbox": BBox(x=90, y=80, w=32, h=16),
@@ -2090,6 +2090,7 @@ def test_qwen_sam3_safety_fusion_uses_point_guided_object_violation(monkeypatch,
         "verify_local_violation",
         lambda crop_path, violation: {
             "is_authentic_violation": True,
+            "is_target_region": True,
             "entity_label_en": "pistol",
             "entity_label_zh": "疑似手枪",
             "boundary_status": "complete",
@@ -2161,12 +2162,13 @@ def test_qwen_sam3_safety_fusion_falls_back_to_text_prompt_when_point_fails(monk
 
     monkeypatch.setattr(moderator._sam3, "detect_exact_prompts", _detect_exact)
     monkeypatch.setattr(moderator._sam3, "detect_with_prompts", lambda *args, **kwargs: [])
-    monkeypatch.setattr(moderator._sam3, "refine_regions", lambda path, regions: regions)
+    monkeypatch.setattr(moderator._sam3, "refine_regions", lambda path, regions, **kwargs: regions)
     monkeypatch.setattr(
         moderator._qwen,
         "verify_local_violation",
         lambda crop_path, violation: {
             "is_authentic_violation": True,
+            "is_target_region": True,
             "entity_label_en": "pistol",
             "entity_label_zh": "疑似手枪",
             "boundary_status": "complete",
@@ -2230,7 +2232,7 @@ def test_qwen_sam3_safety_fusion_rejects_drifting_refine(monkeypatch, tmp_path) 
     monkeypatch.setattr(
         moderator._sam3,
         "refine_regions",
-        lambda path, regions: [
+        lambda path, regions, **kwargs: [
             regions[0].model_copy(update={"bbox": BBox(x=210, y=5, w=6, h=5), "confidence": 0.95})
         ],
     )
@@ -2239,6 +2241,7 @@ def test_qwen_sam3_safety_fusion_rejects_drifting_refine(monkeypatch, tmp_path) 
         "verify_local_violation",
         lambda crop_path, violation: {
             "is_authentic_violation": True,
+            "is_target_region": True,
             "entity_label_en": "pistol",
             "entity_label_zh": "疑似手枪",
             "boundary_status": "complete",
@@ -2309,12 +2312,13 @@ def test_qwen_sam3_safety_fusion_explicit_uses_concrete_prompts_and_keeps_sam3_m
     monkeypatch.setattr(moderator._sam3, "detect_with_points", _detect_with_points)
     monkeypatch.setattr(moderator._sam3, "detect_exact_prompts", lambda path, prompts: [])
     monkeypatch.setattr(moderator._sam3, "detect_with_prompts", lambda *args, **kwargs: [])
-    monkeypatch.setattr(moderator._sam3, "refine_regions", lambda path, regions: regions)
+    monkeypatch.setattr(moderator._sam3, "refine_regions", lambda path, regions, **kwargs: regions)
     monkeypatch.setattr(
         moderator._qwen,
         "verify_local_violation",
         lambda crop_path, violation: {
             "is_authentic_violation": True,
+            "is_target_region": True,
             "entity_label_en": "nude male",
             "entity_label_zh": "裸露男性",
             "boundary_status": "complete",

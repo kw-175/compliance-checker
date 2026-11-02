@@ -165,7 +165,7 @@ class SAM3APIVisionDetector(VisionDetector):
         response.raise_for_status()
         return self._findings_from_detections(response.json().get("detections", []))
 
-    def refine_regions(self, image_path: str, regions: list[RegionMask]) -> list[RegionMask]:
+    def refine_regions(self, image_path: str, regions: list[RegionMask], *, safety_target_text: str = "") -> list[RegionMask]:
         if not regions:
             return []
         payload = {
@@ -175,6 +175,7 @@ class SAM3APIVisionDetector(VisionDetector):
                 {
                     "bbox": region.bbox.model_dump(),
                     "confidence": region.confidence,
+                    **({"safety_refine_mode": "target_preserving", "safety_target_text": safety_target_text} if safety_target_text else {}),
                 }
                 for region in regions
             ],
