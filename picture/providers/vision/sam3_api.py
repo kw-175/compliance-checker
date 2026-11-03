@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 from typing import Any
 
 import httpx
@@ -9,6 +10,15 @@ from picture.domain.enums import FindingType
 from picture.domain.models import BBox, PictureFinding, Polygon, RegionMask
 from picture.providers.base import VisionDetector
 from picture.providers.vision.sam3 import DEFAULT_PROMPTS, _dedupe_findings
+
+
+@dataclass(frozen=True)
+class SafetyRefinementOutcome:
+    region: RegionMask
+    status: str
+    reason: str = ""
+    audit: dict[str, Any] = field(default_factory=dict)
+    mask_metadata: dict[str, Any] = field(default_factory=dict)
 
 
 class SAM3APIVisionDetector(VisionDetector):
@@ -206,6 +216,58 @@ class SAM3APIVisionDetector(VisionDetector):
         if len(refined) < len(regions):
             refined.extend(regions[len(refined):])
         return refined
+
+    def refine_safety_regions(
+        self,
+        image_path: str,
+        regions: list[RegionMask],
+        *,
+        safety_target_text: str,
+        prompt_bboxes: list[BBox | None] | None = None,
+    ) -> list[SafetyRefinementOutcome]:
+        if not regions:
+            return []
+        if not safety_target_text.strip():
+            raise ValueError("Safety refinement requires target text")
+        if prompt_bboxes is not None and len(prompt_bboxes) != len(regions):
+            raise ValueError("Prompt boxes must correspond to base regions")
+        payload = {"image_path": image_path, "threshold": self._confidence_threshold, "regions": []}
+        for index, region in enumerate(regions):
+            item = {"bbox": region.bbox.model_dump(), "confidence": region.confidence,
+                    "mask_path": region.mask_path or "", "safety_refine_mode": "target_preserving",
+                    "safety_target_text": safety_target_text}
+            if region.polygon is not None:
+                item["polygon"] = [list(point) for point in region.polygon.points]
+            if prompt_bboxes is not None and prompt_bboxes[index] is not None:
+                item["safety_prompt_bbox"] = prompt_bboxes[index].model_dump()
+            payload["regions"].append(item)
+        with model_permit("sam3", timeout=self._timeout_seconds) as permit:
+            response = httpx.post(f"{self._base_url}/v1/sam3/refine", json=payload, timeout=permit.remaining())
+            permit.remaining()
+        response.raise_for_status()  # Do not translate execution errors into HTTP200 successes.
+        body = response.json()
+        items = body.get("regions") if isinstance(body, dict) else None
+        items = items if isinstance(items, list) else []
+        outcomes: list[SafetyRefinementOutcome] = []
+        for index, base in enumerate(regions):
+            item = items[index] if index < len(items) and isinstance(items[index], dict) else {}
+            status = str(item.get("refine_status") or "unknown")
+            reason = str(item.get("refine_reason") or "missing_outcome")[:200]
+            audit = item.get("refine_audit") if isinstance(item.get("refine_audit"), dict) else {}
+            if status != "refined":
+                outcomes.append(SafetyRefinementOutcome(base.model_copy(deep=True), status if status in {"retained", "error"} else "unknown", reason, audit))
+                continue
+            try:
+                region = RegionMask(
+                    bbox=BBox(**item["bbox"]), polygon=_polygon_from_api(item.get("polygon")),
+                    mask_path=str(item.get("mask_path") or "") or None,
+                    confidence=max(base.confidence, float(item.get("confidence") or 0.0)),
+                )
+                metadata = {k: item[k] for k in ("polygons", "mask_area", "mask_area_ratio", "mask_bbox_fill_ratio") if k in item}
+                outcomes.append(SafetyRefinementOutcome(region, "refined", reason, audit, metadata))
+            except (KeyError, TypeError, ValueError):
+                outcomes.append(SafetyRefinementOutcome(base.model_copy(deep=True), "unknown", "malformed_refined_region", audit))
+        return outcomes
 
     def _findings_from_detections(self, detections: list[dict[str, Any]]) -> list[PictureFinding]:
         findings: list[PictureFinding] = []

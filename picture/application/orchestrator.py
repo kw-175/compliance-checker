@@ -956,6 +956,12 @@ class PictureComplianceOrchestrator:
                             "mask_area_ratio": item.get("mask_area_ratio"),
                             "mask_bbox_fill_ratio": item.get("mask_bbox_fill_ratio"),
                             "mask_quality_score": item.get("mask_quality_score"),
+                            "sam3_refine_attempted": bool(item.get("sam3_refine_attempted", False)),
+                            "sam3_refine_status": item.get("sam3_refine_status"),
+                            "sam3_refine_reason": item.get("sam3_refine_reason"),
+                            "sam3_refine_audit": item.get("sam3_refine_audit"),
+                            "region_geometry": item.get("region_geometry"),
+                            "local_review_scope": item.get("local_review_scope"),
                             "sam3_refined": bool(item.get("sam3_refined", False)),
                             "sam3_refine_rejected": bool(item.get("sam3_refine_rejected", False)),
                             "fallback_to_original_sam3_mask": bool(item.get("fallback_to_original_sam3_mask", False)),
@@ -1086,6 +1092,10 @@ class PictureComplianceOrchestrator:
             return category in {"id_card", "badge", "signature", "stamp", "avatar", "account_region"}
         if finding.finding_type == FindingType.SAFETY:
             metadata = finding.metadata or {}
+            # Safety fusion already spent its bounded refine attempt. A status downgrade
+            # must not silently trigger a second generic forward or erase the outcome.
+            if metadata.get("sam3_refine_attempted") and metadata.get("sam3_refine_status") in {"refined", "retained", "error", "unknown"}:
+                return False
             verified = str(metadata.get("localization_status") or "") in {
                 "localized_by_qwen_point_sam3_refined_mask_verified", "localized_by_qwen_point_sam3_verified"}
             if not verified:
@@ -1127,6 +1137,9 @@ class PictureComplianceOrchestrator:
         for finding in all_findings:
             refined_region = refined_by_id.get(finding.finding_id)
             if refined_region is not None:
+                if finding.finding_type == FindingType.SAFETY and (finding.metadata or {}).get("sam3_refine_attempted"):
+                    # A later generic result must not silently replace the explicit safety outcome.
+                    continue
                 if finding.finding_type in {FindingType.TEXT_PII, FindingType.TEXT_CONTENT}:
                     if finding.region is not None and not _ocr_refined_region_is_reliable(finding.region, refined_region):
                         finding.metadata = {

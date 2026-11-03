@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from copy import deepcopy
+
 import math
 import os
 import threading
@@ -8,10 +10,10 @@ from pathlib import Path
 from typing import Any
 
 from picture.domain.enums import SafetyCategory
-from picture.domain.models import BBox, PictureModerationResult, RegionMask
+from picture.domain.models import BBox, PictureModerationResult, Polygon, RegionMask
 from picture.providers.base import SafetyModerator
 from picture.providers.safety.qwen35_vl import Qwen35VLSafetyModerator
-from picture.providers.vision.sam3_api import SAM3APIVisionDetector
+from picture.providers.vision.sam3_api import SAM3APIVisionDetector, SafetyRefinementOutcome
 from picture.providers.vision.sam3 import _gun_target_family
 
 
@@ -177,7 +179,7 @@ class QwenSAM3SafetyFusionModerator(SafetyModerator):
             "rejected_sam3_evidence": rejected_sam3_evidence,
             "unlocalized_safety_categories": unlocalized_categories,
             "localization_status": "localized_by_sam3" if not unlocalized_categories else "partially_localized" if sam3_evidence else "unlocalized",
-            "review_required": bool((moderation.metadata or {}).get("review_required", False)) or bool(unlocalized_categories),
+            "review_required": bool((moderation.metadata or {}).get("review_required", False)) or bool(unlocalized_categories) or any(bool(item.get("review_required")) for item in evidence) or any(bool(item.get("review_required")) for item in reviewed_violations),
         }
         return moderation.model_copy(update={"provider": self.name, "metadata": metadata})
 
@@ -381,8 +383,11 @@ def _localize_violation(
                 "entity_label_en": str(review.get("entity_label_en") or violation.get("entity_label_en") or prompt),
                 "entity_label_zh": str(review.get("entity_label_zh") or violation.get("entity_label_zh") or ""),
                 "boundary_status": str(review.get("boundary_status") or "uncertain"),
-                "localization_status": "localized_by_qwen_point_sam3_refined_mask_verified" if evidence.get("mask_path") else "localized_by_qwen_point_sam3_verified",
-                "review_required": str(review.get("boundary_status") or "") != "complete",
+                "localization_status": (
+                    "localized_by_qwen_point_sam3_refined_mask_verified" if evidence.get("sam3_refined")
+                    else "localized_by_qwen_point_sam3_verified"
+                ) if _candidate_region_verified(evidence) else "localized_by_sam3",
+                "review_required": bool(evidence.get("review_required")) or not _candidate_region_verified(evidence) or str(review.get("boundary_status") or "") != "complete",
                 "source": "qwen_point_sam3_local_review",
             }
         )
@@ -478,16 +483,15 @@ def _review_and_refine_candidate(
     image_width: int,
     image_height: int,
 ) -> dict[str, Any] | None:
-    current = dict(evidence)
-    original_bbox = list(current.get("bbox") or [])
-    original_polygon = current.get("polygon")
-    original_mask_path = current.get("mask_path")
+    current = deepcopy(evidence)
+    review_context: list[float] | None = None
     last_review: dict[str, Any] = {}
     if _explicit_body_violation_has_tiny_local_candidate(current, violation, image_width, image_height):
         current["review_failure_reason"] = "explicit_body_candidate_too_local"
         return None
     for round_index in range(2):
-        review_bbox = list(current["bbox"])
+        base_bbox = list(current["bbox"])
+        review_bbox = list(review_context or base_bbox)
         if _gun_target_family(str(violation.get("entity_label_en") or violation.get("sam_prompt_text") or "")):
             context = _bbox(violation.get("rough_bbox"))
             if context is not None:
@@ -500,10 +504,7 @@ def _review_and_refine_candidate(
             current["review_failure_reason"] = "crop_failed"
             return None
         review = qwen.verify_local_violation(crop_info["crop_path"], violation)
-        current["local_review"] = review
-        current["crop_bbox"] = crop_info["crop_bbox"]
-        current["crop_path"] = crop_info["crop_path"]
-        current["local_review_round"] = round_index + 1
+        current.update(local_review=review, crop_bbox=crop_info["crop_bbox"], crop_path=crop_info["crop_path"], local_review_round=round_index+1)
         last_review = review
         if _local_review_hard_rejection(review) or _upper_body_review_rejects_candidate(current, violation):
             evidence["local_review"] = review
@@ -513,39 +514,71 @@ def _review_and_refine_candidate(
             evidence["local_review"] = review
             evidence["review_failure_reason"] = "uncertain_local_review"
             return None
+        prompt_bbox = None
         local_bbox = review.get("local_bbox")
-        if _local_bbox_is_usable(local_bbox, crop_info, original_bbox, violation):
-            suggested_bbox = [
-                float(crop_info["crop_bbox"][0]) + float(local_bbox[0]),
-                float(crop_info["crop_bbox"][1]) + float(local_bbox[1]),
-                float(local_bbox[2]),
-                float(local_bbox[3]),
-            ]
-            if not _gun_target_family(str(violation.get("entity_label_en") or violation.get("sam_prompt_text") or "")) or _refined_bbox_is_reliable(original_bbox, suggested_bbox, violation, image_width, image_height):
-                current["qwen_local_bbox_applied"] = True
-                current["bbox"] = suggested_bbox
+        if _local_bbox_is_usable(local_bbox, crop_info, base_bbox, violation):
+            suggested = [float(crop_info["crop_bbox"][0])+float(local_bbox[0]), float(crop_info["crop_bbox"][1])+float(local_bbox[1]), float(local_bbox[2]), float(local_bbox[3])]
+            if not _gun_target_family(str(violation.get("entity_label_en") or violation.get("sam_prompt_text") or "")) or _refined_bbox_is_reliable(base_bbox, suggested, violation, image_width, image_height):
+                prompt_bbox = suggested
+                current["qwen_prompt_bbox"] = suggested
+                current["qwen_local_bbox_used_as_prompt"] = True
             else:
                 current["qwen_local_bbox_rejected"] = local_bbox
         else:
             current["qwen_local_bbox_rejected"] = local_bbox
-        if str(review.get("boundary_status") or "").lower() in {"truncated", "uncertain"} and round_index == 0:
-            current["bbox"] = _expand_bbox(current["bbox"], image_width, image_height, ratio=0.75)
+        if str(review.get("boundary_status") or "").lower() == "truncated" and round_index == 0:
+            review_context = _expand_bbox(prompt_bbox or base_bbox, image_width, image_height, ratio=0.75)
             current["boundary_expanded_for_review"] = True
-            _refine_verified_evidence_with_sam3(sam3, image_path, current, violation, image_width, image_height)
+            _refine_verified_evidence_with_sam3(sam3, image_path, current, violation, image_width, image_height, prompt_bbox=review_context)
             continue
+        _refine_verified_evidence_with_sam3(sam3, image_path, current, violation, image_width, image_height, prompt_bbox=prompt_bbox)
         break
     current["local_review"] = last_review
-    _refine_verified_evidence_with_sam3(sam3, image_path, current, violation, image_width, image_height)
-    if current.get("sam3_refine_rejected"):
-        current["bbox"] = original_bbox
-        if original_polygon is not None:
-            current["polygon"] = original_polygon
-        if original_mask_path:
-            current["mask_path"] = original_mask_path
-        current["fallback_to_original_sam3_mask"] = True
+    current["local_review_scope"] = "context_crop"
+    current["review_required"] = bool(current.get("review_required")) or not _candidate_region_verified(current)
     _apply_upper_body_global_coverage(current, violation)
     _annotate_evidence_region_quality(current, image_width, image_height)
     return current
+
+
+def _measure_region_mask(region: RegionMask, width: int, height: int) -> dict[str, Any]:
+    """Measure actual pixels; a path or context-crop answer is not verification."""
+    import hashlib
+    from PIL import Image
+
+    bbox = region.bbox
+    values = [float(bbox.x), float(bbox.y), float(bbox.w), float(bbox.h)]
+    if not all(math.isfinite(v) for v in values) or bbox.w <= 0 or bbox.h <= 0:
+        return {"valid": False, "reason": "invalid_bbox"}
+    if not region.mask_path:
+        return {"valid": False, "reason": "missing_mask"}
+    try:
+        with Image.open(region.mask_path) as image:
+            if image.size != (width, height):
+                return {"valid": False, "reason": "mask_size_mismatch"}
+            pixels = image.convert("L").point(lambda value: 255 if value else 0)
+        measured = pixels.getbbox()
+        if measured is None:
+            return {"valid": False, "reason": "empty_mask"}
+        actual = [measured[0], measured[1], measured[2]-measured[0], measured[3]-measured[1]]
+        if bbox.x < -1 or bbox.y < -1 or bbox.x+bbox.w > width+1 or bbox.y+bbox.h > height+1 or any(abs(a-b) > 1.0 for a,b in zip(values,actual)):
+            return {"valid": False, "reason": "bbox_mask_mismatch", "mask_bbox": actual}
+        area = pixels.histogram()[255]
+        return {"valid": True, "reason": "", "bbox": values, "mask_bbox": actual,
+                "mask_digest": hashlib.sha256(f"{width}x{height}:".encode()+pixels.tobytes()).hexdigest(),
+                "mask_area": area, "mask_area_ratio": area/max(1,width*height),
+                "mask_bbox_fill_ratio": area/max(1,actual[2]*actual[3])}
+    except (OSError, ValueError):
+        return {"valid": False, "reason": "unreadable_mask"}
+
+
+def _candidate_region_verified(evidence: dict[str, Any]) -> bool:
+    geometry = evidence.get("region_geometry") or {}
+    verification = evidence.get("candidate_region_verification") or {}
+    return (geometry.get("valid") is True and verification.get("scope") == "candidate_mask"
+            and verification.get("verified") is True
+            and verification.get("mask_digest") == geometry.get("mask_digest")
+            and verification.get("bbox") == geometry.get("bbox"))
 
 
 def _refine_verified_evidence_with_sam3(
@@ -555,42 +588,56 @@ def _refine_verified_evidence_with_sam3(
     violation: dict[str, Any] | None = None,
     image_width: int = 0,
     image_height: int = 0,
+    *,
+    prompt_bbox: list[float] | None = None,
 ) -> None:
-    bbox = evidence.get("bbox")
-    if not isinstance(bbox, list) or len(bbox) != 4:
+    bbox = _bbox(evidence.get("bbox"))
+    if bbox is None:
+        evidence.update(sam3_refined=False, sam3_refine_status="unknown", sam3_refine_reason="invalid_base_bbox", review_required=True)
         return
-    original_bbox = [float(item) for item in bbox]
+    base = RegionMask(bbox=BBox(x=bbox[0], y=bbox[1], w=bbox[2], h=bbox[3]), confidence=float(evidence.get("confidence") or 0.0), mask_path=str(evidence.get("mask_path") or "") or None,
+                      polygon=Polygon(points=evidence["polygon"]) if evidence.get("polygon") else None)
+    base_geometry = _measure_region_mask(base, image_width, image_height)
+    evidence.update(sam3_refine_attempted=True, sam3_refined=False, sam3_refine_rejected=False, region_geometry=base_geometry)
+    evidence.pop("sam3_refine_error", None)
+    target_text = str((violation or {}).get("sam_prompt_text") or (violation or {}).get("entity_label_en") or "")
     try:
-        region = RegionMask(
-            bbox=BBox(x=float(bbox[0]), y=float(bbox[1]), w=float(bbox[2]), h=float(bbox[3])),
-            confidence=float(evidence.get("confidence") or 0.0),
-            mask_path=str(evidence.get("mask_path") or "") or None,
-        )
-        target_text = str((violation or {}).get("sam_prompt_text") or (violation or {}).get("entity_label_en") or "")
         if isinstance(sam3, SAM3APIVisionDetector):
-            refined = sam3.refine_regions(image_path, [region], safety_target_text=target_text)
+            hints = [BBox(x=prompt_bbox[0], y=prompt_bbox[1], w=prompt_bbox[2], h=prompt_bbox[3]) if prompt_bbox else None]
+            outcomes = sam3.refine_safety_regions(image_path, [base.model_copy(deep=True)], safety_target_text=target_text, prompt_bboxes=hints)
+            outcome = outcomes[0] if outcomes else SafetyRefinementOutcome(base, "unknown", "missing_outcome")
         else:
-            refined = sam3.refine_regions(image_path, [region])
+            # Legacy providers cannot prove whether a returned region was newly refined.
+            sam3.refine_regions(image_path, [base.model_copy(deep=True)])
+            outcome = SafetyRefinementOutcome(base, "unknown", "legacy_provider_without_outcome")
     except Exception as exc:
-        evidence["sam3_refine_error"] = f"{type(exc).__name__}: {exc}"
-        return
-    if not refined:
-        return
-    item = refined[0]
-    refined_bbox = [float(item.bbox.x), float(item.bbox.y), float(item.bbox.w), float(item.bbox.h)]
-    if not _refined_bbox_is_reliable(original_bbox, refined_bbox, violation or {}, image_width, image_height):
-        evidence["sam3_refine_rejected"] = True
-        evidence["sam3_refine_rejected_bbox"] = refined_bbox
-        return
-    evidence["bbox"] = refined_bbox
-    evidence["sam3_refined"] = True
-    if item.mask_path:
-        evidence["mask_path"] = item.mask_path
-    if item.polygon is not None and item.polygon.points:
-        evidence["polygon"] = [[float(x), float(y)] for x, y in item.polygon.points]
-        evidence["polygons"] = [evidence["polygon"]]
-    evidence.pop("mask_area", None)  # Previous mask measurements must not describe a new mask.
-    evidence["confidence"] = max(float(evidence.get("confidence") or 0.0), float(item.confidence or 0.0))
+        evidence["sam3_refine_error"] = f"{type(exc).__name__}: {str(exc)[:500]}"
+        outcome = SafetyRefinementOutcome(base, "error", type(exc).__name__)
+    evidence.update(sam3_refine_status=outcome.status, sam3_refine_reason=outcome.reason, sam3_refine_audit=outcome.audit)
+    accepted = False
+    if outcome.status == "refined":
+        item = outcome.region
+        geometry = _measure_region_mask(item, image_width, image_height)
+        refined_bbox = [float(item.bbox.x), float(item.bbox.y), float(item.bbox.w), float(item.bbox.h)]
+        reliable = geometry.get("valid") is True and _refined_bbox_is_reliable(bbox, refined_bbox, violation or {}, image_width, image_height)
+        if reliable:
+            update = {"bbox": refined_bbox, "mask_path": item.mask_path, "confidence": max(base.confidence,item.confidence), "region_geometry": geometry, "sam3_refined": True}
+            for key in ("polygon", "polygons", "mask_area", "mask_area_ratio", "mask_bbox_fill_ratio", "mask_quality_score"):
+                evidence.pop(key, None)
+            if item.polygon is not None and item.polygon.points:
+                update["polygon"] = [[float(x),float(y)] for x,y in item.polygon.points]
+                update["polygons"] = outcome.mask_metadata.get("polygons") or [update["polygon"]]
+            for key in ("mask_area", "mask_area_ratio", "mask_bbox_fill_ratio"):
+                update[key] = geometry[key]
+            evidence.update(update)
+            accepted = True
+        else:
+            evidence.update(sam3_refine_status="retained", sam3_refine_reason=geometry.get("reason") or "refined_bbox_unreliable", sam3_refine_rejected=True, sam3_refine_rejected_bbox=refined_bbox)
+    evidence["fallback_to_original_sam3_mask"] = not accepted and bool(base.mask_path)
+    history = list(evidence.get("sam3_refine_history") or [])
+    history.append({"status": evidence["sam3_refine_status"], "reason": evidence["sam3_refine_reason"]})
+    evidence["sam3_refine_history"] = history[-2:]
+    evidence["review_required"] = bool(evidence.get("review_required")) or not _candidate_region_verified(evidence)
 
 
 def _select_violation_candidates(

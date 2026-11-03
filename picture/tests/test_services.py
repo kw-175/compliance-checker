@@ -30,7 +30,7 @@ from picture.providers.vision.qwen_sam3_fusion import (
 import picture.providers.vision.privacy_specialists as privacy_specialists
 from picture.providers.vision.privacy_specialists import MediaPipeFullRangeFaceDetector, OpenCVBarcodeDetector, OpenCVQRCodeDetector, VisualPrivacySpecialistDetectors, _face_identifiability, _scrfd_blob
 from picture.providers.vision.sam3 import DEFAULT_PROMPTS, _dedupe_findings
-from picture.providers.vision.sam3_api import SAM3APIVisionDetector
+from picture.providers.vision.sam3_api import SAM3APIVisionDetector, SafetyRefinementOutcome
 from picture.providers.segmentation.sam3_api import SAM3APISegmentationProvider
 
 
@@ -2027,7 +2027,14 @@ def test_qwen_sam3_safety_fusion_uses_point_guided_object_violation(monkeypatch,
     from PIL import Image
 
     Image.new("RGB", (240, 160), "white").save(image_path)
-    Image.new("L", (240, 160), 255).save(mask_path)
+    mask = Image.new("L", (240, 160))
+    from PIL import ImageDraw
+    ImageDraw.Draw(mask).rectangle((88, 78, 125, 97), fill=255)
+    mask.save(mask_path)
+    refined_mask_path = tmp_path / "refined_mask.png"
+    refined_mask = Image.new("L", (240, 160))
+    ImageDraw.Draw(refined_mask).rectangle((90, 80, 121, 95), fill=255)
+    refined_mask.save(refined_mask_path)
     moderator = QwenSAM3SafetyFusionModerator()
     monkeypatch.setattr(
         moderator._qwen,
@@ -2074,15 +2081,15 @@ def test_qwen_sam3_safety_fusion_uses_point_guided_object_violation(monkeypatch,
     monkeypatch.setattr(moderator._sam3, "detect_with_points", _detect_with_points)
     monkeypatch.setattr(
         moderator._sam3,
-        "refine_regions",
+        "refine_safety_regions",
         lambda path, regions, **kwargs: [
-            regions[0].model_copy(
+            SafetyRefinementOutcome(regions[0].model_copy(
                 update={
                     "bbox": BBox(x=90, y=80, w=32, h=16),
-                    "mask_path": str(mask_path),
+                    "mask_path": str(refined_mask_path),
                     "confidence": 0.91,
                 }
-            )
+            ), "refined", "candidate_accepted")
         ],
     )
     monkeypatch.setattr(
@@ -2107,12 +2114,14 @@ def test_qwen_sam3_safety_fusion_uses_point_guided_object_violation(monkeypatch,
     evidence = result.metadata["evidence_regions"]
     assert len(evidence) == 1
     assert evidence[0]["violation_id"] == "dangerous_1"
-    assert evidence[0]["mask_path"] == str(mask_path)
+    assert evidence[0]["mask_path"] == str(refined_mask_path)
     assert evidence[0]["bbox"] == [90.0, 80.0, 32.0, 16.0]
     assert evidence[0]["sam3_refined"] is True
     assert evidence[0]["has_mask"] is True
     assert evidence[0]["mask_quality_score"] > 0.75
-    assert evidence[0]["localization_status"] == "localized_by_qwen_point_sam3_refined_mask_verified"
+    assert evidence[0]["localization_status"] == "localized_by_sam3"
+    assert evidence[0]["sam3_refine_status"] == "refined"
+    assert evidence[0]["review_required"] is True  # Context crop is not candidate-mask verification.
 
 
 def test_qwen_sam3_safety_fusion_falls_back_to_text_prompt_when_point_fails(monkeypatch, tmp_path) -> None:
@@ -2162,7 +2171,7 @@ def test_qwen_sam3_safety_fusion_falls_back_to_text_prompt_when_point_fails(monk
 
     monkeypatch.setattr(moderator._sam3, "detect_exact_prompts", _detect_exact)
     monkeypatch.setattr(moderator._sam3, "detect_with_prompts", lambda *args, **kwargs: [])
-    monkeypatch.setattr(moderator._sam3, "refine_regions", lambda path, regions, **kwargs: regions)
+    monkeypatch.setattr(moderator._sam3, "refine_safety_regions", lambda path, regions, **kwargs: [SafetyRefinementOutcome(regions[0], "retained", "no_candidates")])
     monkeypatch.setattr(
         moderator._qwen,
         "verify_local_violation",
@@ -2184,7 +2193,8 @@ def test_qwen_sam3_safety_fusion_falls_back_to_text_prompt_when_point_fails(monk
     evidence = result.metadata["evidence_regions"]
     assert len(evidence) == 1
     assert evidence[0]["localization_attempt"] == "exact_text_prompt"
-    assert evidence[0]["localization_status"] == "localized_by_qwen_point_sam3_verified"
+    assert evidence[0]["localization_status"] == "localized_by_sam3"
+    assert evidence[0]["review_required"] is True
 
 
 def test_qwen_sam3_safety_fusion_rejects_drifting_refine(monkeypatch, tmp_path) -> None:
@@ -2231,9 +2241,9 @@ def test_qwen_sam3_safety_fusion_rejects_drifting_refine(monkeypatch, tmp_path) 
     )
     monkeypatch.setattr(
         moderator._sam3,
-        "refine_regions",
+        "refine_safety_regions",
         lambda path, regions, **kwargs: [
-            regions[0].model_copy(update={"bbox": BBox(x=210, y=5, w=6, h=5), "confidence": 0.95})
+            SafetyRefinementOutcome(regions[0].model_copy(update={"bbox": BBox(x=210, y=5, w=6, h=5), "confidence": 0.95}), "refined", "candidate_accepted")
         ],
     )
     monkeypatch.setattr(
@@ -2264,7 +2274,10 @@ def test_qwen_sam3_safety_fusion_explicit_uses_concrete_prompts_and_keeps_sam3_m
     from PIL import Image
 
     Image.new("RGB", (320, 240), "white").save(image_path)
-    Image.new("L", (320, 240), 255).save(mask_path)
+    mask = Image.new("L", (320, 240))
+    from PIL import ImageDraw
+    ImageDraw.Draw(mask).rectangle((120, 90, 189, 149), fill=255)
+    mask.save(mask_path)
     moderator = QwenSAM3SafetyFusionModerator()
     monkeypatch.setattr(
         moderator._qwen,
@@ -2312,7 +2325,7 @@ def test_qwen_sam3_safety_fusion_explicit_uses_concrete_prompts_and_keeps_sam3_m
     monkeypatch.setattr(moderator._sam3, "detect_with_points", _detect_with_points)
     monkeypatch.setattr(moderator._sam3, "detect_exact_prompts", lambda path, prompts: [])
     monkeypatch.setattr(moderator._sam3, "detect_with_prompts", lambda *args, **kwargs: [])
-    monkeypatch.setattr(moderator._sam3, "refine_regions", lambda path, regions, **kwargs: regions)
+    monkeypatch.setattr(moderator._sam3, "refine_safety_regions", lambda path, regions, **kwargs: [SafetyRefinementOutcome(regions[0], "retained", "no_candidates")])
     monkeypatch.setattr(
         moderator._qwen,
         "verify_local_violation",
@@ -2335,7 +2348,10 @@ def test_qwen_sam3_safety_fusion_explicit_uses_concrete_prompts_and_keeps_sam3_m
     evidence = result.metadata["evidence_regions"][0]
     assert evidence["bbox"] == [120.0, 90.0, 70.0, 60.0]
     assert evidence["mask_path"] == str(mask_path)
-    assert evidence["localization_status"] == "localized_by_qwen_point_sam3_refined_mask_verified"
+    assert evidence["localization_status"] == "localized_by_sam3"
+    assert evidence["sam3_refined"] is False
+    assert evidence["sam3_refine_status"] == "retained"
+    assert evidence["review_required"] is True
 
 
 def test_qwen_sam3_safety_fusion_filters_abstract_sam3_prompts(monkeypatch, tmp_path) -> None:

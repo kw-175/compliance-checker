@@ -140,7 +140,7 @@ class ConfigurablePolicyEngine(PolicyEngineBase):
                     should_drop = True
             elif finding.finding_type == FindingType.SAFETY:
                 redact_only = _finding_is_redact_only(finding)
-                review_required = review_required or not redact_only
+                review_required = review_required or not redact_only or bool((finding.metadata or {}).get("review_required", False))
                 reason_codes.append(finding.reason_code or f"SAFETY_{finding.category.upper()}")
                 if redact_only:
                     needs_redaction = True
