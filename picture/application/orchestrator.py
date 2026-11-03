@@ -422,6 +422,23 @@ class PictureComplianceOrchestrator:
         job.provider_versions["segmentation"] = self._segmentation.name
         job.step_latencies["segmentation"] = (time.monotonic() - seg_start) * 1000
 
+        finebox_enabled = job.options.get("enable_ocr_finebox")
+        if finebox_enabled is None:
+            finebox_enabled = bool(getattr(self._settings, "ocr_finebox_enabled", False))
+        if finebox_enabled:
+            from picture.providers.ocr.finebox import refine_findings
+            self._mark_current_step(job, "ocr_finebox", "PP-OCRv5_mobile_rec(cpu)")
+            finebox = refine_findings(image_path, all_findings,
+                socket_path=getattr(self._settings, "ocr_finebox_socket", "/data/kw/compliance-checker/tmp/ocr-finebox-runtime/worker.sock"),
+                timeout_seconds=getattr(self._settings, "ocr_finebox_timeout_seconds", 5.0),
+                max_instances=getattr(self._settings, "ocr_finebox_max_instances", 8),
+                audit_path=work_dir / "ocr_finebox_audit.json")
+            job.step_latencies["ocr_finebox"] = finebox["elapsed_seconds"] * 1000
+            job.provider_versions["ocr_finebox"] = finebox["model_revision"]
+            self._record_step_audit(job, "ocr_finebox", bool(finebox["eligible_instances"]),
+                "" if finebox["eligible_instances"] else "没有已批准脱敏的文字实例，无需细框识别。",
+                {k:v for k,v in finebox.items() if k != "instances"})
+
         redaction_config = self._get_redaction_config(job)
         operations = build_redaction_operations(all_findings, redaction_config)
         job.redaction_operations = operations
@@ -452,6 +469,13 @@ class PictureComplianceOrchestrator:
         else:
             job.compliant_image_uri = self._storage.save(image_path, f"{job.job_id}/compliant.png")
             self._record_step_audit(job, "minimal_redaction", False, "未发现需要脱敏的对象级区域。", {})
+
+        for finding in all_findings:
+            if (finding.metadata or {}).get("ocr_contract") == OCR_INSTANCE_CONTRACT:
+                related = [op for op in operations if op.finding_id == finding.finding_id or finding.finding_id in op.metadata.get("source_finding_ids", [])]
+                finding.metadata["ocr_processing_regions"] = [op.region.model_dump(mode="json") for op in related]
+                finding.metadata["ocr_execution_status"] = ("applied" if related and all(op.applied and op.metadata.get("execution_status") == "applied" for op in related) else "not_applied")
+                finding.metadata["redaction_granularity"] = "ocr_fragment" if related and all(op.metadata.get("ocr_finebox_execution") for op in related) else "ocr_instance"
 
         education_value_preserved = self._education_value_check(job, image_path)
         self._record_step_audit(

@@ -14,6 +14,7 @@ import re
 import time
 from typing import Any
 
+from picture.domain.ocr_finebox import polygon_region
 from picture.domain.ocr_instances import CONTRACT as OCR_INSTANCE_CONTRACT, bind_findings, locked_region_matches, measured_region, resolve_instances
 from picture.domain.enums import FindingType, RedactionMode
 from picture.domain.models import (
@@ -276,9 +277,23 @@ def build_redaction_operations(findings: list[PictureFinding], redaction_config:
                 continue
         if finding.region is None:
             continue
-        for region, mode, metadata in _plan_minimal_redaction(finding, redaction_config):
+        plans = _plan_minimal_redaction(finding, redaction_config)
+        fine = locked and source.get("ocr_finebox_status") == "accepted"
+        if fine:
+            if not source.get("ocr_finebox_polygons"):
+                fine = False
+            else:
+                mode = _mode_from_config(finding.category, redaction_config)
+                plans = [(polygon_region(points, finding.region.confidence), mode,
+                          {"minimization_strategy":"ocr_ctc_exact_fragment", "ocr_finebox_execution":True})
+                         for points in source["ocr_finebox_polygons"]]
+        for region, mode, metadata in plans:
             metadata = {**metadata, **({key: value for key, value in source.items() if key.startswith("ocr_") or key == "redaction_granularity"} if locked else {})}
-            key = (source.get("ocr_geometry_hash"), mode.value)
+            if fine:
+                from picture.domain.ocr_instances import geometry_hash
+                metadata["ocr_finebox_region_hash"] = geometry_hash([list(p) for p in region.polygon.points])
+                metadata["redaction_granularity"] = "ocr_fragment"
+            key = (source.get("ocr_geometry_hash"), metadata.get("ocr_finebox_region_hash"), mode.value)
             if locked and key in seen_ocr:
                 seen_ocr[key].metadata.setdefault("source_finding_ids", []).append(finding.finding_id)
                 continue

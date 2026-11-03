@@ -11,7 +11,8 @@ from __future__ import annotations
 import logging
 from pathlib import Path
 
-from picture.domain.ocr_instances import CONTRACT as OCR_INSTANCE_CONTRACT, locked_region_matches
+from picture.domain.ocr_instances import CONTRACT as OCR_INSTANCE_CONTRACT
+from picture.domain.ocr_finebox import execution_region_matches
 from picture.domain.enums import RedactionMode
 from picture.domain.models import RedactionOperation
 from picture.providers.base import Redactor
@@ -94,7 +95,7 @@ class OpenCVRedactor(Redactor):
                 continue
 
             locked = op.metadata.get("ocr_contract") == OCR_INSTANCE_CONTRACT
-            if locked and not locked_region_matches(op.region, op.metadata, w, h):
+            if locked and not execution_region_matches(op.region, op.metadata, w, h):
                 op.applied = False
                 op.metadata["execution_error"] = "invalid_original_ocr_polygon"
                 raise ValueError("Original OCR polygon contract is invalid")
@@ -205,7 +206,7 @@ class OpenCVRedactor(Redactor):
                 continue
 
             locked = op.metadata.get("ocr_contract") == OCR_INSTANCE_CONTRACT
-            if locked and not locked_region_matches(op.region, op.metadata, w, h):
+            if locked and not execution_region_matches(op.region, op.metadata, w, h):
                 op.applied = False
                 op.metadata["execution_error"] = "invalid_original_ocr_polygon"
                 raise ValueError("Original OCR polygon contract is invalid")

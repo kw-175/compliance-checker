@@ -34,6 +34,11 @@ class PictureSettings(BaseSettings):
         description="Root directory for intermediate and final pipeline artifacts.",
     )
     default_profile: str = Field(default="default_cn_enterprise")
+    # 细框为可选 CPU 能力，未就绪或超预算时保留原始 OCR 框。
+    ocr_finebox_enabled: bool = False
+    ocr_finebox_socket: str = "/data/kw/compliance-checker/tmp/ocr-finebox-runtime/worker.sock"
+    ocr_finebox_timeout_seconds: float = Field(default=5.0, gt=0, le=60)
+    ocr_finebox_max_instances: int = Field(default=8, ge=1, le=64)
     max_workers: int = Field(default=4)
     fail_policy: str = Field(
         default="fail_closed",
