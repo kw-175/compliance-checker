@@ -11,6 +11,7 @@ from __future__ import annotations
 import logging
 from pathlib import Path
 
+from picture.domain.ocr_instances import CONTRACT as OCR_INSTANCE_CONTRACT, locked_region_matches
 from picture.domain.enums import RedactionMode
 from picture.domain.models import RedactionOperation
 from picture.providers.base import Redactor
@@ -60,6 +61,12 @@ class OpenCVRedactor(Redactor):
                 logger.warning(
                     "Pillow not available, falling back to raw file copy for redaction output"
                 )
+                if any(op.metadata.get("ocr_contract") == OCR_INSTANCE_CONTRACT and op.applied for op in operations):
+                    for op in operations:
+                        if op.metadata.get("ocr_contract") == OCR_INSTANCE_CONTRACT:
+                            op.applied = False
+                            op.metadata["execution_error"] = "ocr_renderer_unavailable"
+                    raise RuntimeError("No renderer available for required OCR polygon redaction")
                 import shutil
 
                 shutil.copy2(image_path, output_path)
@@ -86,15 +93,30 @@ class OpenCVRedactor(Redactor):
             if not op.applied:
                 continue
 
+            locked = op.metadata.get("ocr_contract") == OCR_INSTANCE_CONTRACT
+            if locked and not locked_region_matches(op.region, op.metadata, w, h):
+                op.applied = False
+                op.metadata["execution_error"] = "invalid_original_ocr_polygon"
+                raise ValueError("Original OCR polygon contract is invalid")
             mask = _load_mask_opencv(op.region.mask_path, w, h)
             if mask is None:
                 mask = _polygon_mask_opencv(op.region.polygon, w, h)
+            if locked and mask is None:
+                op.applied = False
+                op.metadata["execution_error"] = "ocr_polygon_rasterization_failed"
+                raise ValueError("Original OCR polygon rasterization failed")
             bbox = op.region.bbox
             x1 = max(0, int(bbox.x))
             y1 = max(0, int(bbox.y))
             x2 = min(w, int(bbox.x + bbox.w))
             y2 = min(h, int(bbox.y + bbox.h))
 
+            if locked:
+                rows, cols = np.where(mask > 0)
+                if not len(rows):
+                    op.applied = False
+                    raise ValueError("Original OCR polygon has an empty raster mask")
+                x1,y1,x2,y2 = int(cols.min()),int(rows.min()),int(cols.max())+1,int(rows.max())+1
             # 中文说明：无效区域直接跳过，避免切片报错。
             if x2 <= x1 or y2 <= y1:
                 continue
@@ -152,7 +174,16 @@ class OpenCVRedactor(Redactor):
                 else:
                     cv2.rectangle(img, (x1, y1), (x2, y2), color, -1)
 
-        cv2.imwrite(output_path, img)
+        written = cv2.imwrite(output_path, img)
+        if not written and any(op.metadata.get("ocr_contract") == OCR_INSTANCE_CONTRACT for op in operations):
+            for op in operations:
+                if op.metadata.get("ocr_contract") == OCR_INSTANCE_CONTRACT:
+                    op.applied = False
+                    op.metadata["execution_status"] = "failed"
+            raise OSError("OCR redaction image could not be written")
+        for op in operations:
+            if op.metadata.get("ocr_contract") == OCR_INSTANCE_CONTRACT and op.applied:
+                op.metadata["execution_status"] = "applied"
         logger.info("Redacted image saved to %s (%d operations)", output_path, len(operations))
         return output_path
 
@@ -173,15 +204,30 @@ class OpenCVRedactor(Redactor):
             if not op.applied:
                 continue
 
+            locked = op.metadata.get("ocr_contract") == OCR_INSTANCE_CONTRACT
+            if locked and not locked_region_matches(op.region, op.metadata, w, h):
+                op.applied = False
+                op.metadata["execution_error"] = "invalid_original_ocr_polygon"
+                raise ValueError("Original OCR polygon contract is invalid")
             mask = _load_mask_pillow(op.region.mask_path, w, h)
             if mask is None:
                 mask = _polygon_mask_pillow(op.region.polygon, w, h)
+            if locked and mask is None:
+                op.applied = False
+                op.metadata["execution_error"] = "ocr_polygon_rasterization_failed"
+                raise ValueError("Original OCR polygon rasterization failed")
             bbox = op.region.bbox
             x1 = max(0, int(bbox.x))
             y1 = max(0, int(bbox.y))
             x2 = min(w, int(bbox.x + bbox.w))
             y2 = min(h, int(bbox.y + bbox.h))
 
+            if locked:
+                raster_bbox = mask.getbbox()
+                if raster_bbox is None:
+                    op.applied = False
+                    raise ValueError("Original OCR polygon has an empty raster mask")
+                x1,y1,x2,y2 = raster_bbox
             if x2 <= x1 or y2 <= y1:
                 continue
 
@@ -229,6 +275,9 @@ class OpenCVRedactor(Redactor):
                     draw.rectangle([x1, y1, x2, y2], fill=self._fill_color)
 
         img.save(output_path)
+        for op in operations:
+            if op.metadata.get("ocr_contract") == OCR_INSTANCE_CONTRACT and op.applied:
+                op.metadata["execution_status"] = "applied"
         logger.info(
             "Redacted image (Pillow) saved to %s (%d operations)",
             output_path,

@@ -33,12 +33,16 @@ def test_same_value_offsets_keep_distinct_image_evidence(single_block, incomplet
     ]}
     findings = _extract_findings(document, ocr)
     assert len(findings) == 2
-    assert all(f.region is not None for f in findings)
-    assert findings[0].region.bbox.y < 50
-    assert findings[1].region.bbox.y > 70
-    evidence = [picture_finding_to_evidence(f) for f in findings]
-    assert evidence[0].image_region.y != evidence[1].image_region.y
-    assert all(e.sub_category == "phone_number" for e in evidence)
+    # 以实际送入文本合规的实例顺序解释offset，而不是按几何重新猜阅读顺序。
+    if incomplete and single_block:
+        assert findings[0].region is not None
+        assert findings[1].region is None
+        assert findings[1].metadata["requires_manual_region_review"]
+    else:
+        assert all(f.region is not None for f in findings)
+        evidence = [picture_finding_to_evidence(f) for f in findings]
+        assert evidence[0].image_region.y != evidence[1].image_region.y
+        assert all(e.sub_category == "phone_number" for e in evidence)
 
 
 def test_repeat_in_single_line_uses_correct_occurrence():
@@ -50,7 +54,9 @@ def test_repeat_in_single_line_uses_correct_occurrence():
     first = _map_text_to_region(PHONE, ocr, start=0, end=11)
     second = _map_text_to_region(PHONE, ocr, start=12, end=23)
     assert first is not None and second is not None
-    assert second.bbox.x > first.bbox.x + 80
+    # 两处文字属于同一个原始OCR实例，保留同一原框；卡片用offset区分具体命中。
+    assert second.bbox == first.bbox
+    assert second.bbox == ocr.text_blocks[0].bbox
 
 
 @pytest.mark.parametrize("label", ["visual.minor_harmful", "content.minor_harmful"])

@@ -49,7 +49,8 @@ def test_package_and_region_mapping_use_compact_mode_without_changing_evidence(t
         (r["text"], r["start"], r["end"]) for r in baseline["block_spans"]]
     regions = [tc._map_text_to_region(phone, ocr, start=start, end=start + 11) for start in (0, 12)]
     assert regions[0].bbox.y < regions[1].bbox.y
-    assert len(calls) >= 4
+    # 映射器直接复用无逐字字典的实例索引，不要求通过旧包装器重复构建。
+    assert calls == [False, False]
 
 
 def test_empty_pipeline_does_not_build_a_character_map_or_call_a_model(tmp_path, monkeypatch):

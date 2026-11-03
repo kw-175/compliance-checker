@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import logging
 import re
 import time
@@ -118,8 +119,15 @@ class PaddleOCRVLAPIProvider(OCRLayoutProvider):
 
         result = _parse_layout_parsing_response(data)
         result.engine_name = self.name
+        from PIL import Image
+        with Image.open(image_file) as image:
+            image_width, image_height = image.size
         result.metadata = {
             **dict(result.metadata or {}),
+            "image_sha256": hashlib.sha256(image_file.read_bytes()).hexdigest(),
+            "image_width": image_width,
+            "image_height": image_height,
+            "ocr_instance_contract": "ocr_original_instances_v1",
             "backend": "paddlex_serving",
             "endpoint": f"{self._base_url}/layout-parsing",
             "model": "PaddleOCR-VL-1.5",
@@ -395,7 +403,8 @@ def _spotting_instances(spotting: dict[str, Any], page_index: int, order_offset:
                 "text": text,
                 "bbox": bbox.model_dump(mode="json"),
                 "polygon": polygon.model_dump(mode="json") if polygon is not None else None,
-                "confidence": _score_at(scores, index, default=0.82),
+                "confidence": _score_at(scores, index, default=0.0) if index < len(scores) else None,
+                "model_confidence_present": index < len(scores),
                 "source": "paddleocr_spotting_rec_poly",
                 "quality": "high",
                 "page_index": page_index,

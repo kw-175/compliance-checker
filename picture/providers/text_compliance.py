@@ -93,6 +93,7 @@ def _shared_text_payload(key: str, loader: Callable[[], Any], timeout: float) ->
             if _TEXT_PAYLOAD_INFLIGHT.get(key) is future:
                 del _TEXT_PAYLOAD_INFLIGHT[key]
 
+from picture.domain.ocr_instances import CONTRACT as OCR_INSTANCE_CONTRACT, bind_findings, instance_index, measured_region, resolve_instances
 from picture.domain.enums import FindingType
 from picture.domain.models import BBox, OCRLayoutResult, OCRTextBlock, PictureFinding, Polygon, RegionMask
 
@@ -121,7 +122,7 @@ def run_text_pipeline_for_ocr(
     if not text.strip() or not block_spans:
         return []
     metadata = dict(ocr_result.metadata or {})
-    if metadata.get("valid_text") is False:
+    if metadata.get("valid_text") is False and not metadata.get("text_instances"):
         return []
 
     backend = text_api_base_url.strip().rstrip("/")
@@ -145,8 +146,9 @@ def run_text_pipeline_for_ocr(
         }
     cache_key = _text_payload_cache_key(text, profile, cache_options, backend=backend or "local")
 
+    package_path = _write_ocr_text_package(ocr_result, run_id=run_id, work_dir=work_dir)
+
     def load_payload() -> Any:
-        package_path = _write_ocr_text_package(ocr_result, run_id=run_id, work_dir=work_dir)
         if backend:
             return _run_text_api(
                 package_path, profile=profile, base_url=backend,
@@ -166,6 +168,7 @@ def run_text_pipeline_for_ocr(
     payload, reused = _shared_text_payload(cache_key, load_payload, timeout_seconds)
     if reused:
         payload["metadata"] = {**dict(payload.get("metadata") or {}), "ocr_text_payload_cache_hit": True}
+    payload["_ocr_text_profile"] = profile
     return _findings_from_text_payload(payload, ocr_result)
 
 
@@ -180,7 +183,13 @@ def _findings_from_text_payload(payload: Any, ocr_result: OCRLayoutResult) -> li
     for document in documents:
         if not isinstance(document, dict):
             continue
-        picture_findings.extend(_extract_findings(document, ocr_result))
+        legacy_findings = _extract_findings(document, ocr_result)
+        paths = _artifact_paths_from_payload(payload)
+        governed = {
+            kind for kind, key in ((FindingType.TEXT_PII, "privacy_final_decisions"), (FindingType.TEXT_CONTENT, "content_safety_final_decisions"))
+            if paths.get(key) and Path(paths[key]).is_file()
+        }
+        picture_findings.extend(finding for finding in legacy_findings if finding.finding_type not in governed)
     return _dedupe_picture_findings(picture_findings)
 
 
@@ -232,7 +241,11 @@ def _write_ocr_text_package(ocr_result: OCRLayoutResult, *, run_id: str, work_di
             "end": item["end"],
             "bbox": item["bbox"],
             "polygon": item.get("polygon"),
-            "confidence": item["confidence"],
+            "confidence": item.get("confidence"),
+            "instance_id": item.get("instance_id"),
+            "geometry_source": item.get("source"),
+            "geometry_hash": item.get("geometry_hash"),
+            "geometry_error": item.get("geometry_error"),
             "source_text_start": item.get("source_text_start"),
             "source_text_end": item.get("source_text_end"),
             "source_visible_start": item.get("source_visible_start"),
@@ -246,6 +259,9 @@ def _write_ocr_text_package(ocr_result: OCRLayoutResult, *, run_id: str, work_di
         "".join(json.dumps(item, ensure_ascii=False) + "\n" for item in layout_records),
         encoding="utf-8",
     )
+    (package_dir / "ocr_raw_instances.json").write_text(
+        json.dumps({"schema": OCR_INSTANCE_CONTRACT, "raw_instances": (ocr_result.metadata or {}).get("text_instances") or [],
+                    "canonical_instances": block_spans}, ensure_ascii=False), encoding="utf-8")
     record = {
         "doc_id": f"{run_id}_ocr_text",
             "text": audit_index.get("text") or "",
@@ -257,8 +273,8 @@ def _write_ocr_text_package(ocr_result: OCRLayoutResult, *, run_id: str, work_di
             "ocr_mean_confidence": _mean_confidence(ocr_result),
             "ocr_layout_blocks_path": str(layout_path),
             "ocr_offset_strategy": "canonical_ocr_units_with_virtual_newlines",
-            "ocr_unit_schema": "ocr_units_v2",
-            "spatially_mappable_text": bool(block_spans),
+            "ocr_unit_schema": OCR_INSTANCE_CONTRACT,
+            "spatially_mappable_text": any(item.get("polygon") and not item.get("geometry_error") for item in block_spans),
             "ocr_text_instance_count": len(_ocr_text_instances(ocr_result)),
         },
     }
@@ -271,45 +287,9 @@ def _build_ocr_block_spans(ocr_result: OCRLayoutResult) -> list[dict[str, Any]]:
 
 
 def _build_ocr_audit_index(ocr_result: OCRLayoutResult, *, include_offsets: bool = True) -> dict[str, Any]:
-    """
-    Build the exact text sent to text compliance and a deterministic OCR offset map.
+    """The text package and image projection share one measured-instance index."""
+    return instance_index(ocr_result, include_offsets=include_offsets)
 
-    The text compliance service returns character spans against this virtual string,
-    so every non-virtual character must be traceable back to one OCR block.
-    Text/span consumers skip the per-character dictionaries; explicit audit
-    callers retain the original detailed map without changing canonical offsets.
-    """
-    cursor = 0
-    spans: list[dict[str, Any]] = []
-    offset_map: list[dict[str, Any]] = []
-    parts: list[str] = []
-    for index, block in enumerate(ocr_result.text_blocks):
-        text = block.text or ""
-        if not text:
-            continue
-        if parts:
-            parts.append("\n")
-            if include_offsets:
-                offset_map.append({"index": cursor, "virtual": True, "char": "\n"})
-            cursor += 1
-        start = cursor
-        end = start + len(text)
-        if include_offsets:
-            for local_index, char in enumerate(text):
-                offset_map.append(
-                    {
-                        "index": start + local_index,
-                        "virtual": False,
-                        "ocr_block_index": index,
-                        "block_id": f"ocr_block_{index + 1:04d}",
-                        "local_char_index": local_index,
-                        "char": char,
-                    }
-                )
-        parts.append(text)
-        cursor = max(cursor, end)
-        spans.extend(_ocr_unit_spans_for_block(block, index, start))
-    return {"text": "".join(parts), "block_spans": spans, "offset_map": offset_map}
 
 
 def _ocr_unit_spans_for_block(block: OCRTextBlock, block_index: int, global_start: int) -> list[dict[str, Any]]:
@@ -390,55 +370,70 @@ def _mean_confidence(ocr_result: OCRLayoutResult) -> float:
     return round(sum(float(block.confidence) for block in blocks) / len(blocks), 4)
 
 
-def _extract_artifact_findings(
-    payload: dict[str, Any],
-    ocr_result: OCRLayoutResult,
-) -> list[PictureFinding]:
-    artifact_paths = _artifact_paths_from_payload(payload)
-    if not artifact_paths:
+def _extract_artifact_findings(payload: dict[str, Any], ocr_result: OCRLayoutResult) -> list[PictureFinding]:
+    paths = _artifact_paths_from_payload(payload)
+    if not paths:
         return []
-
-    privacy_audit = _read_jsonl(artifact_paths.get("privacy_audit", ""))
-    policy_records = _read_jsonl(artifact_paths.get("policy", ""))
-    redaction_records = _read_jsonl(artifact_paths.get("redaction_plan", ""))
-    content_audit = _read_jsonl(artifact_paths.get("content_safety_audit", ""))
-    content_final = _read_jsonl(artifact_paths.get("content_safety_final_decisions", ""))
-
-    findings: list[PictureFinding] = []
-    audit_by_id = {
-        str(item.get("finding_id")): item
-        for item in privacy_audit
-        if isinstance(item, dict) and item.get("finding_id")
-    }
-
-    for item in privacy_audit:
-        if isinstance(item, dict):
-            finding = _privacy_audit_to_finding(item, ocr_result, artifact_paths)
+    findings = []
+    profile = str(payload.get("_ocr_text_profile") or (payload.get("metadata") or {}).get("pipeline_profile") or
+                  ((payload.get("legacy_decision") or {}).get("metadata") or {}).get("pipeline_profile") or "")
+    for final_key, audit_key, converter in (
+        ("privacy_final_decisions", "privacy_audit", _privacy_audit_to_finding),
+        ("content_safety_final_decisions", "content_safety_audit", _content_audit_to_finding),
+    ):
+        # Text pipeline advertises paths for both chains, including an inactive
+        # chain whose final artifact is deliberately never written.
+        if (profile == "privacy_only" and final_key.startswith("content")) or (profile == "safety_only" and final_key.startswith("privacy")):
+            continue
+        final_path = paths.get(final_key, "")
+        if final_path:
+            records = []
+            audit_by_id = {str(item.get("finding_id")): item for item in _read_jsonl(paths.get(audit_key, ""))}
+            for document in _read_jsonl(final_path, strict=True):
+                if "evidence" in document and not isinstance(document["evidence"], list):
+                    raise ValueError(f"Invalid final OCR text evidence: {final_key}")
+                if document.get("status") in {"failed", "error", "cancelled"}:
+                    raise ValueError(f"Failed final OCR text decision: {final_key}")
+                reviews = {str(item.get("finding_id")): item for item in document.get("review_results", []) if isinstance(item, dict)}
+                evidence = document.get("evidence")
+                items = evidence if isinstance(evidence, list) else [document]
+                for item in items:
+                    if not isinstance(item, dict):
+                        raise ValueError(f"Invalid final OCR text finding: {final_key}")
+                    # The final evidence list selects survivors; audit only enriches
+                    # the same finding, never resurrects a removed candidate.
+                    record = {**audit_by_id.get(str(item.get("finding_id")), {}), **item,
+                              "ocr_from_final_decision": True}
+                    span = record.get("span")
+                    if isinstance(span, dict):
+                        record = {**span, **record}
+                    if final_key == "content_safety_final_decisions" and not record.get("final_action"):
+                        record["final_action"] = record.get("action") or document.get("decision") or "manual_review"
+                    review = reviews.get(str(item.get("finding_id")), {})
+                    if review.get("review_decision") == "false_positive":
+                        record["is_false_positive"] = True
+                    for key in ("final_privacy_action", "final_action"):
+                        if review.get(key):
+                            record[key] = review[key]
+                    record["final_semantic_review_required"] = bool(record.get("requires_manual_review")) or document.get("review_status") == "pending"
+                    records.append(record)
+                if evidence == [] and (document.get("decision") in {"P3", "P4", "P5"} or document.get("needs_manual_review") or document.get("review_status") == "pending"):
+                    records.append({"risk_type": "content_safety" if final_key.startswith("content") else "pii_entity",
+                                    "final_action": document.get("decision") or "manual_review",
+                                    "final_semantic_review_required": True,
+                                    "explanation": "文本最终裁决要求处置，但未提供可定位的文字证据"})
+        else:
+            records = _read_jsonl(paths.get(audit_key, ""))
+            if final_key == "privacy_final_decisions":
+                audit_by_id = {str(item.get("finding_id")): item for item in records}
+                for target in _policy_redaction_targets(_read_jsonl(paths.get("policy", "")), _read_jsonl(paths.get("redaction_plan", ""))):
+                    records.append({**audit_by_id.get(str(target.get("finding_id")), {}), **target})
+        for item in records:
+            finding = converter(item, ocr_result, paths)
             if finding is not None:
                 findings.append(finding)
+    return bind_findings(findings, ocr_result)
 
-    for item in _policy_redaction_targets(policy_records, redaction_records):
-        if not isinstance(item, dict):
-            continue
-        source = audit_by_id.get(str(item.get("finding_id"))) or {}
-        merged = {**source, **item}
-        finding = _privacy_audit_to_finding(merged, ocr_result, artifact_paths, source_kind="redaction_target")
-        if finding is not None:
-            findings.append(finding)
-
-    for item in content_audit + content_final:
-        if isinstance(item, dict):
-            content = _content_audit_to_finding(item, ocr_result, artifact_paths)
-            if content is not None:
-                findings.append(content)
-
-    if not any(
-        finding.finding_type == FindingType.TEXT_PII and finding.category == "person_name"
-        for finding in findings
-    ):
-        findings.extend(_isolated_ocr_name_findings(ocr_result, artifact_paths))
-
-    return findings
 
 
 def _artifact_paths_from_payload(payload: dict[str, Any]) -> dict[str, str]:
@@ -450,11 +445,13 @@ def _artifact_paths_from_payload(payload: dict[str, Any]) -> dict[str, str]:
     return {str(key): str(value) for key, value in artifact_paths.items() if value}
 
 
-def _read_jsonl(path_value: str) -> list[dict[str, Any]]:
+def _read_jsonl(path_value: str, *, strict: bool = False) -> list[dict[str, Any]]:
     if not path_value:
         return []
     path = Path(path_value)
     if not path.exists() or not path.is_file():
+        if strict:
+            raise ValueError(f"Missing final text decision artifact: {path.name}")
         return []
     records: list[dict[str, Any]] = []
     for line in path.read_text(encoding="utf-8").splitlines():
@@ -462,10 +459,18 @@ def _read_jsonl(path_value: str) -> list[dict[str, Any]]:
             continue
         try:
             item = json.loads(line)
-        except json.JSONDecodeError:
+        except json.JSONDecodeError as exc:
+            if strict:
+                raise ValueError(f"Corrupt final text decision artifact: {path.name}") from exc
             continue
         if isinstance(item, dict):
+            if strict and not any(key in item for key in ("evidence", "finding_id", "risk_type", "privacy_action", "final_action")):
+                raise ValueError(f"Invalid final text decision record: {path.name}")
             records.append(item)
+        elif strict:
+            raise ValueError(f"Non-object final text decision record: {path.name}")
+    if strict and not records:
+        raise ValueError(f"Empty final text decision artifact: {path.name}")
     return records
 
 
@@ -497,8 +502,6 @@ def _privacy_audit_to_finding(
     category = _normalize_privacy_category(risk_type, item)
     start = _optional_int(item.get("start"))
     end = _optional_int(item.get("end"))
-    if _is_machine_code_privacy_finding(category, text_span, ocr_result, start=start, end=end):
-        return None
     region = _map_text_to_region(text_span, ocr_result, start=start, end=end) if text_span or start is not None else None
     region_trace = _ocr_region_trace(ocr_result, region, text_span, start=start, end=end)
     label = _privacy_label(item, category)
@@ -654,30 +657,8 @@ def _extract_findings(document: dict[str, Any], ocr_result: OCRLayoutResult) -> 
             continue
         seen.add(dedupe_key)
         category = _normalize_category(risk_type)
-        if finding_type == FindingType.TEXT_PII and _is_machine_code_privacy_finding(
-            category,
-            text_span,
-            ocr_result,
-            start=start,
-            end=end,
-        ):
-            continue
         region = _map_text_to_region(text_span, ocr_result, start=start, end=end) if text_span or start is not None else None
-        if finding_type == FindingType.TEXT_PII and category == "address" and region is not None:
-            region = _expand_address_region(text_span, ocr_result, start=start, end=end) or region
         region_trace = _ocr_region_trace(ocr_result, region, text_span, start=start, end=end)
-        if finding_type == FindingType.TEXT_PII and category == "address" and region is not None:
-            address_units = _ocr_units_overlapping_region(ocr_result, region)
-            if address_units:
-                region_trace.update(
-                    {
-                        "ocr_unit_ids": [str(unit.get("block_id")) for unit in address_units],
-                        "ocr_unit_texts": [str(unit.get("text") or "") for unit in address_units],
-                        "ocr_region_source": "ocr_address_group",
-                        "ocr_region_quality": "medium",
-                        "region_source": "ocr_address_group",
-                    }
-                )
         explanation = str(
             item.get("explanation")
             or item.get("reason")
@@ -708,9 +689,7 @@ def _extract_findings(document: dict[str, Any], ocr_result: OCRLayoutResult) -> 
                 },
             )
         )
-    if not any(finding.finding_type == FindingType.TEXT_PII and finding.category == "address" for finding in results):
-        results.extend(_address_recall_findings(document, ocr_result, seen))
-    return results
+    return bind_findings(results, ocr_result)
 
 
 def _isolated_name_region(text: str, ocr_result: OCRLayoutResult, unit: dict[str, Any]) -> RegionMask | None:
@@ -920,44 +899,14 @@ def _looks_like_machine_code_text(block_text: str, span_text: str) -> bool:
     return bool(re.fullmatch(r"\d{8,}", compact_block)) and bool(re.fullmatch(r"\d{4,}", compact_span))
 
 
-def _ocr_region_trace(
-    ocr_result: OCRLayoutResult,
-    region: RegionMask | None,
-    text_span: str,
-    *,
-    start: int | None,
-    end: int | None,
-) -> dict[str, Any]:
-    units = _ocr_units_for_span(ocr_result, start=start, end=end)
-    source = "missing"
-    quality = "missing"
-    if region is not None:
-        instance_source = _matching_text_instance_source(ocr_result, region)
-        if instance_source:
-            source = instance_source
-            quality = "high" if "rec_poly" in instance_source or "char" in instance_source else "medium"
-        else:
-            has_char_polys = any(bool(unit.get("has_char_polys")) for unit in units)
-            if has_char_polys:
-                source = "char_polys"
-                quality = "high"
-            elif units and all(str(unit.get("unit_kind")) == "ocr_line" for unit in units):
-                source = "ocr_estimated_line_weighted_span"
-                quality = "low"
-            elif units:
-                source = "ocr_block_weighted_span"
-                quality = "medium"
-            else:
-                source = "text_match_weighted_span" if text_span else "ocr_region"
-                quality = "medium"
-    return {
-        "ocr_unit_ids": [str(unit.get("block_id")) for unit in units if unit.get("block_id")],
-        "ocr_unit_texts": [str(unit.get("text")) for unit in units if unit.get("text")],
-        "ocr_region_source": source,
-        "ocr_region_quality": quality,
-        "region_source": source if region is not None else "",
-        "requires_manual_region_review": region is None,
-    }
+def _ocr_region_trace(ocr_result: OCRLayoutResult, region: RegionMask | None, text_span: str, *, start: int | None, end: int | None) -> dict[str, Any]:
+    resolution = resolve_instances(ocr_result, text_span, start, end)
+    units = [target["unit"] for target in resolution["targets"]]
+    source = units[0]["source"] if len(units) == 1 and region is not None else "unlocalized"
+    return {"ocr_unit_ids": [unit["instance_id"] for unit in units], "ocr_unit_texts": [unit["text"] for unit in units],
+            "ocr_region_source": source, "ocr_region_quality": "measured" if region else "unknown",
+            "region_source": source, "requires_manual_region_review": resolution["status"] != "resolved"}
+
 
 
 def _ocr_units_for_span(ocr_result: OCRLayoutResult, *, start: int | None, end: int | None) -> list[dict[str, Any]]:
@@ -980,58 +929,12 @@ def _ocr_units_for_span(ocr_result: OCRLayoutResult, *, start: int | None, end: 
     return units
 
 
-def _map_text_to_region(
-    text_span: str,
-    ocr_result: OCRLayoutResult,
-    *,
-    start: int | None = None,
-    end: int | None = None,
-) -> RegionMask | None:
-    if text_span:
-        region = _map_text_to_spotting_instance(text_span, ocr_result, start=start, end=end)
-        if region is not None:
-            return region
-    if start is not None:
-        region = _map_char_span_to_region(start, end, ocr_result, text_span=text_span or "")
-        if region is not None:
-            return region
-    if not text_span:
-        return None
-    text_norm = _normalize_text_for_match(text_span)
-    if not text_norm:
-        return None
-
-    candidates: list[tuple[OCRTextBlock, float]] = []
-    for block in ocr_result.text_blocks:
-        block_norm = _normalize_text_for_match(block.text)
-        if text_span in block.text or block.text in text_span or text_norm in block_norm or block_norm in text_norm:
-            candidates.append((block, _text_region_quality(text_norm, block)))
-    if candidates:
-        ranked = sorted(candidates, key=lambda item: item[1], reverse=True)
-        for block, _score in ranked:
-            local = _find_local_text_span(block.text, text_span)
-            if local is not None:
-                region = _region_from_block_char_range(block, local[0], local[1], "text_match")
-                if _is_reasonable_text_region(region.bbox, ocr_result, text_span):
-                    return region
-                continue
-            if _is_reasonable_text_region(block.bbox, ocr_result, text_span):
-                return _region_from_block(block, "text_match_full_block")
-
-    matched_blocks = [
-        block for block in ocr_result.text_blocks
-        if _text_similarity(text_norm, _normalize_text_for_match(block.text)) >= 0.56
-        and _is_reasonable_text_region(block.bbox, ocr_result, text_span)
-    ]
-    if matched_blocks:
-        if len(matched_blocks) == 1:
-            block = matched_blocks[0]
-            return _region_from_block(block, "fuzzy_text_match_full_block")
-        union = _union_blocks(matched_blocks)
-        if _is_reasonable_text_region(union.bbox, ocr_result, text_span):
-            return _pad_text_region(union, "fuzzy_text_match_union")
-
+def _map_text_to_region(text_span: str, ocr_result: OCRLayoutResult, *, start: int | None = None, end: int | None = None) -> RegionMask | None:
+    resolution = resolve_instances(ocr_result, text_span, start, end)
+    if resolution["status"] == "resolved" and len(resolution["targets"]) == 1:
+        return measured_region(resolution["targets"][0]["unit"])
     return None
+
 
 
 def _map_text_to_spotting_instance(
@@ -1770,22 +1673,29 @@ def _optional_int(value: Any) -> int | None:
 
 def _dedupe_picture_findings(findings: list[PictureFinding]) -> list[PictureFinding]:
     result: list[PictureFinding] = []
-    seen: set[str] = set()
+    seen: dict[tuple, PictureFinding] = {}
     for finding in findings:
-        key = "|".join(
-            [
-                finding.finding_type.value,
-                finding.category,
-                finding.text_span or "",
-                str((finding.metadata or {}).get("char_start", "")),
-                str((finding.metadata or {}).get("char_end", "")),
-            ]
-        )
-        if key in seen:
+        metadata = finding.metadata or {}
+        identity = metadata.get("ocr_instance_id")
+        key = (finding.finding_type.value, finding.category, identity, metadata.get("ocr_action"),
+               None if identity else finding.text_span, None if identity else metadata.get("char_start"),
+               None if identity else metadata.get("char_end"))
+        existing = seen.get(key)
+        if existing is not None:
+            hits = list(existing.metadata.get("ocr_hit_fragments") or [])
+            for hit in metadata.get("ocr_hit_fragments") or []:
+                if hit not in hits:
+                    hits.append(hit)
+            existing.metadata["ocr_hit_fragments"] = hits
+            if identity:
+                existing.metadata["requires_manual_region_review"] = bool(existing.metadata.get("requires_manual_region_review") or metadata.get("requires_manual_region_review"))
+                existing.metadata["ocr_semantic_review_required"] = bool(existing.metadata.get("ocr_semantic_review_required") or metadata.get("ocr_semantic_review_required"))
+                existing.metadata["ocr_redaction_approved"] = bool(existing.metadata.get("ocr_redaction_approved") and metadata.get("ocr_redaction_approved"))
             continue
-        seen.add(key)
+        seen[key] = finding
         result.append(finding)
     return result
+
 
 
 _PRIVACY_CATEGORY_HINTS = {

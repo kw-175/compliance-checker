@@ -9,6 +9,7 @@ from typing import Any
 
 import yaml
 
+from picture.domain.ocr_instances import CONTRACT as OCR_INSTANCE_CONTRACT
 from picture.domain.enums import DecisionType, FindingType
 from picture.domain.exceptions import ConfigurationError
 from picture.domain.models import (
@@ -109,6 +110,20 @@ class ConfigurablePolicyEngine(PolicyEngineBase):
                     reason_codes.append(f"SAFETY_{cat_value.upper()}")
 
         for finding in findings:
+            ocr = finding.metadata or {}
+            if ocr.get("ocr_contract") == OCR_INSTANCE_CONTRACT:
+                action = ocr.get("ocr_action")
+                # Mapping/semantic failures are not erased by a separate picture score gate.
+                if ocr.get("requires_manual_region_review") or ocr.get("ocr_semantic_review_required") or action in {"review", "unknown"}:
+                    review_required = True
+                    reason_codes.append("OCR_INSTANCE_REVIEW_REQUIRED")
+                if action == "block":
+                    should_drop = True
+                    reason_codes.append(finding.reason_code or "OCR_TEXT_BLOCK")
+                if ocr.get("ocr_redaction_approved"):
+                    needs_redaction = True
+                    reason_codes.append(finding.reason_code or "OCR_INSTANCE_REDACTION")
+                continue
             if finding.score < min_score:
                 continue
             if finding.finding_type == FindingType.TEXT_PII:

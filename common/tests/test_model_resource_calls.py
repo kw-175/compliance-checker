@@ -135,7 +135,8 @@ def test_ocr_layout_and_spotting_calls_share_one_budget(env, monkeypatch, tmp_pa
                     request=httpx.Request("POST", url))
     monkeypatch.setattr(httpx, "Client", Client)
     image = tmp_path / "image.png"
-    image.write_bytes(b"synthetic image bytes; transport does not decode")
+    from PIL import Image
+    Image.new("RGB", (32, 32), "white").save(image)
     provider = PaddleOCRVLAPIProvider(timeout_seconds=3)
     with ThreadPoolExecutor(max_workers=2) as pool:
         results = list(pool.map(lambda _: provider.analyze(str(image)), range(2)))

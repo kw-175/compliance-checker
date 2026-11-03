@@ -33,6 +33,7 @@ from picture.application.services import (
     suppress_unlocalized_behind_text_region,
 )
 from picture.providers.text_compliance import run_text_pipeline_for_ocr
+from picture.domain.ocr_instances import CONTRACT as OCR_INSTANCE_CONTRACT, locked_region_matches
 from picture.domain.enums import DecisionType, FindingType, JobStatus, RouteType, SafetyCategory
 from picture.domain.exceptions import UnsupportedMediaError
 from picture.domain.models import BBox, PictureAsset, PictureFinding, PictureJob, PictureReport, Polygon, RegionMask
@@ -1065,6 +1066,11 @@ class PictureComplianceOrchestrator:
         return findings
 
     def _clip_finding_region(self, finding: PictureFinding, job: PictureJob) -> PictureFinding:
+        if (finding.metadata or {}).get("ocr_contract") == OCR_INSTANCE_CONTRACT:
+            if finding.region is not None and not locked_region_matches(finding.region, finding.metadata):
+                finding.metadata.update({"ocr_redaction_approved": False, "requires_manual_region_review": True,
+                                         "ocr_resolution_reason": "original_polygon_contract_changed"})
+            return finding
         if finding.region is None:
             return finding
         width = float(job.precheck.get("image_width", 0) or 0)
@@ -1135,6 +1141,8 @@ class PictureComplianceOrchestrator:
         if not refined_by_id:
             return
         for finding in all_findings:
+            if (finding.metadata or {}).get("ocr_contract") == OCR_INSTANCE_CONTRACT:
+                continue
             refined_region = refined_by_id.get(finding.finding_id)
             if refined_region is not None:
                 if finding.finding_type == FindingType.SAFETY and (finding.metadata or {}).get("sam3_refine_attempted"):
