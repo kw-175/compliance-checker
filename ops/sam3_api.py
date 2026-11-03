@@ -873,6 +873,7 @@ def _box_detect_locked(request: BoxDetectRequest) -> dict[str, Any]:
                     row["reason"] = "eligible"
                     eligible.append((score, index, bbox, mask))
             eligible.sort(key=lambda item:item[0], reverse=True)
+            before = len(detections)
             for score, index, bbox, mask in eligible[:request.max_candidates_per_prompt]:
                 payload = _mask_payload(mask, request.image_path, "box", return_masks=True, return_polygons=True, bbox=bbox)
                 if not payload.get("mask_path"):
@@ -881,7 +882,8 @@ def _box_detect_locked(request: BoxDetectRequest) -> dict[str, Any]:
                     "box_prompt_id":prompt.prompt_id, "box_prompt_bbox":box.model_dump(),
                     "model_candidate_index":index, "score":score, "threshold":threshold,
                     "bbox":bbox.model_dump(), **payload})
-            detail["returned_count"] = min(len(eligible), request.max_candidates_per_prompt)
+            detail["returned_count"] = len(detections) - before
+            detail["truncated_count"] = max(0, len(eligible) - request.max_candidates_per_prompt)
         finally:
             processor.reset_all_prompts(state)
     return {"model":"sam3", "detections":detections, "metadata":{"backend":"official_sam3",

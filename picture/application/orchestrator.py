@@ -472,6 +472,11 @@ class PictureComplianceOrchestrator:
             self._record_step_audit(job, "minimal_redaction", False, "未发现需要脱敏的对象级区域。", {})
 
         for finding in all_findings:
+            if (finding.metadata or {}).get("visual_safety_contract") == "visual_safety_checks_v1":
+                related = [op for op in operations if op.finding_id == finding.finding_id or finding.finding_id in op.metadata.get("source_finding_ids", [])]
+                applied = [op for op in related if op.applied and op.metadata.get("execution_status") == "applied"]
+                finding.metadata["visual_processing_regions"] = [op.region.model_dump(mode="json") for op in applied]
+                finding.metadata["visual_execution_status"] = "applied" if related and len(applied) == len(related) else "not_applied"
             if (finding.metadata or {}).get("ocr_contract") == OCR_INSTANCE_CONTRACT:
                 related = [op for op in operations if op.finding_id == finding.finding_id or finding.finding_id in op.metadata.get("source_finding_ids", [])]
                 finding.metadata["ocr_processing_regions"] = [op.region.model_dump(mode="json") for op in related]
@@ -758,6 +763,24 @@ class PictureComplianceOrchestrator:
                 )
         if "moderation_result" in result:
             job.moderation_result = result["moderation_result"]
+            metadata = job.moderation_result.metadata or {} if job.moderation_result else {}
+            if metadata.get("visual_safety_contract") == "visual_safety_checks_v1":
+                errors = list(metadata.get("visual_contract_errors", []))
+                unresolved = [item["violation_id"] for item in metadata.get("localized_violations", [])
+                              if item.get("review_required")]
+                # Semantic uncertainty is not a service outage. Incomplete
+                # coverage or unresolved localization, however, must reach the
+                # same trust/audit context used by the public output.
+                if errors or unresolved:
+                    from common.evidence import DegradeEvent
+                    event = DegradeEvent(step_name="step_g_safety", provider=job.moderation_result.provider,
+                        error_type="VisualAuditIncomplete", error_message="视觉审核覆盖或目标定位未完整完成。",
+                        metadata={"visual_safety_contract": metadata["visual_safety_contract"],
+                                  "visual_contract_errors": errors, "unresolved_visual_target_ids": unresolved})
+                    if self.exec_ctx is None:
+                        self.exec_ctx = PipelineExecutionContext(pipeline_run_id=job.job_id)
+                    self.exec_ctx.degrade_events.append(event)
+                    job.degrade_events.append(event.model_dump(mode="json"))
         if "text_content_findings" in result:
             job.text_content_findings = result["text_content_findings"]
 
@@ -881,6 +904,8 @@ class PictureComplianceOrchestrator:
                 "visual_safety_operator_ids": self._selected_list(job, "visual_safety_operator_ids"),
                 "review_required": bool((moderation_result.metadata or {}).get("review_required", False)),
                 "evidence_region_count": len((moderation_result.metadata or {}).get("evidence_regions") or []),
+                "visual_check_statuses": {item["id"]:item["status"] for item in (moderation_result.metadata or {}).get("visual_checks", [])},
+                "visual_contract_errors": list((moderation_result.metadata or {}).get("visual_contract_errors", [])),
                 },
             }],
         }
@@ -1174,6 +1199,8 @@ class PictureComplianceOrchestrator:
         if not refined_by_id:
             return
         for finding in all_findings:
+            if (finding.metadata or {}).get("sam3_localization_finalized"):
+                continue
             if (finding.metadata or {}).get("ocr_contract") == OCR_INSTANCE_CONTRACT:
                 continue
             refined_region = refined_by_id.get(finding.finding_id)
@@ -1215,6 +1242,13 @@ class PictureComplianceOrchestrator:
         return bool(job.options.get("restricted_dataset_enabled", False))
 
     def _should_run_ocr(self, job: PictureJob) -> tuple[bool, str]:
+        # A visual-only request must not require an OCR service. Keep the
+        # existing OCR scheduling for text/composite requests, including when
+        # disable_ocr conflicts with explicitly selected text checks.
+        text_selected = self._should_run_text_privacy(job) or self._should_run_text_content(job)
+        visual_only = str(job.options.get("picture_mode") or "").strip().lower() in {"visual", "visual_only"}
+        if not text_selected and (visual_only or bool(job.options.get("disable_ocr", False))):
+            return False, "未选择文字类检测，纯视觉请求不调用 OCR。"
         return True, "OCR 是图片合规检测的必执行步骤；只有 OCR 文本长度为 0 时才跳过文本合规检测。"
 
     def _default_visual_sensitive_object_types(self, job: PictureJob) -> list[str]:
@@ -1662,6 +1696,36 @@ class PictureComplianceOrchestrator:
         )
         trust_level = TrustEvaluator.evaluate(ctx)
         unified_decision = policy_result.decision
+        # The generic scorer does not know eleven visual check identities. It
+        # must not make a scoped picture REVIEW/DROP more permissive again.
+        scoped_findings = [finding for finding in job.findings
+            if (finding.metadata or {}).get("visual_safety_contract") == "visual_safety_checks_v1"]
+        if scoped_findings and job.policy_result is not None:
+            from common.enums import UnifiedDecision
+            from common.policy import RuleTrace
+            mapping = {DecisionType.PASS_RAW:UnifiedDecision.ALLOW,
+                DecisionType.PASS_REDACTED:UnifiedDecision.QUARANTINE,
+                DecisionType.REVIEW:UnifiedDecision.REVIEW, DecisionType.DROP:UnifiedDecision.REJECT}
+            floor = mapping[job.policy_result.decision]
+            if job.policy_result.review_required and floor in {UnifiedDecision.ALLOW,UnifiedDecision.QUARANTINE}:
+                floor = UnifiedDecision.REVIEW
+            rank = {UnifiedDecision.ALLOW:0,UnifiedDecision.QUARANTINE:1,UnifiedDecision.REVIEW:2,UnifiedDecision.REJECT:3}
+            if rank[floor] > rank[unified_decision]:
+                unified_decision = floor
+                policy_result.decision = floor
+                policy_result.reasons.append("SCOPED_VISUAL_POLICY_" + floor.value.upper())
+                policy_result.metadata["scoped_visual_policy_floor"] = job.policy_result.decision.value
+                if policy_result.score_breakdown and floor in {UnifiedDecision.REVIEW,UnifiedDecision.REJECT}:
+                    for dimension in policy_result.score_breakdown.dimensions:
+                        if dimension.dimension_name == "safety":
+                            dimension.score = min(dimension.score, 0. if floor == UnifiedDecision.REJECT else .5)
+                            dimension.rule_traces.append(RuleTrace(rule_name="scoped_visual_policy_floor",
+                                rule_description="保留图片11项审核和定位复核要求",matched=True,
+                                metadata={"picture_decision":job.policy_result.decision.value}))
+                    policy_result.score_breakdown.compute_min()
+                    policy_result.score_breakdown.compute_weighted()
+            if job.policy_result.review_required:
+                policy_result.review_suggestions.append("视觉审核或定位需人工复核，不得仅依据已生成区域认定完成。")
 
         content_uri = (
             job.compliant_image_uri

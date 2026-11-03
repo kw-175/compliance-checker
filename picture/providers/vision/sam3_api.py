@@ -122,6 +122,7 @@ class SAM3APIVisionDetector(VisionDetector):
         self,
         image_path: str,
         prompts: list[dict[str, Any]],
+        *, preserve_candidates: bool = False, timeout_seconds: float | None = None,
     ) -> list[PictureFinding]:
         payload = [
             {
@@ -134,7 +135,7 @@ class SAM3APIVisionDetector(VisionDetector):
         ]
         if not payload:
             return []
-        with model_permit("sam3", timeout=self._timeout_seconds) as permit:
+        with model_permit("sam3", timeout=min(self._timeout_seconds, timeout_seconds) if timeout_seconds is not None else self._timeout_seconds) as permit:
             response = httpx.post(
                 f"{self._base_url}/v1/sam3/detect",
                 json={"image_path": image_path, "prompts": payload, "return_masks": True, "return_polygons": True},
@@ -142,10 +143,10 @@ class SAM3APIVisionDetector(VisionDetector):
             )
             permit.remaining()
         response.raise_for_status()
-        return self._findings_from_detections(response.json().get("detections", []))
+        return self._findings_from_detections(response.json().get("detections", []), deduplicate=not preserve_candidates)
 
     def detect_with_boxes(
-        self, image_path: str, box_prompts: list[dict[str, Any]], *, max_candidates: int = 8,
+        self, image_path: str, box_prompts: list[dict[str, Any]], *, max_candidates: int = 8, timeout_seconds: float | None = None,
     ) -> list[PictureFinding]:
         """Geometry-only candidates; never sends a reference mask or target text."""
         if not box_prompts:
@@ -153,7 +154,7 @@ class SAM3APIVisionDetector(VisionDetector):
         payload = [{"prompt_id":str(item.get("prompt_id") or ""), "category":str(item["category"]),
             "bbox":item["bbox"], "threshold":float(item.get("threshold", self._confidence_threshold))}
             for item in box_prompts[:8]]
-        with model_permit("sam3", timeout=self._timeout_seconds) as permit:
+        with model_permit("sam3", timeout=min(self._timeout_seconds, timeout_seconds) if timeout_seconds is not None else self._timeout_seconds) as permit:
             response = httpx.post(f"{self._base_url}/v1/sam3/box-detect",
                 json={"image_path":image_path, "box_prompts":payload, "max_candidates_per_prompt":min(16,max(1,max_candidates))},
                 timeout=permit.remaining())
@@ -164,7 +165,7 @@ class SAM3APIVisionDetector(VisionDetector):
         detections = body.get("detections") if isinstance(body, dict) else None
         if not isinstance(detections, list):
             raise ValueError("invalid_box_detection_envelope")
-        return self._findings_from_detections(detections)
+        return self._findings_from_detections(detections, deduplicate=False)
 
     def detect_with_points(
         self,
@@ -291,7 +292,7 @@ class SAM3APIVisionDetector(VisionDetector):
                 outcomes.append(SafetyRefinementOutcome(base.model_copy(deep=True), "unknown", "malformed_refined_region", audit))
         return outcomes
 
-    def _findings_from_detections(self, detections: list[dict[str, Any]]) -> list[PictureFinding]:
+    def _findings_from_detections(self, detections: list[dict[str, Any]], *, deduplicate: bool = True) -> list[PictureFinding]:
         findings: list[PictureFinding] = []
         for item in detections:
             bbox_data = item.get("bbox") or {}
@@ -323,7 +324,7 @@ class SAM3APIVisionDetector(VisionDetector):
                     metadata=_detection_metadata(item, self._base_url),
                 )
             )
-        return _dedupe_findings(findings)
+        return _dedupe_findings(findings) if deduplicate else findings
 
     def _select_prompts(
         self,

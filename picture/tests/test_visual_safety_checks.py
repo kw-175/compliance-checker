@@ -140,3 +140,19 @@ def test_application_passes_selection_before_inference_without_ocr():
 def test_malformed_json_field_types_fail_closed_without_crashing(row):
     moderation, _ = convert({"checks":[row]}, [CHECKS[8]])
     assert not moderation.is_safe and moderation.metadata["review_required"]
+
+
+def test_nonporn_torso_hint_cannot_downgrade_other_explicit_targets():
+    data = {'checks': [hit('VSA_002', scope='object')], 'targets': [
+        {'id': 'torso', 'check_ids': ['VSA_002'], 'sam_prompt_texts': ['bare torso'],
+         'risk_subtype': 'exposed_upper_body', 'decision_hint': 'redact_only'},
+        {'id': 'explicit', 'check_ids': ['VSA_002'], 'sam_prompt_texts': ['body part']},
+    ]}
+    moderation, findings = convert(data, [CHECKS[1]])
+    row = moderation.metadata['visual_checks'][0]
+    assert row['category'] == 'explicit' and not row['decision_hint']
+    assert engine().evaluate(findings, moderation).decision == DecisionType.DROP
+    data['targets'].pop()
+    moderation, _ = convert(data, [CHECKS[1]])
+    row = moderation.metadata['visual_checks'][0]
+    assert row['category'] == 'other_nsfw' and row['decision_hint'] == 'redact_only'

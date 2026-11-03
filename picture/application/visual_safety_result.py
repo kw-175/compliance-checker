@@ -10,11 +10,13 @@ def visual_findings(moderation) -> list[PictureFinding]:
     metadata = moderation.metadata or {}
     regions = metadata.get("evidence_regions") or []
     results = []
+    target_reviews = {item['violation_id']: bool(item.get('review_required'))
+                      for item in metadata.get('localized_violations', [])}
     for check in metadata.get("visual_checks") or []:
         if check["status"] == "clear":
             continue
         related = [item for item in regions if check["id"] in item.get("check_ids", [])]
-        present = {item.get("violation_id") for item in related}
+        present = {target for item in related for target in item.get("source_target_ids", [item.get("violation_id")])}
         missing = [target for target in check.get("target_ids", []) if target not in present]
         entries = related + [{"violation_id": target} for target in missing]
         if not entries:
@@ -29,7 +31,9 @@ def visual_findings(moderation) -> list[PictureFinding]:
                     polygon=Polygon(points=evidence["polygon"]) if evidence.get("polygon") else None)
             required = check["scope"] == "object" or bool(check.get("target_ids"))
             review = (check["status"] != "hit" or (required and region is None)
-                      or bool(evidence.get("review_required")))
+                      or bool(evidence.get("review_required"))
+                      or any(target_reviews.get(target, False) for target in evidence.get(
+                          "source_target_ids", [evidence.get("violation_id")])))
             meta = {"visual_safety_contract": CONTRACT, "visual_check": deepcopy(check),
                 "visual_check_id": check["id"], "visual_check_status": check["status"],
                 "visual_check_scope": check["scope"], "visual_target_id": evidence.get("violation_id", ""),

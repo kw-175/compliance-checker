@@ -121,6 +121,10 @@ class QwenSAM3SafetyFusionModerator(SafetyModerator):
         metadata.update(fusion_provider=self.name, qwen_provider=moderation.provider,
                         sam3_provider=self._sam3.name, sam3_localized=False,
                         evidence_regions=[], localized_violations=[])
+        if metadata.get("visual_targets"):
+            from picture.providers.safety.visual_localization import localize
+            metadata = localize(self._sam3, self._qwen, image_path, metadata,
+                                workers=_VIOLATION_LOCALIZATION_WORKERS)
         return moderation.model_copy(update={"provider": self.name, "metadata": metadata})
 
     def moderate(self, image_path: str) -> PictureModerationResult:

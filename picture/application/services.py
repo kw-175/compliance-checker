@@ -268,10 +268,12 @@ def run_segmentation_refinement(
 def build_redaction_operations(findings: list[PictureFinding], redaction_config: dict[str, str]) -> list[RedactionOperation]:
     operations: list[RedactionOperation] = []
     seen_ocr: dict[tuple, RedactionOperation] = {}
+    seen_visual: dict[tuple, RedactionOperation] = {}
     for finding in findings:
         source = finding.metadata or {}
         from picture.domain.visual_safety import CONTRACT as VISUAL_CONTRACT
-        if source.get("visual_safety_contract") == VISUAL_CONTRACT and not source.get("visual_redaction_approved"):
+        visual = source.get("visual_safety_contract") == VISUAL_CONTRACT
+        if visual and not source.get("visual_redaction_approved"):
             continue
         locked = source.get("ocr_contract") == OCR_INSTANCE_CONTRACT
         if locked:
@@ -295,6 +297,12 @@ def build_redaction_operations(findings: list[PictureFinding], redaction_config:
                          for points in source["ocr_finebox_polygons"]]
         for region, mode, metadata in plans:
             metadata = {**metadata, **({key: value for key, value in source.items() if key.startswith("ocr_") or key == "redaction_granularity"} if locked else {})}
+            if visual:
+                metadata.update({key:value for key,value in source.items() if key.startswith("visual_")})
+                visual_key = (source.get("visual_mask_digest"), mode.value)
+                if visual_key in seen_visual:
+                    seen_visual[visual_key].metadata["source_finding_ids"].append(finding.finding_id)
+                    continue
             if fine:
                 from picture.domain.ocr_instances import geometry_hash
                 metadata["ocr_finebox_region_hash"] = geometry_hash([list(p) for p in region.polygon.points])
@@ -309,6 +317,10 @@ def build_redaction_operations(findings: list[PictureFinding], redaction_config:
                 operation.metadata["execution_status"] = "planned"
                 operation.metadata["source_finding_ids"] = [finding.finding_id]
                 seen_ocr[key] = operation
+            if visual:
+                operation.metadata["execution_status"] = "planned"
+                operation.metadata["source_finding_ids"] = [finding.finding_id]
+                seen_visual[visual_key] = operation
     return operations
 
 
@@ -525,7 +537,7 @@ def run_redaction(
         compliant_path = redactor.redact(image_path, operations, output_path)
     except Exception:
         for operation in operations:
-            if operation.metadata.get("ocr_contract") == OCR_INSTANCE_CONTRACT:
+            if operation.metadata.get("ocr_contract") == OCR_INSTANCE_CONTRACT or operation.metadata.get("visual_safety_contract") == "visual_safety_checks_v1":
                 operation.applied = False
                 operation.metadata["execution_status"] = "failed"
         raise
@@ -570,6 +582,11 @@ def merge_findings(
     for finding in all_findings:
         is_dup = False
         for existing in result:
+            if (finding.metadata or {}).get("visual_safety_contract") == "visual_safety_checks_v1" or (existing.metadata or {}).get("visual_safety_contract") == "visual_safety_checks_v1":
+                if finding.finding_id == existing.finding_id:
+                    is_dup = True
+                    break
+                continue  # Distinct check identities survive even on the same pixels.
             if (finding.metadata or {}).get("ocr_contract") == OCR_INSTANCE_CONTRACT or (existing.metadata or {}).get("ocr_contract") == OCR_INSTANCE_CONTRACT:
                 if finding.finding_id == existing.finding_id:
                     is_dup = True

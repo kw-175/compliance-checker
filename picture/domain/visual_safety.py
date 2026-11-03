@@ -161,7 +161,6 @@ def normalize(data: Any, checks: list[VisualCheck], *, unknown: list[str] | None
                        and raw.get("decision_hint") == "redact_only")
         if redact_only:
             category = "other_nsfw"
-            by_id["VSA_002"].update(category=category, risk_subtype=subtype, decision_hint="redact_only")
         target = {"violation_id": target_id, "check_ids": ids, "category": category,
             "entity_label_en": prompts[0], "entity_label_zh": _short(raw.get("description"), 120) or prompts[0],
             "sam_prompt_text": prompts[0], "sam_prompt_texts": prompts, "rough_bbox": None,
@@ -173,6 +172,11 @@ def normalize(data: Any, checks: list[VisualCheck], *, unknown: list[str] | None
         for item in ids:
             by_id[item]["target_ids"].append(target_id)
         targets.append(target)
+    # A target-level nonporn exception must not downgrade a different explicit
+    # target under the same check. Apply it to the check only when exclusive.
+    torso_targets = [target for target in targets if "VSA_002" in target["check_ids"]]
+    if torso_targets and all(target["decision_hint"] == "redact_only" for target in torso_targets):
+        by_id["VSA_002"].update(category="other_nsfw", risk_subtype="exposed_upper_body", decision_hint="redact_only")
     for row in normalized:
         if row["status"] == "hit" and row["scope"] == "object" and not row["target_ids"]:
             errors.append(row["id"] + ":object_target_missing")
