@@ -144,6 +144,28 @@ class SAM3APIVisionDetector(VisionDetector):
         response.raise_for_status()
         return self._findings_from_detections(response.json().get("detections", []))
 
+    def detect_with_boxes(
+        self, image_path: str, box_prompts: list[dict[str, Any]], *, max_candidates: int = 8,
+    ) -> list[PictureFinding]:
+        """Geometry-only candidates; never sends a reference mask or target text."""
+        if not box_prompts:
+            return []
+        payload = [{"prompt_id":str(item.get("prompt_id") or ""), "category":str(item["category"]),
+            "bbox":item["bbox"], "threshold":float(item.get("threshold", self._confidence_threshold))}
+            for item in box_prompts[:8]]
+        with model_permit("sam3", timeout=self._timeout_seconds) as permit:
+            response = httpx.post(f"{self._base_url}/v1/sam3/box-detect",
+                json={"image_path":image_path, "box_prompts":payload, "max_candidates_per_prompt":min(16,max(1,max_candidates))},
+                timeout=permit.remaining())
+            permit.remaining()
+        response.raise_for_status()
+        body = response.json()
+        # A candidate source, not an implicit success when the envelope is bad.
+        detections = body.get("detections") if isinstance(body, dict) else None
+        if not isinstance(detections, list):
+            raise ValueError("invalid_box_detection_envelope")
+        return self._findings_from_detections(detections)
+
     def detect_with_points(
         self,
         image_path: str,
@@ -365,6 +387,9 @@ def _detection_metadata(item: dict[str, Any], base_url: str) -> dict[str, Any]:
     metadata = {
         "prompt": item.get("prompt", ""),
         "prompt_type": item.get("prompt_type"),
+        "box_prompt_id": item.get("box_prompt_id"),
+        "box_prompt_bbox": item.get("box_prompt_bbox"),
+        "model_candidate_index": item.get("model_candidate_index"),
         "point": item.get("point"),
         "point_prompts": item.get("point_prompts"),
         "point_anchor_bbox": item.get("point_anchor_bbox"),

@@ -80,6 +80,20 @@ class PointDetectRequest(BaseModel):
     return_polygons: bool = False
 
 
+class BoxPromptModel(BaseModel):
+    # A geometry-only discovery hint, never an old region/mask to preserve.
+    prompt_id: str = ""
+    category: str
+    bbox: BBoxModel
+    threshold: float | None = None
+
+
+class BoxDetectRequest(BaseModel):
+    image_path: str
+    box_prompts: list[BoxPromptModel] = Field(default_factory=list, max_length=8)
+    max_candidates_per_prompt: int = Field(default=8, ge=1, le=16)
+
+
 class RegionModel(BaseModel):
     bbox: BBoxModel
     confidence: float = 0.0
@@ -801,6 +815,77 @@ def _detect_locked(request: DetectRequest) -> dict[str, Any]:
             "elapsed_ms": round((time.monotonic() - started) * 1000, 2),
         },
     }
+
+
+@app.post("/v1/sam3/box-detect")
+async def box_detect(request: BoxDetectRequest) -> dict[str, Any]:
+    return await run_in_threadpool(_box_detect_sync, request)
+
+
+def _box_detect_sync(request: BoxDetectRequest) -> dict[str, Any]:
+    with _image_inference_lock:
+        return _box_detect_locked(request)
+
+
+def _box_detect_locked(request: BoxDetectRequest) -> dict[str, Any]:
+    """Discover objects from boxes; scores are model scores, not input confidence."""
+    import math
+    started = time.monotonic()
+    if not request.box_prompts:
+        return {"model":"sam3", "detections":[], "metadata":{"reason":"no_box_prompts"}}
+    runtime = _get_runtime()
+    processor = runtime["processor"]
+    image, state = _image_state(processor, request.image_path)
+    width, height = image.size
+    detections, audit = [], []
+    for prompt in request.box_prompts:
+        box = prompt.bbox
+        detail = {"prompt_id":prompt.prompt_id, "prompt_bbox":box.model_dump(), "candidates":[]}
+        audit.append(detail)
+        values = (box.x, box.y, box.w, box.h)
+        threshold = SAM3_CONFIDENCE if prompt.threshold is None else float(prompt.threshold)
+        if (not all(math.isfinite(v) for v in values) or box.x < 0 or box.y < 0 or box.w <= 0 or box.h <= 0
+                or box.x+box.w > width or box.y+box.h > height or not math.isfinite(threshold) or not 0 <= threshold <= 1):
+            detail["reason"] = "invalid_box_or_threshold"
+            continue
+        # Ensure no prior text/geometric prompt is inherited from cached state.
+        processor.reset_all_prompts(state)
+        try:
+            processor.set_confidence_threshold(threshold, state=state)
+            with _inference_context():
+                output = _run_refine_prompt(processor, state, _normalized_cxcywh_box(box, width, height), "")
+            boxes, scores = _extract_boxes_scores(output)
+            masks = _extract_masks(output)
+            detail["candidate_count"] = len(boxes)
+            eligible = []
+            for index in range(min(len(boxes), len(scores), 64)):
+                score = float(scores[index])
+                row = {"index":index, "score":score if math.isfinite(score) else None}
+                detail["candidates"].append(row)
+                mask = masks[index] if index < len(masks) else None
+                bbox = _bbox_from_mask(mask) if mask is not None else None
+                shape = tuple(getattr(mask, "shape", ()))
+                if not math.isfinite(score) or score < threshold or score > 1:
+                    row["reason"] = "invalid_or_low_score"
+                elif bbox is None or shape != (height, width):
+                    row["reason"] = "invalid_full_image_mask"
+                else:
+                    row["reason"] = "eligible"
+                    eligible.append((score, index, bbox, mask))
+            eligible.sort(key=lambda item:item[0], reverse=True)
+            for score, index, bbox, mask in eligible[:request.max_candidates_per_prompt]:
+                payload = _mask_payload(mask, request.image_path, "box", return_masks=True, return_polygons=True, bbox=bbox)
+                if not payload.get("mask_path"):
+                    continue
+                detections.append({"category":prompt.category, "prompt":"visual", "prompt_type":"box",
+                    "box_prompt_id":prompt.prompt_id, "box_prompt_bbox":box.model_dump(),
+                    "model_candidate_index":index, "score":score, "threshold":threshold,
+                    "bbox":bbox.model_dump(), **payload})
+            detail["returned_count"] = min(len(eligible), request.max_candidates_per_prompt)
+        finally:
+            processor.reset_all_prompts(state)
+    return {"model":"sam3", "detections":detections, "metadata":{"backend":"official_sam3",
+        "device":runtime["device"], "elapsed_ms":round((time.monotonic()-started)*1000,2), "box_audit":audit}}
 
 
 @app.post("/v1/sam3/point-detect")
