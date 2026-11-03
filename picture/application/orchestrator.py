@@ -34,6 +34,7 @@ from picture.application.services import (
 )
 from picture.providers.text_compliance import run_text_pipeline_for_ocr
 from picture.domain.ocr_instances import CONTRACT as OCR_INSTANCE_CONTRACT, locked_region_matches
+from picture.application.result_projection import project_picture_result
 from picture.domain.enums import DecisionType, FindingType, JobStatus, RouteType, SafetyCategory
 from picture.domain.exceptions import UnsupportedMediaError
 from picture.domain.models import BBox, PictureAsset, PictureFinding, PictureJob, PictureReport, Polygon, RegionMask
@@ -1602,13 +1603,14 @@ class PictureComplianceOrchestrator:
         return config
 
     def _generate_report(self, job: PictureJob, work_dir: Path, *, storage_prefix: str = "") -> None:
+        projection = project_picture_result(job.findings, job.redaction_operations)
         report = PictureReport(
             job_id=job.job_id,
             route=job.route or RouteType.UNIFIED,
             decision=job.policy_result.decision if job.policy_result else DecisionType.PASS_RAW,
-            findings=job.findings,
+            findings=projection.findings,
             moderation=job.moderation_result,
-            redaction_operations=job.redaction_operations,
+            redaction_operations=projection.redaction_operations,
             provider_info=job.provider_versions,
             reason_codes=job.policy_result.reason_codes if job.policy_result else [],
             timestamps={
