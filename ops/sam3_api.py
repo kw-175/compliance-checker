@@ -1077,9 +1077,16 @@ def _run_refine_prompt(processor: Any, state: dict[str, Any], box: list[float], 
     # Audited Sam3Processor.add_geometric_prompt uses existing language_features.
     # Seed the target features directly: set_text_prompt would execute a redundant
     # grounding decoder before the geometric prompt (two forwards instead of one).
-    if target_text:
-        state["backbone_out"].update(processor.model.backbone.forward_text([target_text], device=processor.device))
-    return processor.add_geometric_prompt(box=box, label=True, state=state)
+    import torch
+
+    # The direct text forward bypasses the processor's inference-mode decorator.
+    # Enter it in this worker without restoring the redundant grounding forward.
+    with torch.inference_mode():
+        if target_text:
+            state["backbone_out"].update(
+                processor.model.backbone.forward_text([target_text], device=processor.device)
+            )
+        return processor.add_geometric_prompt(box=box, label=True, state=state)
 
 
 def _refine_sync(request: RefineRequest) -> dict[str, Any]:
