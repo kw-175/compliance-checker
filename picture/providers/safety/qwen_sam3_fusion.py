@@ -111,6 +111,18 @@ class QwenSAM3SafetyFusionModerator(SafetyModerator):
             "sam3": sam3_status,
         }
 
+    def moderate_selected(
+        self, image_path: str, *, target_labels: list[str] | None = None,
+        operator_ids: list[str] | None = None,
+    ) -> PictureModerationResult:
+        # Scoped pure-visual semantic contract; localization is attached below.
+        moderation = self._qwen.moderate_selected(image_path, target_labels=target_labels, operator_ids=operator_ids)
+        metadata = deepcopy(moderation.metadata)
+        metadata.update(fusion_provider=self.name, qwen_provider=moderation.provider,
+                        sam3_provider=self._sam3.name, sam3_localized=False,
+                        evidence_regions=[], localized_violations=[])
+        return moderation.model_copy(update={"provider": self.name, "metadata": metadata})
+
     def moderate(self, image_path: str) -> PictureModerationResult:
         moderation = self._qwen.moderate(image_path)
         if moderation.is_safe:

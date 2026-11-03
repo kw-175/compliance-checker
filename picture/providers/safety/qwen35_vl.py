@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+from copy import deepcopy
+
 import base64
 import io
 import json
+import math
 import logging
 import mimetypes
 import re
@@ -151,6 +154,66 @@ class Qwen35VLSafetyModerator(SafetyModerator):
 
                     self._text_settings = get_text_settings()
         return self._text_settings
+
+    def moderate_selected(
+        self, image_path: str, *, target_labels: list[str] | None = None,
+        operator_ids: list[str] | None = None,
+    ) -> PictureModerationResult:
+        """Scoped v1 pure-visual contract. Legacy moderate remains for old clients."""
+        from picture.domain.visual_safety import selected_checks, normalize, moderation_from_metadata, system_prompt
+        checks, unknown = selected_checks(target_labels, operator_ids)
+        provider = self._get_provider()
+        image_payload = _image_data_payload(image_path, max_side=self._image_max_side, jpeg_quality=self._image_jpeg_quality)
+        qw, qh = image_payload["qwen_input_size"]
+        payload = {
+            "model": provider.model,
+            "messages": [{"role": "system", "content": system_prompt(checks)},
+                {"role": "user", "content": [
+                    {"type": "text", "text": f"审核原图。当前可见图片为 {qw} x {qh} 像素；可选rough_bbox必须是此图的xywh像素坐标，不猜千分制或xyxy；不能确定则null。"},
+                    {"type": "image_url", "image_url": {"url": image_payload["data_url"]}},
+                ]}],
+            "temperature": 0.0, "max_tokens": min(int(provider.max_tokens), self._max_tokens),
+            "response_format": {"type": "json_object"},
+        }
+        headers = {"Content-Type": "application/json"}
+        if provider.api_key:
+            headers["Authorization"] = f"Bearer {provider.api_key}"
+        data, failure, attempts = {}, "", 0
+        if checks:
+            # Keep the existing single formatting retry and shared model permit.
+            for attempts in range(1, 3):
+                try:
+                    raw = self._request_content(self._chat_completions_url(provider.base_url), headers, payload)
+                    data = _extract_json(raw)
+                    break
+                except Exception as exc:
+                    failure = type(exc).__name__
+                    if attempts == 1:
+                        payload = {**payload, "messages": [*payload["messages"],
+                            {"role": "user", "content": "仅返回符合指定checks/targets协议的完整紧凑JSON，不要Markdown。"}]}
+        meta = normalize(data, checks, unknown=unknown)
+        meta["qwen_global_geometry"] = _geometry_metadata(image_payload)
+        meta["qwen_request_attempts"] = attempts
+        if failure and not data:
+            meta["visual_contract_errors"].append("qwen_request_failed:" + failure)
+            meta["review_required"] = True
+        original_w, original_h = image_payload["original_size"]
+        for target in meta["visual_targets"]:
+            raw_box = target.get("raw_rough_bbox")
+            target["geometry_source_space"] = "qwen_global_input_space"
+            target["qwen_global_geometry"] = _geometry_metadata(image_payload)
+            # Only explicit finite xywh; clipping is recorded, never format-guessed.
+            box = _scale_bbox_from_qwen_input(raw_box, image_payload)
+            if box is not None and all(math.isfinite(v) for v in box) and box[2] > 0 and box[3] > 0:
+                x, y, w, h = box
+                x1, y1, x2, y2 = max(0., x), max(0., y), min(float(original_w), x+w), min(float(original_h), y+h)
+                if x2 > x1 and y2 > y1:
+                    target["rough_bbox"] = [x1, y1, x2-x1, y2-y1]
+                    target["rough_bbox_clipped"] = target["rough_bbox"] != box
+            if raw_box is not None and target["rough_bbox"] is None:
+                target["rough_bbox_rejected"] = True
+        meta["violations"] = deepcopy(meta["visual_targets"])
+        return moderation_from_metadata(meta, self.name)
 
     def moderate(self, image_path: str) -> PictureModerationResult:
         provider = self._get_provider()

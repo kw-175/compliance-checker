@@ -863,7 +863,9 @@ class PictureComplianceOrchestrator:
 
     def _run_visual_safety_step(self, job: PictureJob, image_path: str) -> dict[str, Any]:
         start = time.monotonic()
-        moderation_result = run_safety_moderation(self._safety, image_path)
+        moderation_result = run_safety_moderation(self._safety, image_path,
+            target_labels=self._selected_list(job, "visual_safety_target_labels"),
+            operator_ids=self._selected_list(job, "visual_safety_operator_ids"))
         moderation_result = self._filter_selected_moderation(job, moderation_result)
         return {
             "moderation_result": moderation_result,
@@ -918,6 +920,10 @@ class PictureComplianceOrchestrator:
         }
 
     def _moderation_to_findings(self, moderation: Any) -> list[PictureFinding]:
+        from picture.domain.visual_safety import CONTRACT as VISUAL_CONTRACT
+        if moderation is not None and (moderation.metadata or {}).get("visual_safety_contract") == VISUAL_CONTRACT:
+            from picture.application.visual_safety_result import visual_findings
+            return visual_findings(moderation)
         if moderation is None or moderation.is_safe:
             return []
         findings: list[PictureFinding] = []
@@ -1123,6 +1129,8 @@ class PictureComplianceOrchestrator:
             return category in {"id_card", "badge", "signature", "stamp", "avatar", "account_region"}
         if finding.finding_type == FindingType.SAFETY:
             metadata = finding.metadata or {}
+            if metadata.get("sam3_localization_finalized"):
+                return False  # Do not overwrite the scoped fusion result with generic refine.
             # Safety fusion already spent its bounded refine attempt. A status downgrade
             # must not silently trigger a second generic forward or erase the outcome.
             if metadata.get("sam3_refine_attempted") and metadata.get("sam3_refine_status") in {"refined", "retained", "error", "unknown"}:
@@ -1364,6 +1372,9 @@ class PictureComplianceOrchestrator:
         moderation: Any,
     ) -> Any:
         labels = set(self._selected_list(job, "visual_safety_target_labels"))
+        from picture.domain.visual_safety import CONTRACT as VISUAL_CONTRACT, select_moderation
+        if moderation is not None and (moderation.metadata or {}).get("visual_safety_contract") == VISUAL_CONTRACT:
+            return select_moderation(moderation, labels, self._selected_list(job, "visual_safety_operator_ids"))
         if not labels or moderation is None:
             return moderation
         aliases = self._expanded_aliases(labels, _VISUAL_SAFETY_LABEL_ALIASES)

@@ -194,12 +194,15 @@ def _bbox_area(bbox: Any) -> float:
 def run_safety_moderation(
     moderator: SafetyModerator,
     image_path: str,
+    *, target_labels: list[str] | None = None, operator_ids: list[str] | None = None,
 ) -> PictureModerationResult:
-    """Run safety moderation on the image."""
+    """Run pure-visual moderation, passing selected checks before inference."""
     # 中文说明：安全审核通常识别色情、暴力、仇恨、违法等高风险内容，
     # 它对最终策略是否直接 DROP 往往有决定性影响。
     start = time.monotonic()
-    result = moderator.moderate(image_path)
+    scoped = getattr(moderator, "moderate_selected", None)
+    result = (scoped(image_path, target_labels=target_labels, operator_ids=operator_ids)
+              if callable(scoped) else moderator.moderate(image_path))
     elapsed = (time.monotonic() - start) * 1000
     logger.info(
         "Safety moderation completed in %.1fms: safe=%s categories=%s",
@@ -267,6 +270,9 @@ def build_redaction_operations(findings: list[PictureFinding], redaction_config:
     seen_ocr: dict[tuple, RedactionOperation] = {}
     for finding in findings:
         source = finding.metadata or {}
+        from picture.domain.visual_safety import CONTRACT as VISUAL_CONTRACT
+        if source.get("visual_safety_contract") == VISUAL_CONTRACT and not source.get("visual_redaction_approved"):
+            continue
         locked = source.get("ocr_contract") == OCR_INSTANCE_CONTRACT
         if locked:
             if not source.get("ocr_redaction_approved"):
