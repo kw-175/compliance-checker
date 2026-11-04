@@ -371,12 +371,27 @@ def terminate(saved, protected_pids, timeout=15.):
                 os.close(fd)
                 raise LegacyError('PID identity changed while opening pidfd; no signals sent')
             handles[member['pid']] = (member, fd)
+        def alive(pid):
+            # All descriptors above were opened only after strict project,
+            # command, UID and start-tick validation. After SIGTERM, proc
+            # argv/cwd/exe can change or disappear while the same process is
+            # still cleaning up. The held pidfd cannot retarget a reused PID.
+            member, _ = handles[pid]
+            current = basic_identity(pid)
+            if not current or current.get('start_ticks') != member['start_ticks']:
+                return False
+            if current.get('uid') != member['uid'] or current.get('uid') != os.getuid():
+                raise LegacyError('Authorized shutdown process changed UID; refuse further signals')
+            return True
+
+        def remaining():
+            return [pid for pid in handles if alive(pid)]
+
         def send(pid, sig):
-            member, fd = handles[pid]
-            if not matches(member):
+            if not alive(pid):
                 return
             try:
-                pidfd_send(fd, sig)
+                pidfd_send(handles[pid][1], sig)
             except ProcessLookupError:
                 pass
         root = saved['root']['pid']
@@ -384,21 +399,19 @@ def terminate(saved, protected_pids, timeout=15.):
         if root in handles:
             send(root, signal.SIGTERM)
             grace = min(deadline, time.monotonic() + 3.)
-            while matches(handles[root][0]) and time.monotonic() < grace:
+            while alive(root) and time.monotonic() < grace:
                 time.sleep(.1)
         for pid in handles:
             if pid != root:
                 send(pid, signal.SIGTERM)
-        while surviving_members(saved) and time.monotonic() < deadline:
+        while remaining() and time.monotonic() < deadline:
             time.sleep(.1)
-        remaining = surviving_members(saved)
-        for member in remaining:
-            if member['pid'] in handles:
-                send(member['pid'], signal.SIGKILL)
+        for pid in remaining():
+            send(pid, signal.SIGKILL)
         deadline = time.monotonic() + 5.
-        while surviving_members(saved) and time.monotonic() < deadline:
+        while remaining() and time.monotonic() < deadline:
             time.sleep(.1)
-        if surviving_members(saved):
+        if remaining():
             raise LegacyError('Verified legacy process tree did not exit completely')
     finally:
         for _, fd in handles.values():

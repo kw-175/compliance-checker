@@ -322,3 +322,36 @@ def test_managed_tree_stop_never_uses_the_shared_group(config,tmp_path,monkeypat
     monkeypatch.setattr(stack,'terminate',lambda *a:pytest.fail('unmarked workers signalled via group'))
     stack.stop_one(item,tmp_path,{'mode':'managed-tree','record':saved})
     assert calls==['exact-tree']
+
+
+def test_authorized_pidfd_shutdown_tolerates_cleanup_reexec(tmp_path):
+    ready=tmp_path/'cleanup-ready'
+    code="""import os,pathlib,signal,sys,time
+signal.signal(signal.SIGTERM,lambda *a:os.execv(sys.executable,[sys.executable,'-c','import time;time.sleep(.3)']))
+pathlib.Path(sys.argv[1]).write_text('ready')
+time.sleep(60)
+"""
+    proc=subprocess.Popen([sys.executable,'-c',code,str(ready)],cwd=tmp_path)
+    try:
+        deadline=time.monotonic()+5
+        while not ready.exists() and proc.poll() is None and time.monotonic()<deadline:time.sleep(.01)
+        assert ready.exists()
+        root=legacy.proof(legacy.details(proc.pid));saved={'root':root,'members':[root]}
+        legacy.terminate(saved,set(),timeout=3.)
+        assert proc.wait(timeout=3)==0
+    finally:
+        if proc.poll() is None:proc.terminate()
+        proc.wait(timeout=5)
+
+
+def test_held_pidfd_still_refuses_a_uid_change_after_term(monkeypatch):
+    root={'pid':123,'uid':os.getuid(),'start_ticks':'same','cwd':'/project','exe':'/python','argv_sha256':'old'}
+    changed=[];signals=[]
+    monkeypatch.setattr(legacy,'details',lambda pid:dict(root))
+    monkeypatch.setattr(legacy,'basic_identity',lambda pid:{**root,'uid':-1 if changed else os.getuid()})
+    monkeypatch.setattr(legacy,'pidfd_open',lambda pid:os.open('/dev/null',os.O_RDONLY))
+    def send(fd,sig):signals.append(sig);changed.append(True)
+    monkeypatch.setattr(legacy,'pidfd_send',send)
+    with pytest.raises(legacy.LegacyError,match='changed UID'):
+        legacy.terminate({'root':root,'members':[root]},set(),timeout=.1)
+    assert signals==[signal.SIGTERM]
