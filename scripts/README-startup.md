@@ -24,9 +24,58 @@ bash scripts/start_compliance_stack.sh plan --operation restart
 
 **本次脚本更新本身不等于执行重启。** start不偷偷重启已有进程；已管理实例源码/配置发生变化时会要求使用restart，避免把磁盘代码更新说成运行代码更新。
 
+## 为每个 GPU 服务指定物理卡
+
+使用可重复的 `--gpu 服务名=物理GPU编号` 参数。编号与 `nvidia-smi` 的 GPU index 一致，支持 0、1、2、3 等非负编号；每个进程仅选一张卡，不接受 `cuda:0`、`cpu` 或 `0,1` 列表。无需 export、修改 `.env` 或改 JSON。
+
+| 参数中的服务名 | 组件 | 默认物理GPU |
+| --- | --- | --- |
+| `guard-vllm` | Guard 模型，8212 | 3 |
+| `ocr-vllm` | OCR 模型，8216 | 3 |
+| `ocr-api` | OCR 流水线 API，8217 | 3 |
+| `sam3` | SAM3，8218 | 2 |
+| `picture` | 图片 API，19012 | 3 |
+| `asr` | ASR，19011 | 3 |
+
+例如，显式指定六个组件（将等号后的编号替换成目标物理卡）：
+
+```bash
+bash scripts/start_compliance_stack.sh start \
+  --gpu guard-vllm=3 \
+  --gpu ocr-vllm=3 \
+  --gpu ocr-api=3 \
+  --gpu sam3=2 \
+  --gpu picture=3 \
+  --gpu asr=3
+```
+
+未指定的组件保留默认卡。`--gpu all=编号` 可以统一设置本次 profile 内的所有 GPU 组件，然后用服务级参数例外覆盖；服务级参数始终优先，与两者书写顺序无关：
+
+```bash
+# 示例：所有 GPU 组件用物理GPU1，SAM3例外用物理GPU2
+bash scripts/start_compliance_stack.sh start --gpu all=1 --gpu sam3=2
+
+# 仅查看这个分配及现有实例，完全不启停服务
+bash scripts/start_compliance_stack.sh plan --operation restart --gpu all=1 --gpu sam3=2
+
+# 已运行时，要换卡必须显式完整重启；会停止本项目13个组件再按新分配启动
+bash scripts/start_compliance_stack.sh restart --gpu all=1 --gpu sam3=2
+```
+
+注意：
+
+- `start` 不迁移已有进程。现有 GPU 不同会在本轮启动任何组件前报错，要求显式 `restart`，或先 `stop` 再带新参数 `start`；不能把旧卡实例复用成换卡成功。
+- 参数仅对本次命令有效，不改写默认 JSON。自定义选卡后，后续启动/重启要重复相应参数；无参数仍采用默认 SAM3=2、其他GPU组件=3。
+- `stop` 不需要重复选卡参数：通过已验证的进程记录及实际旧卡安全停止；`status` 显示当前实际卡，`plan` 同时显示目标分配与已识别实例的实际卡。
+- `start`/`restart` 在启动或停止任何组件前，用只读 `nvidia-smi` 核对所选编号是否存在。不存在、重复指定同一服务、拼错服务名或向 CPU/受保护服务指定 GPU 都会拒绝；局部 profile 也拒绝不属于其范围的服务名。
+- GPU 存在不等于显存足够。不会自动换卡、驱逐其他用户进程或改显存/token/并发预算。显存不足仍按启动失败记录日志，不假装成功。
+- 七个 CPU 组件（含细框 worker、Guard 适配器、视频适配器）不会因 `all=` 变为 GPU 服务；8200、23000、8081、8300 仍然排除。
+- 控制器对 GPU 组件固定 `CUDA_DEVICE_ORDER=PCI_BUS_ID`，统一生成 `CUDA_VISIBLE_DEVICES` 并同步 `SAM3_GPU`、`PICTURE_GPU`、`QWEN3GUARD_GPU` 等别名，避免旧环境变量与选卡冲突。进程内部的 `cuda:0` / `gpu:0` 是所选物理卡的逻辑编号，不能改成物理编号。
+- 各局部包装脚本也转发 `--gpu` 参数，例如 `bash scripts/start_sam3_api.sh start --gpu sam3=2`。始终把 `start`/`restart` 等操作名放在参数前。
+
 ## 全套范围
 
-| 组件 | 端口/通道 | 运行位置 |
+| 组件 | 端口/通道 | 默认运行位置 |
 | --- | --- | --- |
 | PII隐私识别 | 5002 | CPU |
 | Qwen3Guard模型 / 适配器 | 8212 / 8215 | 模型物理GPU3 / 适配器CPU |

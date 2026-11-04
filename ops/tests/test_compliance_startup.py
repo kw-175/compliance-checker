@@ -23,7 +23,7 @@ def no_production_process_inventory(monkeypatch):
 def verified_existing(monkeypatch, spec):
     saved = {'kind': 'verified-project', 'identity_key': stack.legacy.identity_key(spec),
              'root': {'pid': 123, 'uid': os.getuid(), 'start_ticks': '1'},
-             'members': [], 'source_root': str(ROOT)}
+             'members': [], 'source_root': str(ROOT), 'gpu': spec.get('gpu')}
     view = {'tcp': {spec['port']: {123}}, 'unix': {}, 'protected': set()}
     monkeypatch.setattr(stack.legacy, 'listener_view', lambda ports: view)
     monkeypatch.setattr(stack.legacy, 'snapshot', lambda *a: saved)
@@ -35,7 +35,7 @@ def config(tmp_path):
     return stack.load_config(ROOT/'scripts/compliance_stack_config.json',tmp_path,ROOT)
 
 
-def test_registry_excludes_external_services_and_pins_gpu_and_dependencies(config,tmp_path):
+def test_registry_excludes_external_services_and_defaults_gpu_and_dependencies(config,tmp_path):
     services=config['services']
     assert not {s.get('port') for s in services.values()} & stack.PROTECTED_PORTS
     assert services['sam3']['gpu']=='2'

@@ -24,6 +24,7 @@ import uuid
 
 PROTECTED_PORTS = {8200, 23000, 8081, 8300}
 ACTIONS = ('plan', 'check', 'status', 'start', 'stop', 'restart', 'logs')
+GPU_ENV_ALIASES = {'guard-vllm': 'QWEN3GUARD_GPU', 'sam3': 'SAM3_GPU', 'picture': 'PICTURE_GPU'}
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import compliance_legacy as legacy
 
@@ -46,6 +47,60 @@ def safe_environment(env):
                      or ('TOKEN' in k.upper() and 'TOKENS' not in k.upper()) or ('://' in v and ('@' in v or '?' in v)) else v) for k, v in env.items()}
 
 
+def gpu_index(value):
+    """One physical GPU per service; never interpret CUDA logical IDs or lists."""
+    if isinstance(value, bool) or not re.fullmatch(r'[0-9]+', str(value)):
+        raise StackError('GPU must be one non-negative physical index, e.g. 0 or 3 (not cuda:0, cpu or a list)')
+    return str(int(value))
+
+
+def select_gpus(config, overrides, names):
+    """CLI overrides are invocation-local; explicit services always beat all=."""
+    config = deepcopy(config)
+    eligible = {name for name in names if config['services'][name].get('gpu') is not None}
+    requested = {}
+    for assignment in overrides:
+        if assignment.count('=') != 1:
+            raise StackError('--gpu expects SERVICE=INDEX; repeat the flag for each service')
+        name, value = (part.strip() for part in assignment.split('='))
+        if name != 'all' and name not in eligible:
+            raise StackError('--gpu target must be a GPU service in this profile: ' + ', '.join(sorted(eligible)))
+        if name in requested:
+            raise StackError('Duplicate --gpu target: ' + name)
+        requested[name] = gpu_index(value)
+    if 'all' in requested and not eligible:
+        raise StackError('This profile has no GPU services')
+    for name in eligible:
+        item = config['services'][name]
+        item['gpu'] = requested.get(name, requested.get('all', item['gpu']))
+    # Physical selectors and informational aliases must never contradict CUDA.
+    # Logical device strings (cuda:0 / gpu:0) remain relative to this one GPU.
+    for name, key in GPU_ENV_ALIASES.items():
+        if name in config['services']:
+            item = config['services'][name]
+            item['env'][key] = item['gpu']
+    if 'guard-api' in config['services'] and 'guard-vllm' in config['services']:
+        config['services']['guard-api']['env']['QWEN3GUARD_GPU'] = config['services']['guard-vllm']['gpu']
+    return config
+
+
+def check_gpu_devices(specs):
+    """Read-only hardware inventory, before any restart signals or launches."""
+    wanted = {item['gpu'] for item in specs if item.get('gpu') is not None}
+    if not wanted:
+        return
+    try:
+        output = subprocess.check_output(['nvidia-smi', '--query-gpu=index', '--format=csv,noheader,nounits'],
+                                         text=True, timeout=10, stderr=subprocess.DEVNULL)
+        available = {gpu_index(line.strip()) for line in output.splitlines() if line.strip()}
+    except (OSError, subprocess.SubprocessError, StackError) as exc:
+        raise StackError('Cannot verify physical GPUs with nvidia-smi; no services started/stopped') from exc
+    missing = wanted - available
+    if missing:
+        raise StackError('Physical GPU(s) not present: ' + ', '.join(sorted(missing))
+                         + '; available: ' + ', '.join(sorted(available)) + '; no services started/stopped')
+
+
 def load_config(path, runtime, code):
     data = json.loads(Path(path).read_text())
     if data.get('schema') != 1:
@@ -59,11 +114,8 @@ def load_config(path, runtime, code):
             port = item['port']
             if type(port) is not int or not 1 <= port <= 65535 or port in PROTECTED_PORTS:
                 raise StackError('Managed port is invalid or protected: ' + str(port))
-        if item.get('gpu') not in (None, '2', '3'):
-            raise StackError('Unexpected physical GPU in config')
-    if data['services']['sam3'].get('gpu') != '2' or any(
-            v.get('gpu') not in (None,'3') for k,v in data['services'].items() if k != 'sam3'):
-        raise StackError('Required GPU mapping: SAM3=physical GPU2; other GPU services=GPU3')
+        if item.get('gpu') is not None:
+            item['gpu'] = gpu_index(item['gpu'])
     data['global_env'] = {k: expand(os.environ.get(k, v), runtime, code) for k,v in data['global_env'].items()}
     return data
 
@@ -72,6 +124,8 @@ def specification(name, config, runtime, code):
     item = deepcopy(config['services'][name])
     binary = runtime / item['venv'] / 'bin'
     env = {**config['global_env'], **item['env'], 'CUDA_VISIBLE_DEVICES':item.get('gpu','')}
+    if item.get('gpu') is not None:
+        env['CUDA_DEVICE_ORDER'] = 'PCI_BUS_ID'
     module = item.get('module')
     if module:
         command = [str(binary/'python'), '-m', 'uvicorn', '--app-dir', str(code), module]
@@ -106,7 +160,8 @@ def process_identity(pid):
         if fields[0]=='Z':return None
         env=dict(x.split('=',1) for x in (proc/'environ').read_bytes().decode().split('\0') if '=' in x)
         return {'uid':proc.stat().st_uid,'pid':int(pid),'start_ticks':fields[19],
-                'pgid':int(fields[2]),'session':int(fields[3]),'instance':env.get('COMPLIANCE_STACK_INSTANCE')}
+                'pgid':int(fields[2]),'session':int(fields[3]),'instance':env.get('COMPLIANCE_STACK_INSTANCE'),
+                'gpu':env.get('CUDA_VISIBLE_DEVICES')}
     except (OSError,ValueError,IndexError,UnicodeError):
         return None
 
@@ -291,6 +346,40 @@ def legacy_state_path(directory, item):
     return directory / (item['name'] + '.legacy.json')
 
 
+def inspection_spec(item, *, record=None, saved=None):
+    """A proven prior instance is inspected on its actual, not requested, GPU.
+
+    No GPU override grants ownership. Only a live controller nonce or a matching
+    previously verified root permits reading its old selector. Unknown legacy
+    processes still have to match the requested registry, including GPU.
+    """
+    if item.get('gpu') is None:
+        return item
+    pid = None
+    if record and owned(record):
+        pid = record['pid']
+    elif saved and legacy.matches(saved.get('root', {})):
+        pid = saved['root']['pid']
+    if pid is None:
+        return item
+    root = legacy.details(pid)
+    if not root or root.get('uid') != os.getuid():
+        raise StackError(item['name'] + ': cannot verify the previous instance GPU')
+    return {**item, 'gpu': gpu_index(root.get('gpu'))}
+
+
+def require_gpu_match(specs, targets):
+    """start never migrates/reuses a running instance on a different GPU."""
+    for item in specs:
+        target = targets[item['name']]
+        if item.get('gpu') is None or target['mode'] in ('absent', 'stale-socket'):
+            continue
+        if target.get('gpu') != item['gpu']:
+            raise StackError(item['name'] + ': running GPU=' + str(target.get('gpu'))
+                             + ', requested GPU=' + item['gpu']
+                             + '; use explicit restart or stop then start; this instance was not migrated')
+
+
 def inspect_targets(specs, directory):
     """Read-only inventory of the entire selected scope, before any signals."""
     view = legacy.listener_view(PROTECTED_PORTS)
@@ -303,16 +392,18 @@ def inspect_targets(specs, directory):
         if record and (owned(record) or safe_group(record)):
             if {row['pid'] for row in members} & view['protected']:
                 raise StackError(name + ': managed group overlaps a protected service')
+            current_item = inspection_spec(item, record=record)
             if owned(record) and not safe_group(record):
                 # vLLM setproctitle can erase child /proc/environ. A trusted
                 # root still proves ancestry, but never authorizes killpg.
                 if table is None:
                     table = legacy.process_table()
-                saved = legacy.snapshot_root(item, record['pid'], view, table)
+                saved = legacy.snapshot_root(current_item, record['pid'], view, table)
                 saved['launched_by_controller'] = True
-                result[name] = {'mode': 'managed-tree', 'record': saved}
+                result[name] = {'mode': 'managed-tree', 'record': saved, 'gpu': saved.get('gpu')}
             else:
-                result[name] = {'mode': 'managed' if owned(record) else 'managed-orphans', 'record': record}
+                result[name] = {'mode': 'managed' if owned(record) else 'managed-orphans', 'record': record,
+                                'gpu': current_item.get('gpu') if owned(record) else record.get('gpu')}
             continue
         stored = read_record(legacy_state_path(directory, item))
         if stored and stored.get('identity_key') != legacy.identity_key(item):
@@ -322,18 +413,20 @@ def inspect_targets(specs, directory):
         if pids:
             if table is None:
                 table = legacy.process_table()
+            previous = stored if stored and pids == {stored.get('root', {}).get('pid')} else None
+            current_item = inspection_spec(item, saved=previous)
             try:
-                saved = legacy.snapshot(item, view, table)
+                saved = legacy.snapshot(current_item, view, table)
             except (legacy.LegacyError, OSError) as exc:
                 raise StackError(name + ': unmanaged endpoint cannot be verified: ' + str(exc)) from exc
-            result[name] = {'mode': 'verified-project', 'record': saved}
+            result[name] = {'mode': 'verified-project', 'record': saved, 'gpu': saved.get('gpu')}
             continue
         if stored:
             live = legacy.surviving_members(stored)
             if live:
                 if {row['pid'] for row in live} & view['protected']:
                     raise StackError(name + ': legacy survivors overlap a protected service')
-                result[name] = {'mode': 'legacy-orphans', 'record': stored}
+                result[name] = {'mode': 'legacy-orphans', 'record': stored, 'gpu': stored.get('gpu')}
                 continue
         if members:
             raise StackError(name + ': unverified orphan process group remains; refusing to assume it exited')
@@ -387,12 +480,14 @@ def target_summary(target):
     if target['mode'] in ('verified-project', 'legacy-orphans', 'managed-tree'):
         return {'mode': target['mode'], 'pid': record['root']['pid'],
                 'member_pids': [row['pid'] for row in record['members']],
-                'source_root': record.get('source_root'), 'source_version_verified': False}
-    return {'mode': target['mode'], 'pid': record.get('pid')}
+                'source_root': record.get('source_root'), 'source_version_verified': False, 'gpu': target.get('gpu')}
+    return {'mode': target['mode'], 'pid': record.get('pid'), 'gpu': target.get('gpu')}
 
 
 def start_one(item, directory, code, *, timeout, reuse=None, target=None):
     state=directory/(item['name']+'.json');old=read_record(state)
+    if target is not None:
+        require_gpu_match([item], {item['name']: target})
     signature=fingerprint(item,code)
     if old and owned(old):
         if old.get('code_root')!=str(code) or old.get('launch_fingerprint')!=signature:
@@ -411,6 +506,7 @@ def start_one(item, directory, code, *, timeout, reuse=None, target=None):
     if endpoint_busy(item):
         # Recheck live ownership after the global preflight to close PID races.
         current = inspect_targets([item], directory)[item['name']]
+        require_gpu_match([item], {item['name']: current})
         if current['mode'] != 'verified-project':
             raise StackError(item['name'] + ': unowned endpoint could not be verified')
         saved = current['record']
@@ -481,7 +577,7 @@ def terminate_managed(item, record):
     if not owned(record):
         raise StackError(item['name'] + ': no trusted root or fully owned group for cleanup')
     view = legacy.listener_view(PROTECTED_PORTS)
-    saved = legacy.snapshot_root(item, record['pid'], view, legacy.process_table())
+    saved = legacy.snapshot_root(inspection_spec(item, record=record), record['pid'], view, legacy.process_table())
     legacy.terminate(legacy.refresh_members(saved, view['protected']), view['protected'])
 
 
@@ -551,6 +647,8 @@ def parser():
     p.add_argument('--operation',choices=('start','stop','restart'),help='with plan: read-only PID/ownership plan for this operation')
     p.add_argument('--probe-qwen',action='store_true',help='explicit opt-in: sends one tiny inference (not default)')
     p.add_argument('--service',help='select a service for logs')
+    p.add_argument('--gpu',action='append',default=[],metavar='SERVICE=INDEX',
+                   help='physical GPU override; repeat per service (guard-vllm, ocr-vllm, ocr-api, sam3, picture, asr); all=INDEX sets a fallback, explicit services win')
     return p
 
 
@@ -560,6 +658,7 @@ def main(argv=None):
     runtime=Path(args.runtime_root or home).resolve();code=Path(args.code_root or home).resolve()
     directory=Path(args.state_dir or runtime/'tmp/compliance-stack-v2').resolve()
     config=load_config(args.config,runtime,code)
+    config=select_gpus(config,args.gpu,config['profiles'][args.profile])
     specs=[specification(n,config,runtime,code) for n in config['profiles'][args.profile]]
     if args.operation and args.action != 'plan':
         raise StackError('--operation is only valid with plan')
@@ -567,6 +666,7 @@ def main(argv=None):
         plan = {'runtime_root':str(runtime),'code_root':str(code),'state_dir':str(directory),
           'code_revision':source_revision(code),'external_unmanaged_ports':sorted(PROTECTED_PORTS),
           'qwen_inference_default':'not_performed', 'full_stack_default':args.profile in ('all','video'),
+          'gpu_assignments':{item['name']:item['gpu'] for item in specs if item.get('gpu') is not None},
           'services':[{**i,'environment':safe_environment(i['environment'])} for i in specs]}
         if args.operation:
             selected = stop_scope(specs, args) if args.operation == 'stop' else specs
@@ -585,7 +685,8 @@ def main(argv=None):
         for item in specs:
             ok,detail=http_probe(item)
             target = targets[item['name']]
-            message(item['name']+': '+target['mode']+' health='+str(ok)+' '+detail+'; inference/accuracy unverified')
+            message(item['name']+': '+target['mode']+' GPU='+str(target.get('gpu') if item.get('gpu') is not None else 'CPU')
+                    +' health='+str(ok)+' '+detail+'; inference/accuracy unverified')
         return 0
     if args.action=='logs':
         for item in specs:
@@ -595,6 +696,7 @@ def main(argv=None):
         return 0
     if args.timeout<=0:raise StackError('--timeout must be positive')
     if args.action in ('start','restart'):
+        check_gpu_devices(specs)
         check_files(specs,code,runtime)
         if args.profile not in ('ocr','sam3','finebox'):
             try:
@@ -606,6 +708,8 @@ def main(argv=None):
     with state_lock(directory):
         selected = stop_scope(specs, args) if args.action == 'stop' else specs
         targets = endpoint_preflight(selected,directory)
+        if args.action == 'start':
+            require_gpu_match(specs, targets)
         needs_pidfd = any(target['mode'] in ('verified-project', 'legacy-orphans', 'managed-tree') for target in targets.values())
         if args.action in ('start', 'restart'):
             needs_pidfd = needs_pidfd or any(item.get('kind') in ('guard', 'ocr-vllm') or item['name'] == 'asr' for item in specs)
@@ -617,6 +721,7 @@ def main(argv=None):
                 stop_one(item,directory,targets[item['name']])
         if args.action in ('start','restart'):
             targets = endpoint_preflight(specs,directory)
+            require_gpu_match(specs, targets)
             for item in specs:
                 start_one(item,directory,code,timeout=args.timeout,target=targets[item['name']])
     return 0

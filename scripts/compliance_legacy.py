@@ -214,7 +214,8 @@ def snapshot_root(item, pid, view, table):
         raise LegacyError(item['name'] + ': endpoint identity changed during inspection')
     result = {'kind': 'verified-project', 'identity_key': identity_key(item),
               'component': item['name'], 'root': proof(root), 'members': members,
-              'source_root': option(root['argv'], '--app-dir') or root['cwd']}
+              'source_root': option(root['argv'], '--app-dir') or root['cwd'],
+              'gpu': root.get('gpu') if item.get('gpu') is not None else None}
     if item.get('socket'):
         path = Path(item['socket'])
         info = path.lstat()
