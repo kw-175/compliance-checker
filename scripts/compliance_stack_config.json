@@ -99,7 +99,7 @@
       "port": 5002,
       "venv": ".venvs/compliance-pii",
       "module": "ops.presidio_bilingual.app:app",
-      "health": "/health",
+      "health": "/openapi.json",
       "role": "dependency",
       "host": "127.0.0.1",
       "env": {
@@ -116,6 +116,9 @@
       "required_paths": [
         "models/compliance-pii/gliner-pii-large-v1.0",
         "models/compliance-pii/stanza_resources"
+      ],
+      "required_api_paths": [
+        "/analyze"
       ]
     },
     "guard-vllm": {

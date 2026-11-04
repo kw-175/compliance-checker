@@ -70,7 +70,7 @@ bash scripts/start_compliance_stack.sh start --probe-qwen
 
 若接口需要认证，事先在当前环境提供 `QWEN35_API_KEY` 或 `COMPLIANCE_LOCAL_COMPLIANCE_API_KEY`，不要把凭据写进命令参数、提交或日志。脚本不会输出认证内容。
 
-SAM3由启动器对自己新建的进程执行warmup，并要求 `/ready` 与 `/v1/sam3/box-detect` 能力存在。细框用UDS `/ready`，ASR用 `/ready`；四个合规API健康为 `/api/v1/health`。图片另查 `/api/v1/readiness`。这些检查不是枪图定位或脱敏正确性的实际验收。
+PII现有服务没有 `/health`；通过OpenAPI中存在 `/analyze` 检查接口能力，不代表模型推理验收。SAM3由启动器对自己新建的进程执行warmup，并要求 `/ready` 与 `/v1/sam3/box-detect` 能力存在。细框用UDS `/ready`，ASR用 `/ready`；四个合规API健康为 `/api/v1/health`。图片另查 `/api/v1/readiness`。这些检查不是枪图定位或脱敏正确性的实际验收。
 
 ## 现有进程与安全切换
 

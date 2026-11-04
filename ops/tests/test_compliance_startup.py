@@ -250,3 +250,23 @@ def test_stop_keeps_dependencies_unless_explicitly_selected(config,tmp_path,monk
     calls.clear()
     stack.main(['stop','--profile','sam3','--runtime-root',str(tmp_path)])
     assert calls==['sam3']
+
+
+def test_pii_probe_uses_the_existing_analyze_schema_not_a_missing_health_route(config):
+    assert config['services']['pii']['health']=='/openapi.json'
+    assert config['services']['pii']['required_api_paths']==['/analyze']
+
+
+@pytest.mark.parametrize('name,paths,expected',[
+    ('pii', ['/analyze'], True),
+    ('pii', ['/unrelated'], False),
+    ('sam3', ['/v1/sam3/box-detect'], True),
+    ('sam3', ['/v1/sam3/refine'], False),
+    ('sam3', ['/analyze'], False),
+])
+def test_openapi_probe_checks_each_services_required_capability(config,tmp_path,monkeypatch,name,paths,expected):
+    import io
+    item=stack.specification(name,config,tmp_path,ROOT)
+    body=json.dumps({'paths':{p:{} for p in paths}}).encode()
+    monkeypatch.setattr(stack.urllib.request,'urlopen',lambda *a,**kw:io.BytesIO(body))
+    assert stack.http_probe(item,'/openapi.json')[0] is expected

@@ -174,7 +174,8 @@ def http_probe(item, path=None, *, timeout=3., method="GET"):
                 body=response.read(2_000_000)
         if path=='/openapi.json':
             paths=json.loads(body).get('paths',{})
-            return '/v1/sam3/box-detect' in paths, 'box-detect capability'
+            required=item.get('required_api_paths', ['/v1/sam3/box-detect'] if item.get('name')=='sam3' else [])
+            return all(api_path in paths for api_path in required), 'api capability (inference unverified)'
         if path in ('/ready','/api/v1/readiness'):
             payload=json.loads(body)
             if payload.get('status') != 'ready':return False,'not_ready'
