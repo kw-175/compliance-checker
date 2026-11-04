@@ -6,13 +6,13 @@
 
 - `RUNTIME_ROOT`（兼容 `PROJECT`）：虚拟环境、`.env`、模型、历史产物及任务数据库所在目录，KW默认主项目 `/data/kw/compliance-checker`。
 - `CODE_ROOT`：实际加载的业务源码；默认是脚本所在项目。控制器使用 uvicorn `--app-dir` 选择源码，并保持 cwd 在 RUNTIME_ROOT，使原 `.env` 继续可用。
-- 当前修正业务代码仍在隔离工作区。启动主目录旧业务代码**不会**自动获得新修正，不能只复制启动脚本就声称新算法已生效。
+- OCR、视觉安全及启动脚本修正已合并到 `main`。主项目切到 `main` 后，默认直接加载主项目源码；隔离工作区保留作追溯，不再是必需的启动来源。
 
-当前KW部署使用下面的显式选择：
+KW主项目启动命令如下。若当前shell曾设置旧隔离目录，请先覆盖 `CODE_ROOT`：
 
 ```bash
 cd /data/kw/compliance-checker
-export CODE_ROOT=/data/kw/compliance-localization-backup/visual-safety-fix-20261103T144759Z/code
+export CODE_ROOT=/data/kw/compliance-checker
 bash scripts/start_compliance_stack.sh plan
 bash scripts/start_compliance_stack.sh check
 bash scripts/start_compliance_stack.sh start
@@ -20,7 +20,17 @@ bash scripts/start_compliance_stack.sh start
 
 `check` 只检查本地路径、配置和所选源码特征，不连接服务、不导入模型、不启动进程。
 `plan` 显示拟用路径、服务、端口、GPU和非敏感环境配置，不写状态。
-**只有最后的 `start` 才实际启动服务。**本轮脚本交付并不代表已经执行该命令。
+**只有最后的 `start` 才实际启动服务。**代码合并、进程部署、检测/脱敏验收是不同状态；以对应部署报告为准。
+
+如保留了旧启动器管理的OCR、ASR、Guard等就绪模型实例，显式复用它们：
+
+```bash
+bash scripts/start_compliance_stack.sh start --reuse-existing
+# 此后重启本控制器拥有的四个业务API，保留模型实例
+bash scripts/start_compliance_stack.sh restart --reuse-existing
+```
+
+`--reuse-existing` 不会接管或停止外部模型进程。Qwen3.5由外部提供；未启动时不能进行依赖它的业务验收，不能据网关health或图片readiness声称推理可用。
 
 ## 启动范围
 
