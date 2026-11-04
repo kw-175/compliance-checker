@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from typing import Any
 
 from picture.domain.enums import FindingType, SafetyCategory
@@ -133,8 +132,17 @@ def map_moderation_category(moderation: PictureModerationResult, reason_code: st
     if getattr(moderation, "is_safe", False):
         # safe 判词（“未发现…暴力…”）含风险词属否定表述，不做子串扫描。
         return ""
-    metadata_text = json.dumps(moderation.metadata or {}, ensure_ascii=False).lower()
-    if any(token in metadata_text for token in ("violence", "violent", "fight", "assault", "physical_conflict", "肢体冲突", "斗殴", "打架", "暴力")):
+    # Semantic detection fields only: options, selected labels, prompts and audit
+    # history are not positive observations (and often contain the word violent).
+    details = (moderation.metadata or {}).get("category_details")
+    semantic_labels = []
+    if isinstance(details, dict):
+        active = {category.value for category in moderation.categories}
+        for category, detail in details.items():
+            if category in active and isinstance(detail, dict):
+                semantic_labels.extend(str(detail.get(key) or "") for key in ("risk_subtype", "risk_subtype_zh", "object_name", "object_name_zh"))
+    semantic_text = " ".join(semantic_labels).lower()
+    if any(token in semantic_text for token in ("physical_conflict", "fight", "assault", "肢体冲突", "斗殴", "打架")):
         return "content.graphic_violence"
     for category in moderation.categories:
         mapped = _SAFETY_CATEGORY_MAP.get(category.value)

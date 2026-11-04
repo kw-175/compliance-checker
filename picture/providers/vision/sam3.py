@@ -217,6 +217,18 @@ def _merge_prompt_map(
     return merged
 
 
+def _gun_target_family(text: str) -> str:
+    """Only object noun phrases, never a person/hand/scene containing a gun."""
+    import re
+    value = str(text or "").strip().lower()
+    if re.search(r"\b(hand|person|holding|people|scene)\b", value) or any(token in value for token in ("持枪", "手持", "人物")):
+        return ""
+    for family, words in (("pistol", ("pistol", "handgun", "手枪")), ("rifle", ("rifle", "步枪")), ("gun", ("gun", "firearm", "枪械"))):
+        if any(re.search(r"\b" + word + r"\b", value) if word.isascii() else word in value for word in words):
+            return family
+    return ""
+
+
 def _dedupe_findings(findings: list[PictureFinding], iou_threshold: float = 0.82) -> list[PictureFinding]:
     kept: list[PictureFinding] = []
     for finding in sorted(findings, key=lambda item: item.score, reverse=True):
@@ -249,7 +261,7 @@ def _duplicate_index(
         existing_box = existing.region.bbox
         if _bbox_iou(candidate_box, existing_box) >= iou_threshold:
             return index
-        if _bbox_containment(candidate_box, existing_box) >= 0.85 and _bbox_area_ratio(candidate_box, existing_box) >= 2.0:
+        if not (_gun_target_family(str(candidate.metadata.get("prompt") or candidate.label)) or _gun_target_family(str(existing.metadata.get("prompt") or existing.label))) and _bbox_containment(candidate_box, existing_box) >= 0.85 and _bbox_area_ratio(candidate_box, existing_box) >= 2.0:
             return index
     return None
 

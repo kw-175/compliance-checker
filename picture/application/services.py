@@ -14,6 +14,8 @@ import re
 import time
 from typing import Any
 
+from picture.domain.ocr_finebox import polygon_region
+from picture.domain.ocr_instances import CONTRACT as OCR_INSTANCE_CONTRACT, bind_findings, locked_region_matches, measured_region, resolve_instances
 from picture.domain.enums import FindingType, RedactionMode
 from picture.domain.models import (
     BBox,
@@ -138,7 +140,7 @@ def run_text_pii_detection(
         elapsed,
         len(mapped_findings),
     )
-    return mapped_findings
+    return bind_findings(mapped_findings, ocr_result)
 
 
 def run_text_content_detection(ocr_result: OCRLayoutResult) -> list[PictureFinding]:
@@ -173,35 +175,11 @@ def run_text_content_detection(ocr_result: OCRLayoutResult) -> list[PictureFindi
 
 
 def _map_text_to_region(text_span: str, ocr_result: OCRLayoutResult) -> RegionMask | None:
-    """Map a text span back to image coordinates using OCR text blocks."""
-    # 中文说明：优先用 spotting 实例级框（更细粒度）；
-    # 其次在包含该 span 的 block 里取面积最小的一块，避免框住整行/整块。
-    span = str(text_span or "").strip()
-    if not span:
-        return None
-    metadata = ocr_result.metadata or {}
-    instances = [
-        item for item in (metadata.get("text_instances") or [])
-        if isinstance(item, dict) and span in str(item.get("text") or "")
-    ]
-    if instances:
-        best = min(instances, key=lambda item: _bbox_area(item.get("bbox")))
-        bbox_raw = best.get("bbox")
-        if isinstance(bbox_raw, dict):
-            return RegionMask(
-                bbox=BBox(
-                    x=float(bbox_raw.get("x") or 0.0),
-                    y=float(bbox_raw.get("y") or 0.0),
-                    w=float(bbox_raw.get("w") or 0.0),
-                    h=float(bbox_raw.get("h") or 0.0),
-                ),
-                confidence=float(best.get("confidence") or 0.7),
-            )
-    candidates = [block for block in ocr_result.text_blocks if span in block.text]
-    if not candidates:
-        return None
-    best_block = min(candidates, key=lambda block: block.bbox.w * block.bbox.h)
-    return RegionMask(bbox=best_block.bbox, confidence=best_block.confidence)
+    resolution = resolve_instances(ocr_result, text_span)
+    if resolution["status"] == "resolved" and len(resolution["targets"]) == 1:
+        return measured_region(resolution["targets"][0]["unit"])
+    return None
+
 
 
 def _bbox_area(bbox: Any) -> float:
@@ -216,12 +194,15 @@ def _bbox_area(bbox: Any) -> float:
 def run_safety_moderation(
     moderator: SafetyModerator,
     image_path: str,
+    *, target_labels: list[str] | None = None, operator_ids: list[str] | None = None,
 ) -> PictureModerationResult:
-    """Run safety moderation on the image."""
+    """Run pure-visual moderation, passing selected checks before inference."""
     # 中文说明：安全审核通常识别色情、暴力、仇恨、违法等高风险内容，
     # 它对最终策略是否直接 DROP 往往有决定性影响。
     start = time.monotonic()
-    result = moderator.moderate(image_path)
+    scoped = getattr(moderator, "moderate_selected", None)
+    result = (scoped(image_path, target_labels=target_labels, operator_ids=operator_ids)
+              if callable(scoped) else moderator.moderate(image_path))
     elapsed = (time.monotonic() - start) * 1000
     logger.info(
         "Safety moderation completed in %.1fms: safe=%s categories=%s",
@@ -284,43 +265,64 @@ def run_segmentation_refinement(
     return findings
 
 
-def build_redaction_operations(
-    findings: list[PictureFinding],
-    redaction_config: dict[str, str],
-) -> list[RedactionOperation]:
-    """
-    Build redaction operations from findings.
-
-    Maps each finding to a RedactionOperation with the appropriate mode
-    based on the finding category and configuration.
-    """
+def build_redaction_operations(findings: list[PictureFinding], redaction_config: dict[str, str]) -> list[RedactionOperation]:
     operations: list[RedactionOperation] = []
-
+    seen_ocr: dict[tuple, RedactionOperation] = {}
+    seen_visual: dict[tuple, RedactionOperation] = {}
     for finding in findings:
-        if finding.region is None:
-            # 中文说明：没有 region 就无法执行视觉层面的脱敏，
-            # 这类 finding 仍然会留在报告中，但不会生成 redaction operation。
+        source = finding.metadata or {}
+        from picture.domain.visual_safety import CONTRACT as VISUAL_CONTRACT
+        visual = source.get("visual_safety_contract") == VISUAL_CONTRACT
+        if visual and not source.get("visual_redaction_approved"):
             continue
-
-        for planned_region, planned_mode, metadata in _plan_minimal_redaction(
-            finding,
-            redaction_config,
-        ):
-            operations.append(
-                RedactionOperation(
-                    finding_id=finding.finding_id,
-                    region=planned_region,
-                    mode=planned_mode,
-                    metadata=metadata,
-                )
-            )
-
-    logger.info(
-        "Built %d redaction operations from %d findings",
-        len(operations),
-        len(findings),
-    )
+        locked = source.get("ocr_contract") == OCR_INSTANCE_CONTRACT
+        if locked:
+            if not source.get("ocr_redaction_approved"):
+                continue
+            if not locked_region_matches(finding.region, source):
+                finding.metadata.update({"ocr_redaction_approved": False, "requires_manual_region_review": True,
+                                         "ocr_resolution_reason": "original_polygon_contract_changed"})
+                continue
+        if finding.region is None:
+            continue
+        plans = _plan_minimal_redaction(finding, redaction_config)
+        fine = locked and source.get("ocr_finebox_status") == "accepted"
+        if fine:
+            if not source.get("ocr_finebox_polygons"):
+                fine = False
+            else:
+                mode = _mode_from_config(finding.category, redaction_config)
+                plans = [(polygon_region(points, finding.region.confidence), mode,
+                          {"minimization_strategy":"ocr_ctc_exact_fragment", "ocr_finebox_execution":True})
+                         for points in source["ocr_finebox_polygons"]]
+        for region, mode, metadata in plans:
+            metadata = {**metadata, **({key: value for key, value in source.items() if key.startswith("ocr_") or key == "redaction_granularity"} if locked else {})}
+            if visual:
+                metadata.update({key:value for key,value in source.items() if key.startswith("visual_")})
+                visual_key = (source.get("visual_mask_digest"), mode.value)
+                if visual_key in seen_visual:
+                    seen_visual[visual_key].metadata["source_finding_ids"].append(finding.finding_id)
+                    continue
+            if fine:
+                from picture.domain.ocr_instances import geometry_hash
+                metadata["ocr_finebox_region_hash"] = geometry_hash([list(p) for p in region.polygon.points])
+                metadata["redaction_granularity"] = "ocr_fragment"
+            key = (source.get("ocr_geometry_hash"), metadata.get("ocr_finebox_region_hash"), mode.value)
+            if locked and key in seen_ocr:
+                seen_ocr[key].metadata.setdefault("source_finding_ids", []).append(finding.finding_id)
+                continue
+            operation = RedactionOperation(finding_id=finding.finding_id, region=region.model_copy(deep=True), mode=mode, metadata=metadata)
+            operations.append(operation)
+            if locked:
+                operation.metadata["execution_status"] = "planned"
+                operation.metadata["source_finding_ids"] = [finding.finding_id]
+                seen_ocr[key] = operation
+            if visual:
+                operation.metadata["execution_status"] = "planned"
+                operation.metadata["source_finding_ids"] = [finding.finding_id]
+                seen_visual[visual_key] = operation
     return operations
+
 
 
 def _plan_minimal_redaction(
@@ -531,7 +533,14 @@ def run_redaction(
     start = time.monotonic()
 
     # 中文说明：主脱敏输出是必做步骤，overlay 只是辅助审计材料。
-    compliant_path = redactor.redact(image_path, operations, output_path)
+    try:
+        compliant_path = redactor.redact(image_path, operations, output_path)
+    except Exception:
+        for operation in operations:
+            if operation.metadata.get("ocr_contract") == OCR_INSTANCE_CONTRACT or operation.metadata.get("visual_safety_contract") == "visual_safety_checks_v1":
+                operation.applied = False
+                operation.metadata["execution_status"] = "failed"
+        raise
 
     overlay_result = None
     if overlay_path and operations:
@@ -573,6 +582,16 @@ def merge_findings(
     for finding in all_findings:
         is_dup = False
         for existing in result:
+            if (finding.metadata or {}).get("visual_safety_contract") == "visual_safety_checks_v1" or (existing.metadata or {}).get("visual_safety_contract") == "visual_safety_checks_v1":
+                if finding.finding_id == existing.finding_id:
+                    is_dup = True
+                    break
+                continue  # Distinct check identities survive even on the same pixels.
+            if (finding.metadata or {}).get("ocr_contract") == OCR_INSTANCE_CONTRACT or (existing.metadata or {}).get("ocr_contract") == OCR_INSTANCE_CONTRACT:
+                if finding.finding_id == existing.finding_id:
+                    is_dup = True
+                    break
+                continue
             if not _same_finding_semantics(finding, existing):
                 continue
             if finding.region and existing.region:
@@ -608,7 +627,7 @@ def suppress_code_adjacent_text_findings(
 
     filtered: list[PictureFinding] = []
     for finding in pii_findings:
-        if not _code_text_suppressible(finding):
+        if (finding.metadata or {}).get("ocr_contract") == OCR_INSTANCE_CONTRACT or not _code_text_suppressible(finding):
             filtered.append(finding)
             continue
         matched_code = next((code for code in code_findings if _text_attached_to_code(finding, code)), None)

@@ -9,6 +9,7 @@ from typing import Any
 
 import yaml
 
+from picture.domain.ocr_instances import CONTRACT as OCR_INSTANCE_CONTRACT
 from picture.domain.enums import DecisionType, FindingType
 from picture.domain.exceptions import ConfigurationError
 from picture.domain.models import (
@@ -95,7 +96,41 @@ class ConfigurablePolicyEngine(PolicyEngineBase):
         review_required = False
         reason_codes: list[str] = []
 
-        if moderation and not moderation.is_safe:
+        from picture.domain.visual_safety import CONTRACT as VISUAL_CONTRACT
+        visual_metadata = dict(moderation.metadata or {}) if moderation else {}
+        scoped_visual = visual_metadata.get("visual_safety_contract") == VISUAL_CONTRACT
+        visual_rows = {row["id"]: row for row in visual_metadata.get("visual_checks", [])} if scoped_visual else {}
+        for finding in findings:
+            meta = finding.metadata or {}
+            if meta.get("visual_safety_contract") == VISUAL_CONTRACT:
+                row = meta.get("visual_check")
+                if isinstance(row, dict) and row.get("id"):
+                    visual_rows.setdefault(row["id"], row)
+                # Explicit incomplete/localization review is independent of score.
+                review_required = review_required or bool(meta.get("review_required") or meta.get("visual_contract_errors"))
+        if scoped_visual:
+            review_required = review_required or bool(visual_metadata.get("review_required") or visual_metadata.get("visual_contract_errors"))
+        for row in visual_rows.values():
+            status = row.get("status")
+            if status in {"uncertain", "not_evaluated"}:
+                review_required = True
+                reason_codes.append(row["id"] + "_REVIEW_REQUIRED")
+            elif status == "hit":
+                reason_codes.append(row["id"] + "_HIT")
+                redact_only = row.get("decision_hint") == "redact_only" and row.get("risk_subtype") == "exposed_upper_body" and row["id"] == "VSA_002"
+                if redact_only:
+                    approved = any((item.metadata or {}).get("visual_check_id") == row["id"]
+                        and (item.metadata or {}).get("visual_redaction_approved") for item in findings)
+                    needs_redaction = needs_redaction or approved
+                    review_required = review_required or not approved
+                elif row.get("category") in safety_drop_categories and float(row.get("score") or 0) >= safety_drop_threshold:
+                    should_drop = True
+                else:
+                    review_required = True
+        if review_required and (scoped_visual or visual_rows):
+            reason_codes.append("VISUAL_REVIEW_REQUIRED")
+
+        if moderation and not moderation.is_safe and not scoped_visual:
             categories = list(moderation.categories) or ["other_nsfw"]
             for category in categories:
                 cat_value = getattr(category, "value", str(category))
@@ -109,6 +144,24 @@ class ConfigurablePolicyEngine(PolicyEngineBase):
                     reason_codes.append(f"SAFETY_{cat_value.upper()}")
 
         for finding in findings:
+            ocr = finding.metadata or {}
+            if ocr.get("visual_safety_contract") == VISUAL_CONTRACT:
+                continue  # Scoped rows above already own semantics, independent of legacy thresholds.
+            if finding.finding_type == FindingType.SAFETY and ocr.get("review_required"):
+                review_required = True
+            if ocr.get("ocr_contract") == OCR_INSTANCE_CONTRACT:
+                action = ocr.get("ocr_action")
+                # Mapping/semantic failures are not erased by a separate picture score gate.
+                if ocr.get("requires_manual_region_review") or ocr.get("ocr_semantic_review_required") or action in {"review", "unknown"}:
+                    review_required = True
+                    reason_codes.append("OCR_INSTANCE_REVIEW_REQUIRED")
+                if action == "block":
+                    should_drop = True
+                    reason_codes.append(finding.reason_code or "OCR_TEXT_BLOCK")
+                if ocr.get("ocr_redaction_approved"):
+                    needs_redaction = True
+                    reason_codes.append(finding.reason_code or "OCR_INSTANCE_REDACTION")
+                continue
             if finding.score < min_score:
                 continue
             if finding.finding_type == FindingType.TEXT_PII:
@@ -140,7 +193,7 @@ class ConfigurablePolicyEngine(PolicyEngineBase):
                     should_drop = True
             elif finding.finding_type == FindingType.SAFETY:
                 redact_only = _finding_is_redact_only(finding)
-                review_required = review_required or not redact_only
+                review_required = review_required or not redact_only or bool((finding.metadata or {}).get("review_required", False))
                 reason_codes.append(finding.reason_code or f"SAFETY_{finding.category.upper()}")
                 if redact_only:
                     needs_redaction = True

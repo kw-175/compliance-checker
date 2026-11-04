@@ -340,6 +340,7 @@ def deduplicate_evidence_units(units: list[EvidenceUnit]) -> list[EvidenceUnit]:
         )
         key = (
             unit.modality, unit.source_id, unit.doc_id, unit.category, unit.sub_category,
+            (unit.metadata.get("visual_check_id") if unit.metadata.get("visual_safety_contract") == "visual_safety_checks_v1" else None),
             locations, unit.evidence_id if all(item is None for item in locations) else None,
         )
         if key not in seen or unit.confidence > seen[key].confidence:

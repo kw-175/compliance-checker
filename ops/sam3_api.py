@@ -80,6 +80,20 @@ class PointDetectRequest(BaseModel):
     return_polygons: bool = False
 
 
+class BoxPromptModel(BaseModel):
+    # A geometry-only discovery hint, never an old region/mask to preserve.
+    prompt_id: str = ""
+    category: str
+    bbox: BBoxModel
+    threshold: float | None = None
+
+
+class BoxDetectRequest(BaseModel):
+    image_path: str
+    box_prompts: list[BoxPromptModel] = Field(default_factory=list, max_length=8)
+    max_candidates_per_prompt: int = Field(default=8, ge=1, le=16)
+
+
 class RegionModel(BaseModel):
     bbox: BBoxModel
     confidence: float = 0.0
@@ -87,6 +101,10 @@ class RegionModel(BaseModel):
     pts_ms: int | None = None
     mask_path: str = ""
     polygon: list[list[float]] | None = None
+    # Deliberately distinct from legacy OCR extras (text_prompt/refine_mode).
+    safety_refine_mode: str = ""
+    safety_target_text: str = ""
+    safety_prompt_bbox: BBoxModel | None = None
 
 
 class RefineRequest(BaseModel):
@@ -799,6 +817,79 @@ def _detect_locked(request: DetectRequest) -> dict[str, Any]:
     }
 
 
+@app.post("/v1/sam3/box-detect")
+async def box_detect(request: BoxDetectRequest) -> dict[str, Any]:
+    return await run_in_threadpool(_box_detect_sync, request)
+
+
+def _box_detect_sync(request: BoxDetectRequest) -> dict[str, Any]:
+    with _image_inference_lock:
+        return _box_detect_locked(request)
+
+
+def _box_detect_locked(request: BoxDetectRequest) -> dict[str, Any]:
+    """Discover objects from boxes; scores are model scores, not input confidence."""
+    import math
+    started = time.monotonic()
+    if not request.box_prompts:
+        return {"model":"sam3", "detections":[], "metadata":{"reason":"no_box_prompts"}}
+    runtime = _get_runtime()
+    processor = runtime["processor"]
+    image, state = _image_state(processor, request.image_path)
+    width, height = image.size
+    detections, audit = [], []
+    for prompt in request.box_prompts:
+        box = prompt.bbox
+        detail = {"prompt_id":prompt.prompt_id, "prompt_bbox":box.model_dump(), "candidates":[]}
+        audit.append(detail)
+        values = (box.x, box.y, box.w, box.h)
+        threshold = SAM3_CONFIDENCE if prompt.threshold is None else float(prompt.threshold)
+        if (not all(math.isfinite(v) for v in values) or box.x < 0 or box.y < 0 or box.w <= 0 or box.h <= 0
+                or box.x+box.w > width or box.y+box.h > height or not math.isfinite(threshold) or not 0 <= threshold <= 1):
+            detail["reason"] = "invalid_box_or_threshold"
+            continue
+        # Ensure no prior text/geometric prompt is inherited from cached state.
+        processor.reset_all_prompts(state)
+        try:
+            processor.set_confidence_threshold(threshold, state=state)
+            with _inference_context():
+                output = _run_refine_prompt(processor, state, _normalized_cxcywh_box(box, width, height), "")
+            boxes, scores = _extract_boxes_scores(output)
+            masks = _extract_masks(output)
+            detail["candidate_count"] = len(boxes)
+            eligible = []
+            for index in range(min(len(boxes), len(scores), 64)):
+                score = float(scores[index])
+                row = {"index":index, "score":score if math.isfinite(score) else None}
+                detail["candidates"].append(row)
+                mask = masks[index] if index < len(masks) else None
+                bbox = _bbox_from_mask(mask) if mask is not None else None
+                shape = tuple(getattr(mask, "shape", ()))
+                if not math.isfinite(score) or score < threshold or score > 1:
+                    row["reason"] = "invalid_or_low_score"
+                elif bbox is None or shape != (height, width):
+                    row["reason"] = "invalid_full_image_mask"
+                else:
+                    row["reason"] = "eligible"
+                    eligible.append((score, index, bbox, mask))
+            eligible.sort(key=lambda item:item[0], reverse=True)
+            before = len(detections)
+            for score, index, bbox, mask in eligible[:request.max_candidates_per_prompt]:
+                payload = _mask_payload(mask, request.image_path, "box", return_masks=True, return_polygons=True, bbox=bbox)
+                if not payload.get("mask_path"):
+                    continue
+                detections.append({"category":prompt.category, "prompt":"visual", "prompt_type":"box",
+                    "box_prompt_id":prompt.prompt_id, "box_prompt_bbox":box.model_dump(),
+                    "model_candidate_index":index, "score":score, "threshold":threshold,
+                    "bbox":bbox.model_dump(), **payload})
+            detail["returned_count"] = len(detections) - before
+            detail["truncated_count"] = max(0, len(eligible) - request.max_candidates_per_prompt)
+        finally:
+            processor.reset_all_prompts(state)
+    return {"model":"sam3", "detections":detections, "metadata":{"backend":"official_sam3",
+        "device":runtime["device"], "elapsed_ms":round((time.monotonic()-started)*1000,2), "box_audit":audit}}
+
+
 @app.post("/v1/sam3/point-detect")
 async def point_detect(request: PointDetectRequest) -> dict[str, Any]:
     return await run_in_threadpool(_point_detect_sync, request)
@@ -1042,9 +1133,109 @@ async def refine(request: RefineRequest) -> dict[str, Any]:
     return await run_in_threadpool(_refine_sync, request)
 
 
+def _refine_candidate_index(boxes: list[Any], scores: list[Any], masks: list[Any], original: BBoxModel, *, safety: bool, original_mask: Any = None, audit: dict[str, Any] | None = None) -> int | None:
+    """Select against the base region, not the optional geometric prompt."""
+    if not safety:
+        return 0 if boxes else None  # Preserve the pre-existing generic/OCR contract.
+    import math
+
+    if audit is not None:
+        audit.update(candidate_count=len(boxes), evaluated_count=min(len(boxes), 64), selected_index=None, candidates=[], rejections={})
+    best: tuple[float, int] | None = None
+    area = max(1.0, original.w * original.h)
+    for index, box in enumerate(boxes[:64]):
+        mask = masks[index] if index < len(masks) else None
+        bbox = _bbox_from_mask(mask)
+        detail: dict[str, Any] = {"index": index}
+        reason = ""
+        if mask is None:
+            reason = "missing_mask"
+        elif bbox is None:
+            reason = "invalid_or_empty_mask"
+        elif not all(math.isfinite(v) for v in (bbox.x, bbox.y, bbox.w, bbox.h)) or bbox.w <= 0 or bbox.h <= 0:
+            reason = "invalid_bbox"
+        else:
+            intersection = max(0.0, min(original.x+original.w, bbox.x+bbox.w)-max(original.x,bbox.x)) * max(0.0, min(original.y+original.h,bbox.y+bbox.h)-max(original.y,bbox.y))
+            coverage = intersection / area
+            candidate_area = bbox.w * bbox.h
+            detail.update(coverage=round(coverage, 6), area_ratio=round(candidate_area / area, 6))
+            if coverage < .65:
+                reason = "base_coverage_below_threshold"
+            elif candidate_area > area * 1.8:
+                reason = "area_above_threshold"
+            elif original_mask is not None:
+                import numpy as np
+                candidate_pixels = np.asarray(mask).squeeze() > 0
+                if candidate_pixels.shape != original_mask.shape:
+                    reason = "mask_shape_mismatch"
+                else:
+                    preserved = np.count_nonzero(candidate_pixels & original_mask) / max(1, np.count_nonzero(original_mask))
+                    detail["original_mask_coverage"] = round(float(preserved), 6)
+                    if preserved < .65:
+                        reason = "original_mask_coverage_below_threshold"
+            score = float(scores[index]) if index < len(scores) else 0.0
+            if not math.isfinite(score):
+                reason = "invalid_score"
+            if not reason:
+                quality = coverage + intersection / max(1.0, area+candidate_area-intersection) + score * .25
+                detail["quality"] = round(quality, 6)
+                if best is None or quality > best[0]:
+                    best = (quality, index)
+        detail["reason"] = reason or "eligible"
+        if audit is not None:
+            audit["candidates"].append(detail)
+            if reason:
+                audit["rejections"][reason] = audit["rejections"].get(reason, 0) + 1
+    selected = best[1] if best is not None else None
+    if audit is not None:
+        audit["selected_index"] = selected
+    return selected
+
+
+def _run_refine_prompt(processor: Any, state: dict[str, Any], box: list[float], target_text: str) -> Any:
+    # Audited Sam3Processor.add_geometric_prompt uses existing language_features.
+    # Seed the target features directly: set_text_prompt would execute a redundant
+    # grounding decoder before the geometric prompt (two forwards instead of one).
+    import torch
+
+    # The direct text forward bypasses the processor's inference-mode decorator.
+    # Enter it in this worker without restoring the redundant grounding forward.
+    with torch.inference_mode():
+        if target_text:
+            state["backbone_out"].update(
+                processor.model.backbone.forward_text([target_text], device=processor.device)
+            )
+        return processor.add_geometric_prompt(box=box, label=True, state=state)
+
+
 def _refine_sync(request: RefineRequest) -> dict[str, Any]:
     with _image_inference_lock:
         return _refine_locked(request)
+
+
+def _safety_reference_mask(region: RegionModel, width: int, height: int) -> tuple[Any, str]:
+    import math
+    import numpy as np
+    from PIL import Image
+
+    bbox = region.bbox
+    if not all(math.isfinite(v) for v in (bbox.x, bbox.y, bbox.w, bbox.h)) or bbox.w <= 0 or bbox.h <= 0 or bbox.x < -1 or bbox.y < -1 or bbox.x+bbox.w > width+1 or bbox.y+bbox.h > height+1:
+        return None, "invalid_reference_bbox"
+    if not region.mask_path:
+        return None, ""
+    try:
+        with Image.open(region.mask_path) as image:
+            if image.size != (width, height):
+                return None, "reference_mask_size_mismatch"
+            pixels = np.asarray(image.convert("L")) > 0
+        measured = _bbox_from_mask(pixels)
+        if measured is None:
+            return None, "reference_mask_empty"
+        if any(abs(a-b) > 1.0 for a, b in zip((bbox.x,bbox.y,bbox.w,bbox.h), (measured.x,measured.y,measured.w,measured.h))):
+            return None, "reference_bbox_mask_mismatch"
+        return pixels, ""
+    except (OSError, ValueError):
+        return None, "reference_mask_unreadable"
 
 
 def _refine_locked(request: RefineRequest) -> dict[str, Any]:
@@ -1058,36 +1249,50 @@ def _refine_locked(request: RefineRequest) -> dict[str, Any]:
         processor.set_confidence_threshold(threshold, state=state)
         refined: list[dict[str, Any]] = []
         for region in request.regions:
-            bbox = region.bbox
-            box = _normalized_cxcywh_box(bbox, width, height)
-            with _inference_context():
-                output = processor.add_geometric_prompt(box=box, label=True, state=state)
-            boxes, scores = _extract_boxes_scores(output)
-            masks = _extract_masks(output)
-            if boxes:
-                mask = masks[0] if masks else None
-                new_bbox = _bbox_from_mask(mask) or _bbox_from_box(boxes[0])
-                score = float(scores[0]) if scores else region.confidence
-                if new_bbox is not None:
-                    mask_payload = _mask_payload(
-                        mask,
-                        request.image_path,
-                        "refine",
-                        return_masks=mask is not None,
-                        return_polygons=mask is not None,
-                        bbox=new_bbox,
-                    )
-                    refined.append(
-                        {
-                            "bbox": new_bbox.model_dump(),
-                            "confidence": max(region.confidence, score),
-                            **mask_payload,
-                        }
-                    )
-                    processor.reset_all_prompts(state)
+            safety = region.safety_refine_mode == "target_preserving" and bool(region.safety_target_text.strip())
+            audit: dict[str, Any] = {}
+            original_mask, reference_error = _safety_reference_mask(region, width, height) if safety else (None, "")
+            fallback = region.model_dump(exclude={"safety_prompt_bbox"})
+            try:
+                if reference_error:
+                    refined.append({**fallback, "refine_status": "retained", "refine_reason": reference_error, "refine_audit": audit})
                     continue
-            refined.append(region.model_dump())
-            processor.reset_all_prompts(state)
+                prompt = region.safety_prompt_bbox if safety and region.safety_prompt_bbox is not None else region.bbox
+                if safety:
+                    import math
+                    if not all(math.isfinite(v) for v in (prompt.x, prompt.y, prompt.w, prompt.h)) or prompt.w <= 0 or prompt.h <= 0:
+                        refined.append({**fallback, "refine_status": "retained", "refine_reason": "invalid_prompt_bbox", "refine_audit": audit})
+                        continue
+                box = _normalized_cxcywh_box(prompt, width, height)
+                with _inference_context():
+                    output = _run_refine_prompt(processor, state, box, region.safety_target_text.strip() if safety else "")
+                boxes, scores = _extract_boxes_scores(output)
+                masks = _extract_masks(output)
+                index = _refine_candidate_index(boxes, scores, masks, region.bbox, safety=safety, original_mask=original_mask, audit=audit)
+                if index is not None:
+                    mask = masks[index] if index < len(masks) else None
+                    new_bbox = _bbox_from_mask(mask) or _bbox_from_box(boxes[index])
+                    score = float(scores[index]) if index < len(scores) else region.confidence
+                    if new_bbox is not None:
+                        if safety:
+                            import numpy as np
+                            if np.asarray(mask).shape != (height, width):
+                                refined.append({**fallback, "refine_status": "retained", "refine_reason": "candidate_mask_size_mismatch", "refine_audit": audit})
+                                continue
+                        payload = _mask_payload(mask, request.image_path, "refine", return_masks=mask is not None, return_polygons=mask is not None, bbox=new_bbox)
+                        if not safety or payload.get("mask_path"):
+                            item = {"bbox": new_bbox.model_dump(), "confidence": max(region.confidence, score), **payload}
+                            if safety:
+                                item.update(refine_status="refined", refine_reason="candidate_accepted", refine_audit=audit)
+                            refined.append(item)
+                            continue
+                        audit["output_error"] = "mask_not_saved"
+                if safety:
+                    reason = audit.get("output_error") or ("no_candidates" if not boxes else "no_acceptable_candidate")
+                    fallback.update(refine_status="retained", refine_reason=reason, refine_audit=audit)
+                refined.append(fallback)
+            finally:
+                processor.reset_all_prompts(state)
     except Exception as exc:
         logger.exception("SAM3 refine failed: image_path=%s regions=%s", request.image_path, request.regions)
         raise HTTPException(status_code=500, detail=f"{type(exc).__name__}: {exc}")

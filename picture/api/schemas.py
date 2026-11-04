@@ -53,6 +53,7 @@ class JobOptions(BaseModel):
     enable_text_content_detection: Optional[bool] = None
     enable_visual_safety_detection: Optional[bool] = None
     enable_visual_sensitive_object_detection: Optional[bool] = None
+    enable_ocr_finebox: Optional[bool] = None
     disable_ocr: bool = False
     # 中文说明：None=按引擎默认（开启）；视频等批量场景可对非关键帧关闭，省去图片块 VL OCR 开销。
     ocr_image_block: Optional[bool] = None

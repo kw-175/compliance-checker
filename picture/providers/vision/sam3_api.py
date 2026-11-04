@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 from typing import Any
 
 import httpx
@@ -9,6 +10,15 @@ from picture.domain.enums import FindingType
 from picture.domain.models import BBox, PictureFinding, Polygon, RegionMask
 from picture.providers.base import VisionDetector
 from picture.providers.vision.sam3 import DEFAULT_PROMPTS, _dedupe_findings
+
+
+@dataclass(frozen=True)
+class SafetyRefinementOutcome:
+    region: RegionMask
+    status: str
+    reason: str = ""
+    audit: dict[str, Any] = field(default_factory=dict)
+    mask_metadata: dict[str, Any] = field(default_factory=dict)
 
 
 class SAM3APIVisionDetector(VisionDetector):
@@ -112,6 +122,7 @@ class SAM3APIVisionDetector(VisionDetector):
         self,
         image_path: str,
         prompts: list[dict[str, Any]],
+        *, preserve_candidates: bool = False, timeout_seconds: float | None = None,
     ) -> list[PictureFinding]:
         payload = [
             {
@@ -124,7 +135,7 @@ class SAM3APIVisionDetector(VisionDetector):
         ]
         if not payload:
             return []
-        with model_permit("sam3", timeout=self._timeout_seconds) as permit:
+        with model_permit("sam3", timeout=min(self._timeout_seconds, timeout_seconds) if timeout_seconds is not None else self._timeout_seconds) as permit:
             response = httpx.post(
                 f"{self._base_url}/v1/sam3/detect",
                 json={"image_path": image_path, "prompts": payload, "return_masks": True, "return_polygons": True},
@@ -132,7 +143,29 @@ class SAM3APIVisionDetector(VisionDetector):
             )
             permit.remaining()
         response.raise_for_status()
-        return self._findings_from_detections(response.json().get("detections", []))
+        return self._findings_from_detections(response.json().get("detections", []), deduplicate=not preserve_candidates)
+
+    def detect_with_boxes(
+        self, image_path: str, box_prompts: list[dict[str, Any]], *, max_candidates: int = 8, timeout_seconds: float | None = None,
+    ) -> list[PictureFinding]:
+        """Geometry-only candidates; never sends a reference mask or target text."""
+        if not box_prompts:
+            return []
+        payload = [{"prompt_id":str(item.get("prompt_id") or ""), "category":str(item["category"]),
+            "bbox":item["bbox"], "threshold":float(item.get("threshold", self._confidence_threshold))}
+            for item in box_prompts[:8]]
+        with model_permit("sam3", timeout=min(self._timeout_seconds, timeout_seconds) if timeout_seconds is not None else self._timeout_seconds) as permit:
+            response = httpx.post(f"{self._base_url}/v1/sam3/box-detect",
+                json={"image_path":image_path, "box_prompts":payload, "max_candidates_per_prompt":min(16,max(1,max_candidates))},
+                timeout=permit.remaining())
+            permit.remaining()
+        response.raise_for_status()
+        body = response.json()
+        # A candidate source, not an implicit success when the envelope is bad.
+        detections = body.get("detections") if isinstance(body, dict) else None
+        if not isinstance(detections, list):
+            raise ValueError("invalid_box_detection_envelope")
+        return self._findings_from_detections(detections, deduplicate=False)
 
     def detect_with_points(
         self,
@@ -165,7 +198,7 @@ class SAM3APIVisionDetector(VisionDetector):
         response.raise_for_status()
         return self._findings_from_detections(response.json().get("detections", []))
 
-    def refine_regions(self, image_path: str, regions: list[RegionMask]) -> list[RegionMask]:
+    def refine_regions(self, image_path: str, regions: list[RegionMask], *, safety_target_text: str = "") -> list[RegionMask]:
         if not regions:
             return []
         payload = {
@@ -175,6 +208,8 @@ class SAM3APIVisionDetector(VisionDetector):
                 {
                     "bbox": region.bbox.model_dump(),
                     "confidence": region.confidence,
+                    **({"safety_refine_mode": "target_preserving", "safety_target_text": safety_target_text} if safety_target_text else {}),
+                    **({"mask_path": region.mask_path} if safety_target_text and region.mask_path else {}),
                 }
                 for region in regions
             ],
@@ -205,7 +240,59 @@ class SAM3APIVisionDetector(VisionDetector):
             refined.extend(regions[len(refined):])
         return refined
 
-    def _findings_from_detections(self, detections: list[dict[str, Any]]) -> list[PictureFinding]:
+    def refine_safety_regions(
+        self,
+        image_path: str,
+        regions: list[RegionMask],
+        *,
+        safety_target_text: str,
+        prompt_bboxes: list[BBox | None] | None = None,
+    ) -> list[SafetyRefinementOutcome]:
+        if not regions:
+            return []
+        if not safety_target_text.strip():
+            raise ValueError("Safety refinement requires target text")
+        if prompt_bboxes is not None and len(prompt_bboxes) != len(regions):
+            raise ValueError("Prompt boxes must correspond to base regions")
+        payload = {"image_path": image_path, "threshold": self._confidence_threshold, "regions": []}
+        for index, region in enumerate(regions):
+            item = {"bbox": region.bbox.model_dump(), "confidence": region.confidence,
+                    "mask_path": region.mask_path or "", "safety_refine_mode": "target_preserving",
+                    "safety_target_text": safety_target_text}
+            if region.polygon is not None:
+                item["polygon"] = [list(point) for point in region.polygon.points]
+            if prompt_bboxes is not None and prompt_bboxes[index] is not None:
+                item["safety_prompt_bbox"] = prompt_bboxes[index].model_dump()
+            payload["regions"].append(item)
+        with model_permit("sam3", timeout=self._timeout_seconds) as permit:
+            response = httpx.post(f"{self._base_url}/v1/sam3/refine", json=payload, timeout=permit.remaining())
+            permit.remaining()
+        response.raise_for_status()  # Do not translate execution errors into HTTP200 successes.
+        body = response.json()
+        items = body.get("regions") if isinstance(body, dict) else None
+        items = items if isinstance(items, list) else []
+        outcomes: list[SafetyRefinementOutcome] = []
+        for index, base in enumerate(regions):
+            item = items[index] if index < len(items) and isinstance(items[index], dict) else {}
+            status = str(item.get("refine_status") or "unknown")
+            reason = str(item.get("refine_reason") or "missing_outcome")[:200]
+            audit = item.get("refine_audit") if isinstance(item.get("refine_audit"), dict) else {}
+            if status != "refined":
+                outcomes.append(SafetyRefinementOutcome(base.model_copy(deep=True), status if status in {"retained", "error"} else "unknown", reason, audit))
+                continue
+            try:
+                region = RegionMask(
+                    bbox=BBox(**item["bbox"]), polygon=_polygon_from_api(item.get("polygon")),
+                    mask_path=str(item.get("mask_path") or "") or None,
+                    confidence=max(base.confidence, float(item.get("confidence") or 0.0)),
+                )
+                metadata = {k: item[k] for k in ("polygons", "mask_area", "mask_area_ratio", "mask_bbox_fill_ratio") if k in item}
+                outcomes.append(SafetyRefinementOutcome(region, "refined", reason, audit, metadata))
+            except (KeyError, TypeError, ValueError):
+                outcomes.append(SafetyRefinementOutcome(base.model_copy(deep=True), "unknown", "malformed_refined_region", audit))
+        return outcomes
+
+    def _findings_from_detections(self, detections: list[dict[str, Any]], *, deduplicate: bool = True) -> list[PictureFinding]:
         findings: list[PictureFinding] = []
         for item in detections:
             bbox_data = item.get("bbox") or {}
@@ -237,7 +324,7 @@ class SAM3APIVisionDetector(VisionDetector):
                     metadata=_detection_metadata(item, self._base_url),
                 )
             )
-        return _dedupe_findings(findings)
+        return _dedupe_findings(findings) if deduplicate else findings
 
     def _select_prompts(
         self,
@@ -301,6 +388,9 @@ def _detection_metadata(item: dict[str, Any], base_url: str) -> dict[str, Any]:
     metadata = {
         "prompt": item.get("prompt", ""),
         "prompt_type": item.get("prompt_type"),
+        "box_prompt_id": item.get("box_prompt_id"),
+        "box_prompt_bbox": item.get("box_prompt_bbox"),
+        "model_candidate_index": item.get("model_candidate_index"),
         "point": item.get("point"),
         "point_prompts": item.get("point_prompts"),
         "point_anchor_bbox": item.get("point_anchor_bbox"),

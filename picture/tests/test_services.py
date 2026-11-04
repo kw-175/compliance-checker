@@ -30,7 +30,7 @@ from picture.providers.vision.qwen_sam3_fusion import (
 import picture.providers.vision.privacy_specialists as privacy_specialists
 from picture.providers.vision.privacy_specialists import MediaPipeFullRangeFaceDetector, OpenCVBarcodeDetector, OpenCVQRCodeDetector, VisualPrivacySpecialistDetectors, _face_identifiability, _scrfd_blob
 from picture.providers.vision.sam3 import DEFAULT_PROMPTS, _dedupe_findings
-from picture.providers.vision.sam3_api import SAM3APIVisionDetector
+from picture.providers.vision.sam3_api import SAM3APIVisionDetector, SafetyRefinementOutcome
 from picture.providers.segmentation.sam3_api import SAM3APISegmentationProvider
 
 
@@ -82,7 +82,7 @@ def test_ocr_block_spans_use_canonical_virtual_newlines() -> None:
     assert spans[1]["end"] == spans[1]["start"] + len("电话：18502304582")
 
 
-def test_ocr_text_span_maps_to_partial_region_with_padding() -> None:
+def test_ocr_text_span_keeps_original_instance_without_padding() -> None:
     block_text = "联系电话：18502304582 班级：三年二班"
     phone_start = block_text.index("18502304582")
     phone_end = phone_start + len("18502304582")
@@ -102,13 +102,12 @@ def test_ocr_text_span_maps_to_partial_region_with_padding() -> None:
     region = _map_text_to_region("18502304582", result, start=phone_start, end=phone_end)
 
     assert region is not None
-    assert region.bbox.x > 150
-    assert region.bbox.x + region.bbox.w < 360
-    assert region.bbox.w < 220
-    assert region.polygon is not None
+    assert region.bbox == result.text_blocks[0].bbox
+    assert region.polygon == result.text_blocks[0].polygon
 
 
-def test_ocr_text_span_maps_inside_large_block_before_region_filter() -> None:
+
+def test_partial_hit_keeps_original_measured_large_instance() -> None:
     text = "4||893913||999600"
     result = OCRLayoutResult(
         full_text=text,
@@ -126,11 +125,12 @@ def test_ocr_text_span_maps_inside_large_block_before_region_filter() -> None:
     region = _map_text_to_region("999600", result, start=11, end=17)
 
     assert region is not None
-    assert region.bbox.x > 500
-    assert region.bbox.w < 230
+    assert region.bbox == result.text_blocks[0].bbox
+    assert region.polygon == result.text_blocks[0].polygon
 
 
-def test_ocr_multiline_block_maps_span_to_line_level_region() -> None:
+
+def test_multiline_layout_does_not_fabricate_measured_line_geometry() -> None:
     text = "姓名：张三\n联系电话：18502304582\n班级：三年二班"
     phone_start = text.index("18502304582")
     result = OCRLayoutResult(
@@ -149,11 +149,11 @@ def test_ocr_multiline_block_maps_span_to_line_level_region() -> None:
     region = _map_text_to_region("18502304582", result, start=phone_start, end=phone_start + 11)
 
     assert len(spans) == 3
-    assert spans[1]["unit_kind"] == "ocr_line"
     assert spans[1]["text"] == "联系电话：18502304582"
-    assert region is not None
-    assert 90 <= region.bbox.y <= 110
-    assert region.bbox.h < 80
+    assert spans[1]["unit_kind"] == "ocr_unlocalized_text"
+    assert spans[1]["bbox"] is None
+    assert region is None
+
 
 
 def test_ocr_text_finding_carries_region_trace_metadata() -> None:
@@ -188,9 +188,10 @@ def test_ocr_text_finding_carries_region_trace_metadata() -> None:
     assert len(findings) == 1
     metadata = findings[0].metadata
     assert findings[0].region is not None
-    assert metadata["ocr_unit_ids"] == ["ocr_block_0001"]
-    assert metadata["ocr_region_source"] == "ocr_block_weighted_span"
-    assert metadata["ocr_region_quality"] == "medium"
+    assert len(metadata["ocr_unit_ids"]) == 1
+    assert metadata["ocr_unit_ids"][0].startswith("ocr_")
+    assert metadata["ocr_region_source"] == "ocr_original_single_line"
+    assert metadata["ocr_region_quality"] == "measured"
 
 
 def test_standalone_cn_mobile_is_not_suppressed_as_machine_code() -> None:
@@ -260,7 +261,7 @@ def test_ocr_pipeline_skips_full_text_without_spatial_units(tmp_path) -> None:
     assert not (tmp_path / "ocr_text_compliance" / "cleaned_docs.jsonl").exists()
 
 
-def test_ocr_char_polys_ignore_virtual_newlines() -> None:
+def test_multiline_char_metadata_is_preserved_without_inventing_a_line_box() -> None:
     text = "姓名：张三\n电话：18502304582"
     phone_start = text.index("18502304582")
     visible_chars = [char for char in text if char not in {"\n", "\r"}]
@@ -283,10 +284,10 @@ def test_ocr_char_polys_ignore_virtual_newlines() -> None:
 
     region = _map_text_to_region("18502304582", result, start=phone_start, end=phone_start + 11)
 
-    assert region is not None
-    assert region.bbox.x >= 75
-    assert region.bbox.x < 100
-    assert region.bbox.w > 90
+    # 字符补充信息不等于模型返回的整行实例；首版不擅自合成一个新的自动行框。
+    assert region is None
+    assert result.text_blocks[0].metadata["char_polys"] == char_polys
+
 
 
 def test_ocr_text_mapping_prefers_paddleocr_spotting_instances() -> None:
@@ -323,8 +324,8 @@ def test_ocr_text_mapping_prefers_paddleocr_spotting_instances() -> None:
                 "finding_type": "privacy",
                 "risk_type": "id_card",
                 "text": "945-82-2137",
-                "start": 8,
-                "end": 19,
+                "start": 0,
+                "end": 11,
                 "confidence": 0.95,
             }
         ]
@@ -334,12 +335,13 @@ def test_ocr_text_mapping_prefers_paddleocr_spotting_instances() -> None:
 
     assert len(findings) == 1
     assert findings[0].region is not None
-    assert 306 <= findings[0].region.bbox.x <= 308
+    assert findings[0].region.bbox.x == 310
     assert findings[0].metadata["ocr_region_source"] == "paddleocr_spotting_rec_poly"
-    assert findings[0].metadata["ocr_region_quality"] == "high"
+    assert findings[0].metadata["ocr_region_quality"] == "measured"
 
 
-def test_ocr_address_fragment_expands_to_address_group() -> None:
+
+def test_ocr_address_fragment_keeps_unlocalized_risk_without_measured_line() -> None:
     text = "Seller:\nAndrews Ltd\n58861 Gonzalez Prairie\nLake Daniellefurt, IN 57228\nTax Id: 945-82-2137"
     start = text.index("Prairie")
     result = OCRLayoutResult(
@@ -369,12 +371,12 @@ def test_ocr_address_fragment_expands_to_address_group() -> None:
     findings = _extract_findings(document, result)
 
     assert len(findings) == 1
-    assert findings[0].region is not None
-    assert "58861 Gonzalez Prairie" in findings[0].metadata["ocr_unit_texts"]
-    assert "Lake Daniellefurt, IN 57228" in findings[0].metadata["ocr_unit_texts"]
+    assert findings[0].region is None
+    assert findings[0].text_span == "Prairie"
+    assert findings[0].metadata["requires_manual_region_review"] is True
 
 
-def test_ocr_document_level_address_assessment_recalls_address_group() -> None:
+def test_ocr_document_summary_does_not_invent_address_findings() -> None:
     text = "Client:\nDuncan PLC\nUnit 8799 Box 0703\nDPO AP 81970\nTax Id: 911-82-7132"
     result = OCRLayoutResult(
         full_text=text,
@@ -396,13 +398,10 @@ def test_ocr_document_level_address_assessment_recalls_address_group() -> None:
 
     findings = _extract_findings(document, result)
 
-    assert len(findings) == 1
-    assert findings[0].category == "address"
-    assert "Unit 8799 Box 0703" in (findings[0].text_span or "")
-    assert findings[0].metadata["ocr_region_source"] == "ocr_address_recall"
+    assert findings == []
 
 
-def test_ocr_machine_code_social_account_findings_are_suppressed() -> None:
+def test_ocr_does_not_override_text_engine_machine_code_finding() -> None:
     text = "4||893913||999600"
     result = OCRLayoutResult(
         full_text=text,
@@ -430,7 +429,10 @@ def test_ocr_machine_code_social_account_findings_are_suppressed() -> None:
 
     findings = _extract_findings(document, result)
 
-    assert findings == []
+    assert len(findings) == 1
+    assert findings[0].text_span == "999600"
+    assert findings[0].region.bbox == result.text_blocks[0].bbox
+    assert findings[0].metadata["ocr_raw_text"] == text
 
 
 def test_sam3_api_segmentation_sends_polygon_prompt(monkeypatch) -> None:
@@ -973,7 +975,8 @@ def test_paddleocr_vl_rejects_language_model_placeholder_ocr_text() -> None:
 
 def test_paddleocr_vl_api_provider_maps_layout_parsing_response(monkeypatch, tmp_path) -> None:
     image_path = tmp_path / "sample.png"
-    image_path.write_bytes(b"png")
+    from PIL import Image
+    Image.new("RGB", (300, 200), "white").save(image_path)
 
     class _Response:
         def raise_for_status(self) -> None:
@@ -1874,7 +1877,7 @@ def test_upper_body_local_bbox_never_overrides_sam3_geometry() -> None:
     )
 
 
-def test_upper_body_sam3_candidate_survives_qwen_local_review_rejection(tmp_path) -> None:
+def test_upper_body_sam3_candidate_rejects_explicit_false_instead_of_geometry_bypass(tmp_path) -> None:
     image_path = tmp_path / "upper_body.png"
     from PIL import Image
 
@@ -1911,9 +1914,9 @@ def test_upper_body_sam3_candidate_survives_qwen_local_review_rejection(tmp_path
         1000,
     )
 
-    assert result is not None
-    assert result["local_review_bypassed"] is True
-    assert result["bbox"] == [297.0, 340.0, 466.0, 441.0]
+    # Explicit provider rejection must never be overridden by geometry.
+    assert result is None
+    assert evidence["review_failure_reason"] == "explicit_local_rejection"
 
 
 def test_upper_body_limb_like_candidate_is_rejected() -> None:
@@ -2027,7 +2030,14 @@ def test_qwen_sam3_safety_fusion_uses_point_guided_object_violation(monkeypatch,
     from PIL import Image
 
     Image.new("RGB", (240, 160), "white").save(image_path)
-    Image.new("L", (240, 160), 255).save(mask_path)
+    mask = Image.new("L", (240, 160))
+    from PIL import ImageDraw
+    ImageDraw.Draw(mask).rectangle((88, 78, 125, 97), fill=255)
+    mask.save(mask_path)
+    refined_mask_path = tmp_path / "refined_mask.png"
+    refined_mask = Image.new("L", (240, 160))
+    ImageDraw.Draw(refined_mask).rectangle((90, 80, 121, 95), fill=255)
+    refined_mask.save(refined_mask_path)
     moderator = QwenSAM3SafetyFusionModerator()
     monkeypatch.setattr(
         moderator._qwen,
@@ -2074,15 +2084,15 @@ def test_qwen_sam3_safety_fusion_uses_point_guided_object_violation(monkeypatch,
     monkeypatch.setattr(moderator._sam3, "detect_with_points", _detect_with_points)
     monkeypatch.setattr(
         moderator._sam3,
-        "refine_regions",
-        lambda path, regions: [
-            regions[0].model_copy(
+        "refine_safety_regions",
+        lambda path, regions, **kwargs: [
+            SafetyRefinementOutcome(regions[0].model_copy(
                 update={
                     "bbox": BBox(x=90, y=80, w=32, h=16),
-                    "mask_path": str(mask_path),
+                    "mask_path": str(refined_mask_path),
                     "confidence": 0.91,
                 }
-            )
+            ), "refined", "candidate_accepted")
         ],
     )
     monkeypatch.setattr(
@@ -2090,6 +2100,7 @@ def test_qwen_sam3_safety_fusion_uses_point_guided_object_violation(monkeypatch,
         "verify_local_violation",
         lambda crop_path, violation: {
             "is_authentic_violation": True,
+            "is_target_region": True,
             "entity_label_en": "pistol",
             "entity_label_zh": "疑似手枪",
             "boundary_status": "complete",
@@ -2106,12 +2117,14 @@ def test_qwen_sam3_safety_fusion_uses_point_guided_object_violation(monkeypatch,
     evidence = result.metadata["evidence_regions"]
     assert len(evidence) == 1
     assert evidence[0]["violation_id"] == "dangerous_1"
-    assert evidence[0]["mask_path"] == str(mask_path)
+    assert evidence[0]["mask_path"] == str(refined_mask_path)
     assert evidence[0]["bbox"] == [90.0, 80.0, 32.0, 16.0]
     assert evidence[0]["sam3_refined"] is True
     assert evidence[0]["has_mask"] is True
     assert evidence[0]["mask_quality_score"] > 0.75
-    assert evidence[0]["localization_status"] == "localized_by_qwen_point_sam3_refined_mask_verified"
+    assert evidence[0]["localization_status"] == "localized_by_sam3"
+    assert evidence[0]["sam3_refine_status"] == "refined"
+    assert evidence[0]["review_required"] is True  # Context crop is not candidate-mask verification.
 
 
 def test_qwen_sam3_safety_fusion_falls_back_to_text_prompt_when_point_fails(monkeypatch, tmp_path) -> None:
@@ -2161,12 +2174,13 @@ def test_qwen_sam3_safety_fusion_falls_back_to_text_prompt_when_point_fails(monk
 
     monkeypatch.setattr(moderator._sam3, "detect_exact_prompts", _detect_exact)
     monkeypatch.setattr(moderator._sam3, "detect_with_prompts", lambda *args, **kwargs: [])
-    monkeypatch.setattr(moderator._sam3, "refine_regions", lambda path, regions: regions)
+    monkeypatch.setattr(moderator._sam3, "refine_safety_regions", lambda path, regions, **kwargs: [SafetyRefinementOutcome(regions[0], "retained", "no_candidates")])
     monkeypatch.setattr(
         moderator._qwen,
         "verify_local_violation",
         lambda crop_path, violation: {
             "is_authentic_violation": True,
+            "is_target_region": True,
             "entity_label_en": "pistol",
             "entity_label_zh": "疑似手枪",
             "boundary_status": "complete",
@@ -2182,7 +2196,8 @@ def test_qwen_sam3_safety_fusion_falls_back_to_text_prompt_when_point_fails(monk
     evidence = result.metadata["evidence_regions"]
     assert len(evidence) == 1
     assert evidence[0]["localization_attempt"] == "exact_text_prompt"
-    assert evidence[0]["localization_status"] == "localized_by_qwen_point_sam3_verified"
+    assert evidence[0]["localization_status"] == "localized_by_sam3"
+    assert evidence[0]["review_required"] is True
 
 
 def test_qwen_sam3_safety_fusion_rejects_drifting_refine(monkeypatch, tmp_path) -> None:
@@ -2229,9 +2244,9 @@ def test_qwen_sam3_safety_fusion_rejects_drifting_refine(monkeypatch, tmp_path) 
     )
     monkeypatch.setattr(
         moderator._sam3,
-        "refine_regions",
-        lambda path, regions: [
-            regions[0].model_copy(update={"bbox": BBox(x=210, y=5, w=6, h=5), "confidence": 0.95})
+        "refine_safety_regions",
+        lambda path, regions, **kwargs: [
+            SafetyRefinementOutcome(regions[0].model_copy(update={"bbox": BBox(x=210, y=5, w=6, h=5), "confidence": 0.95}), "refined", "candidate_accepted")
         ],
     )
     monkeypatch.setattr(
@@ -2239,6 +2254,7 @@ def test_qwen_sam3_safety_fusion_rejects_drifting_refine(monkeypatch, tmp_path) 
         "verify_local_violation",
         lambda crop_path, violation: {
             "is_authentic_violation": True,
+            "is_target_region": True,
             "entity_label_en": "pistol",
             "entity_label_zh": "疑似手枪",
             "boundary_status": "complete",
@@ -2261,7 +2277,10 @@ def test_qwen_sam3_safety_fusion_explicit_uses_concrete_prompts_and_keeps_sam3_m
     from PIL import Image
 
     Image.new("RGB", (320, 240), "white").save(image_path)
-    Image.new("L", (320, 240), 255).save(mask_path)
+    mask = Image.new("L", (320, 240))
+    from PIL import ImageDraw
+    ImageDraw.Draw(mask).rectangle((120, 90, 189, 149), fill=255)
+    mask.save(mask_path)
     moderator = QwenSAM3SafetyFusionModerator()
     monkeypatch.setattr(
         moderator._qwen,
@@ -2309,12 +2328,13 @@ def test_qwen_sam3_safety_fusion_explicit_uses_concrete_prompts_and_keeps_sam3_m
     monkeypatch.setattr(moderator._sam3, "detect_with_points", _detect_with_points)
     monkeypatch.setattr(moderator._sam3, "detect_exact_prompts", lambda path, prompts: [])
     monkeypatch.setattr(moderator._sam3, "detect_with_prompts", lambda *args, **kwargs: [])
-    monkeypatch.setattr(moderator._sam3, "refine_regions", lambda path, regions: regions)
+    monkeypatch.setattr(moderator._sam3, "refine_safety_regions", lambda path, regions, **kwargs: [SafetyRefinementOutcome(regions[0], "retained", "no_candidates")])
     monkeypatch.setattr(
         moderator._qwen,
         "verify_local_violation",
         lambda crop_path, violation: {
             "is_authentic_violation": True,
+            "is_target_region": True,
             "entity_label_en": "nude male",
             "entity_label_zh": "裸露男性",
             "boundary_status": "complete",
@@ -2331,7 +2351,10 @@ def test_qwen_sam3_safety_fusion_explicit_uses_concrete_prompts_and_keeps_sam3_m
     evidence = result.metadata["evidence_regions"][0]
     assert evidence["bbox"] == [120.0, 90.0, 70.0, 60.0]
     assert evidence["mask_path"] == str(mask_path)
-    assert evidence["localization_status"] == "localized_by_qwen_point_sam3_refined_mask_verified"
+    assert evidence["localization_status"] == "localized_by_sam3"
+    assert evidence["sam3_refined"] is False
+    assert evidence["sam3_refine_status"] == "retained"
+    assert evidence["review_required"] is True
 
 
 def test_qwen_sam3_safety_fusion_filters_abstract_sam3_prompts(monkeypatch, tmp_path) -> None:

@@ -80,7 +80,9 @@ def build_chat_payload(request_payload: dict[str, Any]) -> dict[str, Any]:
                 "type": "text",
                 "text": (
                     f"关键帧 frame_index={frame.get('frame_index')} "
-                    f"timestamp={frame.get('timestamp')}秒"
+                    f"timestamp={frame.get('timestamp')}秒 "
+                    f"width={frame.get('width')} height={frame.get('height')} "
+                    f"coordinate_format={request_payload.get('coordinate_format', 'xywh_pixels')}"
                 ),
             }
         )

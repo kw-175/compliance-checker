@@ -1,0 +1,437 @@
+{
+  "schema": 1,
+  "protected_ports": [
+    8200,
+    23000,
+    8081,
+    8300
+  ],
+  "external_qwen": {
+    "health_url": "http://127.0.0.1:8200/health",
+    "chat_url": "http://127.0.0.1:8200/openai/v1/chat/completions",
+    "model": "Qwen/Qwen3.5-9B"
+  },
+  "global_env": {
+    "HF_HUB_OFFLINE": "1",
+    "TRANSFORMERS_OFFLINE": "1",
+    "HF_DATASETS_OFFLINE": "1",
+    "TOKENIZERS_PARALLELISM": "false",
+    "PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK": "True",
+    "PYTHONDONTWRITEBYTECODE": "1",
+    "HF_HOME": "${RUNTIME_ROOT}/caches/hf",
+    "HUGGINGFACE_HUB_CACHE": "${RUNTIME_ROOT}/caches/hf/hub",
+    "TORCH_HOME": "${RUNTIME_ROOT}/caches/torch",
+    "MODELSCOPE_CACHE": "${RUNTIME_ROOT}/caches/modelscope",
+    "COMPLIANCE_TASK_DB": "${RUNTIME_ROOT}/.tmp/task-runtime/tasks.sqlite3",
+    "COMPLIANCE_RESOURCE_DIR": "${RUNTIME_ROOT}/.tmp/task-runtime/resource-locks",
+    "COMPLIANCE_RESOURCE_QWEN_CONCURRENCY": "1",
+    "COMPLIANCE_RESOURCE_SAM3_CONCURRENCY": "1"
+  },
+  "profiles": {
+    "text": [
+      "pii",
+      "guard-vllm",
+      "guard-api",
+      "text"
+    ],
+    "ocr": [
+      "ocr-vllm",
+      "ocr-api"
+    ],
+    "sam3": [
+      "sam3"
+    ],
+    "finebox": [
+      "finebox"
+    ],
+    "picture": [
+      "pii",
+      "guard-vllm",
+      "guard-api",
+      "text",
+      "ocr-vllm",
+      "ocr-api",
+      "sam3",
+      "finebox",
+      "picture"
+    ],
+    "audio": [
+      "pii",
+      "guard-vllm",
+      "guard-api",
+      "text",
+      "asr",
+      "audio"
+    ],
+    "all": [
+      "pii",
+      "guard-vllm",
+      "guard-api",
+      "text",
+      "ocr-vllm",
+      "ocr-api",
+      "sam3",
+      "finebox",
+      "picture",
+      "asr",
+      "audio",
+      "video-adapter",
+      "video"
+    ],
+    "video": [
+      "pii",
+      "guard-vllm",
+      "guard-api",
+      "text",
+      "ocr-vllm",
+      "ocr-api",
+      "sam3",
+      "finebox",
+      "picture",
+      "asr",
+      "audio",
+      "video-adapter",
+      "video"
+    ]
+  },
+  "services": {
+    "pii": {
+      "port": 5002,
+      "venv": ".venvs/compliance-pii",
+      "module": "ops.presidio_bilingual.app:app",
+      "health": "/health",
+      "role": "dependency",
+      "host": "127.0.0.1",
+      "env": {
+        "STANZA_RESOURCES_DIR": "${RUNTIME_ROOT}/models/compliance-pii/stanza_resources",
+        "PII_STANZA_EN_MODEL": "en",
+        "PII_STANZA_ZH_MODEL": "zh",
+        "PII_STANZA_DOWNLOAD_IF_MISSING": "false",
+        "PII_ENABLE_REGEX_RULES": "true",
+        "PII_ENABLE_PRESIDIO": "true",
+        "PII_ENABLE_GLINER": "true",
+        "PII_GLINER_MODEL": "${RUNTIME_ROOT}/models/compliance-pii/gliner-pii-large-v1.0",
+        "PII_GLINER_THRESHOLD": "0.50"
+      },
+      "required_paths": [
+        "models/compliance-pii/gliner-pii-large-v1.0",
+        "models/compliance-pii/stanza_resources"
+      ]
+    },
+    "guard-vllm": {
+      "port": 8212,
+      "venv": "qwen-serving/asr-vllm/.venv",
+      "kind": "guard",
+      "health": "/v1/models",
+      "gpu": "3",
+      "role": "dependency",
+      "host": "127.0.0.1",
+      "env": {
+        "QWEN3GUARD_GPU_MEMORY_UTILIZATION": "0.08",
+        "QWEN3GUARD_GPU": "3"
+      },
+      "required_paths": [
+        "models/Qwen/Qwen3Guard-Gen-0.6B"
+      ]
+    },
+    "guard-api": {
+      "port": 8215,
+      "venv": ".venv",
+      "module": "ops.qwen3guard_adapter:app",
+      "health": "/health",
+      "role": "dependency",
+      "host": "127.0.0.1",
+      "env": {
+        "QWEN3GUARD_GPU_MEMORY_UTILIZATION": "0.08",
+        "QWEN3GUARD_GPU": "3",
+        "QWEN3GUARD_MODEL": "Qwen3Guard-Gen-0.6B",
+        "QWEN3GUARD_VLLM_URL": "http://127.0.0.1:8212/v1/chat/completions"
+      }
+    },
+    "text": {
+      "port": 19002,
+      "venv": ".venv",
+      "module": "text.api_server:app",
+      "health": "/api/v1/health",
+      "role": "application",
+      "host": "127.0.0.1",
+      "env": {
+        "COMPLIANCE_QWEN3GUARD_TIMEOUT_SECONDS": "90",
+        "COMPLIANCE_UPLOAD_DIR": "${RUNTIME_ROOT}/temp/text_uploads",
+        "COMPLIANCE_API_SERVER_PORT": "19002",
+        "COMPLIANCE_QWEN3GUARD_MAX_CHARS": "8000",
+        "COMPLIANCE_LOCAL_COMPLIANCE_MAX_TOKENS": "1024",
+        "COMPLIANCE_LOCAL_COMPLIANCE_TIMEOUT_SECONDS": "180",
+        "COMPLIANCE_ENABLE_PRESIDIO": "true",
+        "COMPLIANCE_PRESIDIO_LANGUAGE": "auto",
+        "COMPLIANCE_WORK_DIR": "${RUNTIME_ROOT}/temp/text_8200_output",
+        "COMPLIANCE_QWEN3GUARD_MODEL_NAME": "Qwen3Guard-Gen-0.6B",
+        "COMPLIANCE_PRESIDIO_TIMEOUT_SECONDS": "60",
+        "COMPLIANCE_PRESIDIO_ANALYZER_ENDPOINT": "http://127.0.0.1:5002/analyze",
+        "COMPLIANCE_SERVER_HOST": "127.0.0.1",
+        "COMPLIANCE_LOCAL_COMPLIANCE_BASE_URL": "http://127.0.0.1:8200/openai/v1",
+        "COMPLIANCE_PRESIDIO_SCORE_THRESHOLD": "0.45",
+        "COMPLIANCE_PRESIDIO_SUPPORTED_LANGUAGES": "en,zh",
+        "COMPLIANCE_HARD_CASE_ENDPOINT": "",
+        "COMPLIANCE_QWEN3GUARD_ENDPOINT": "http://127.0.0.1:8215/moderate",
+        "COMPLIANCE_LOCAL_COMPLIANCE_MODEL": "Qwen/Qwen3.5-9B",
+        "COMPLIANCE_ENABLE_HARD_CASE_ADJUDICATION": "true",
+        "COMPLIANCE_LOCAL_COMPLIANCE_MAX_CHARS": "4800",
+        "COMPLIANCE_PRESIDIO_LANGUAGE_FALLBACK": "en",
+        "COMPLIANCE_HARD_CASE_LOCAL_MODEL_PATH": "",
+        "COMPLIANCE_COMPLIANCE_PROVIDER_MODE": "local",
+        "COMPLIANCE_ENABLE_QWEN3GUARD": "true"
+      }
+    },
+    "ocr-vllm": {
+      "port": 8216,
+      "venv": ".venvs/paddleocr-vl-vllm",
+      "kind": "ocr-vllm",
+      "health": "/v1/models",
+      "gpu": "3",
+      "role": "dependency",
+      "host": "0.0.0.0",
+      "env": {},
+      "required_paths": [
+        "models/paddleocr_vl/PaddleOCR-VL-1.5"
+      ]
+    },
+    "ocr-api": {
+      "port": 8217,
+      "venv": ".venvs/paddleocr-vl",
+      "kind": "ocr-api",
+      "health": "/docs",
+      "gpu": "3",
+      "role": "dependency",
+      "host": "0.0.0.0",
+      "env": {}
+    },
+    "sam3": {
+      "port": 8218,
+      "venv": ".venvs/sam3",
+      "module": "ops.sam3_api:app",
+      "health": "/health",
+      "gpu": "2",
+      "role": "dependency",
+      "host": "0.0.0.0",
+      "env": {
+        "SAM3_MODEL_DIR": "${RUNTIME_ROOT}/models/facebook/sam3",
+        "SAM3_DEVICE": "cuda",
+        "SAM3_CONFIDENCE": "0.35",
+        "SAM3_USE_BF16_AUTOCAST": "1",
+        "SAM3_GPU": "2"
+      },
+      "required_paths": [
+        "models/facebook/sam3"
+      ],
+      "ready": "/ready",
+      "warmup": "/warmup"
+    },
+    "finebox": {
+      "socket": "${RUNTIME_ROOT}/tmp/ocr-finebox-runtime/worker.sock",
+      "venv": ".venvs/paddleocr-vl",
+      "module": "ops.ocr_finebox_api:app",
+      "health": "/ready",
+      "role": "dependency",
+      "host": "127.0.0.1",
+      "env": {
+        "OCR_FINEBOX_MODEL_DIR": "${RUNTIME_ROOT}/../compliance-localization-backup/ocr-instance-fix-20261103T110538Z/finebox-experiment/weights/PP-OCRv5_mobile_rec_infer",
+        "OMP_NUM_THREADS": "2",
+        "MKL_NUM_THREADS": "2",
+        "OPENBLAS_NUM_THREADS": "2",
+        "FLAGS_use_mkldnn": "0",
+        "PADDLE_PDX_CACHE_HOME": "${RUNTIME_ROOT}/tmp/ocr-finebox-cache",
+        "PADDLE_HOME": "${RUNTIME_ROOT}/tmp/ocr-finebox-cache"
+      }
+    },
+    "picture": {
+      "port": 19012,
+      "venv": ".venvs/picture",
+      "module": "picture.api.app:app",
+      "health": "/api/v1/health",
+      "ready": "/api/v1/readiness",
+      "gpu": "3",
+      "role": "application",
+      "host": "127.0.0.1",
+      "env": {
+        "PICTURE_SAFETY_PROVIDER": "qwen_sam3_safety_fusion",
+        "PICTURE_TEXT_COMPLIANCE_PROVIDER": "text_api",
+        "PICTURE_SAM3_API_TIMEOUT_SECONDS": "180",
+        "PICTURE_PADDLEOCR_VL_API_TIMEOUT_SECONDS": "300",
+        "PICTURE_QWEN35_VL_IMAGE_JPEG_QUALITY": "85",
+        "PICTURE_PADDLEOCR_USE_GPU": "true",
+        "PICTURE_TEXT_API_BASE_URL": "http://127.0.0.1:19002",
+        "PICTURE_HOST": "127.0.0.1",
+        "PICTURE_SAM3_MODEL_DIR": "${RUNTIME_ROOT}/models/facebook/sam3",
+        "PICTURE_PADDLEOCR_VL_TASK": "spotting",
+        "PICTURE_SEGMENTATION_PROVIDER": "sam3_api",
+        "PICTURE_SERVER_PORT": "19012",
+        "PICTURE_QWEN35_VL_MAX_TOKENS": "384",
+        "PICTURE_PADDLEOCR_VL_GENERATION_TIMEOUT_SECONDS": "90",
+        "PICTURE_PADDLEOCR_VL_API_URL": "http://127.0.0.1:8217",
+        "PICTURE_QWEN_OCR_TIMEOUT_SECONDS": "180",
+        "PICTURE_PADDLEOCR_VL_BACKEND": "transformers",
+        "PICTURE_PADDLEOCR_VL_MAX_NEW_TOKENS": "768",
+        "PICTURE_GPU": "3",
+        "PICTURE_SAM3_DEVICE": "cuda:0",
+        "COMPLIANCE_LOCAL_COMPLIANCE_BASE_URL": "http://127.0.0.1:8200/openai/v1",
+        "PICTURE_SAM3_API_URL": "http://127.0.0.1:8218",
+        "PICTURE_PADDLEOCR_MODEL_DIR": "${RUNTIME_ROOT}/models/paddleocr_vl/PaddleOCR-VL-1.5",
+        "PICTURE_PORT": "19012",
+        "PICTURE_YOLO_DEVICE": "cuda:0",
+        "PICTURE_PADDLEOCR_DEVICE": "gpu:0",
+        "PICTURE_PII_PROVIDER": "text_compliance",
+        "PICTURE_QWEN35_VL_IMAGE_MAX_SIDE": "1280",
+        "PICTURE_SERVER_HOST": "127.0.0.1",
+        "COMPLIANCE_LOCAL_COMPLIANCE_MODEL": "Qwen/Qwen3.5-9B",
+        "PICTURE_OCR_PROVIDER": "paddleocr_vl_api",
+        "PICTURE_PADDLEOCR_VL_QWEN_FALLBACK_ENABLED": "true",
+        "PICTURE_TEXT_API_POLL_INTERVAL_SECONDS": "0.5",
+        "COMPLIANCE_COMPLIANCE_PROVIDER_MODE": "local",
+        "PICTURE_QWEN_OCR_MAX_TOKENS": "4096",
+        "PICTURE_VISION_PROVIDER": "qwen_sam3_api_fusion",
+        "PICTURE_OCR_FINEBOX_ENABLED": "true",
+        "PICTURE_OCR_FINEBOX_SOCKET": "${RUNTIME_ROOT}/tmp/ocr-finebox-runtime/worker.sock"
+      }
+    },
+    "asr": {
+      "port": 19011,
+      "venv": "qwen-serving/asr-vllm/.venv",
+      "module": "ops.qwen3asr_vllm_adapter:app",
+      "health": "/health",
+      "ready": "/ready",
+      "gpu": "3",
+      "role": "dependency",
+      "host": "127.0.0.1",
+      "env": {
+        "QWEN3ASR_MAX_INFERENCE_BATCH_SIZE": "1",
+        "QWEN3ASR_TENSOR_PARALLEL_SIZE": "1",
+        "QWEN3ASR_MAX_MODEL_LEN": "4096",
+        "QWEN3ASR_DEVICE": "cuda",
+        "QWEN3ASR_ENFORCE_EAGER": "true",
+        "QWEN3ASR_MAX_NUM_BATCHED_TOKENS": "2048",
+        "QWEN3ASR_MODEL": "${RUNTIME_ROOT}/models/Qwen/Qwen3-ASR-0.6B",
+        "QWEN3ASR_MAX_NEW_TOKENS": "2048",
+        "QWEN3ASR_ENABLE_PREFIX_CACHING": "false",
+        "QWEN3ASR_GPU_MEMORY_UTILIZATION": "0.12"
+      },
+      "required_paths": [
+        "models/Qwen/Qwen3-ASR-0.6B"
+      ]
+    },
+    "audio": {
+      "port": 19001,
+      "venv": ".venv",
+      "module": "audio.server:app",
+      "health": "/api/v1/health",
+      "role": "application",
+      "host": "0.0.0.0",
+      "env": {
+        "COMPLIANCE_TEXT_API_BASE_URL": "http://127.0.0.1:19002",
+        "COMPLIANCE_QWEN_ASR_ENABLED": "true",
+        "COMPLIANCE_QWEN_ASR_MODEL": "${RUNTIME_ROOT}/models/Qwen/Qwen3-ASR-0.6B",
+        "COMPLIANCE_QWEN_ASR_TIMEOUT_SECONDS": "600",
+        "COMPLIANCE_ASR_REQUIRED": "true",
+        "COMPLIANCE_FFPROBE_BIN": "${RUNTIME_ROOT}/models/ffmpeg-7.0.2-amd64-static/ffprobe",
+        "COMPLIANCE_AUDIO_REDACTION_ENABLED": "false",
+        "COMPLIANCE_WORK_DIR": "${RUNTIME_ROOT}/temp/audio_local_output",
+        "COMPLIANCE_AUDIO_EXECUTION_ROUTE": "api",
+        "COMPLIANCE_SERVER_HOST": "0.0.0.0",
+        "COMPLIANCE_SERVER_PORT": "19001",
+        "COMPLIANCE_QWEN_ASR_ENDPOINT": "http://127.0.0.1:19011/transcribe",
+        "COMPLIANCE_FFMPEG_BIN": "${RUNTIME_ROOT}/models/ffmpeg-7.0.2-amd64-static/ffmpeg",
+        "COMPLIANCE_FASTER_WHISPER_ENABLED": "false",
+        "COMPLIANCE_TEXT_API_TASK_TIMEOUT_SECONDS": "1800",
+        "COMPLIANCE_ASR_UNAVAILABLE_FALLBACK_ENABLED": "false",
+        "COMPLIANCE_PYANNOTE_ENABLED": "false"
+      },
+      "required_paths": [
+        "models/ffmpeg-7.0.2-amd64-static/ffmpeg",
+        "models/ffmpeg-7.0.2-amd64-static/ffprobe"
+      ]
+    },
+    "video-adapter": {
+      "port": 8219,
+      "venv": ".venv",
+      "module": "ops.qwen35_video_adapter:app",
+      "health": "/health",
+      "role": "dependency",
+      "host": "127.0.0.1",
+      "env": {
+        "QWEN35_VIDEO_MAX_TOKENS": "1536",
+        "QWEN35_VIDEO_TIMEOUT_SECONDS": "180",
+        "QWEN35_VIDEO_MAX_FRAMES": "4",
+        "QWEN35_VIDEO_MODEL": "Qwen/Qwen3.5-9B",
+        "QWEN35_VIDEO_VLLM_URL": "http://127.0.0.1:8200/openai/v1/chat/completions"
+      }
+    },
+    "video": {
+      "port": 19003,
+      "venv": ".venv",
+      "module": "video.server:app",
+      "health": "/api/v1/health",
+      "role": "application",
+      "host": "0.0.0.0",
+      "env": {
+        "VIDEO_PICTURE_API_TIMEOUT_SECONDS": "30",
+        "VIDEO_FRAME_STRIDE": "1",
+        "VIDEO_CLIP_MODERATION_MAX_WORKERS": "2",
+        "VIDEO_ENABLE_AUDIO_SIDECAR": "true",
+        "COMPLIANCE_TEXT_API_BASE_URL": "http://127.0.0.1:19002",
+        "VIDEO_ANALYSIS_CHANGE_THRESHOLD": "0.12",
+        "COMPLIANCE_QWEN_ASR_ENABLED": "true",
+        "VIDEO_MAX_WORKERS": "2",
+        "VIDEO_STORAGE_BASE_PATH": "${RUNTIME_ROOT}/temp/video_storage",
+        "VIDEO_ADAPTIVE_FRAME_SAMPLING_ENABLED": "true",
+        "VIDEO_CLIP_MODERATION_ENABLED": "true",
+        "VIDEO_TRACK_GAP_TOLERANCE_MS": "1000",
+        "COMPLIANCE_ASR_REQUIRED": "true",
+        "VIDEO_EXTRACT_NATIVE_AUDIO": "true",
+        "VIDEO_PICTURE_API_TASK_TIMEOUT_SECONDS": "1800",
+        "VIDEO_SAM3_VIDEO_TRACKER_CONTEXT_MS": "3000",
+        "VIDEO_SAM3_VIDEO_TRACKING_ENABLED": "true",
+        "COMPLIANCE_FFPROBE_BIN": "${RUNTIME_ROOT}/models/ffmpeg-7.0.2-amd64-static/ffprobe",
+        "VIDEO_CLIP_MODERATION_MAX_FRAMES": "4",
+        "VIDEO_SAM3_VIDEO_TRACKER_FAIL_ON_ERROR": "false",
+        "VIDEO_TRACK_IOU_THRESHOLD": "0.35",
+        "VIDEO_SAM3_VIDEO_TRACKER_OFFLOAD_STATE_TO_CPU": "false",
+        "VIDEO_MAX_FRAMES": "0",
+        "VIDEO_SCENE_CHANGE_THRESHOLD": "0.18",
+        "VIDEO_SERVER_HOST": "0.0.0.0",
+        "VIDEO_SAM3_VIDEO_TRACKER_MAX_FRAMES_PER_REQUEST": "64",
+        "VIDEO_PICTURE_API_POLL_INTERVAL_SECONDS": "1.0",
+        "VIDEO_FFPROBE_BIN": "${RUNTIME_ROOT}/models/ffmpeg-7.0.2-amd64-static/ffprobe",
+        "VIDEO_CLIP_MODERATION_ENDPOINT": "/video/action-recognition",
+        "VIDEO_CLIP_WINDOW_MS": "5000",
+        "VIDEO_WORK_DIR": "${RUNTIME_ROOT}/temp/video_output",
+        "VIDEO_ANALYSIS_SAMPLE_FPS": "1.0",
+        "VIDEO_SCENE_MIN_DURATION_MS": "1000",
+        "COMPLIANCE_QWEN_ASR_ENDPOINT": "http://127.0.0.1:19011/transcribe",
+        "VIDEO_SAM3_VIDEO_TRACKER_BASE_URL": "http://127.0.0.1:8218",
+        "VIDEO_ANALYSIS_MAX_GAP_MS": "1000",
+        "COMPLIANCE_FFMPEG_BIN": "${RUNTIME_ROOT}/models/ffmpeg-7.0.2-amd64-static/ffmpeg",
+        "VIDEO_SAM3_VIDEO_TRACKER_OFFLOAD_VIDEO_TO_CPU": "true",
+        "VIDEO_SAM3_VIDEO_TRACKER_TIMEOUT_SECONDS": "300",
+        "COMPLIANCE_FASTER_WHISPER_ENABLED": "false",
+        "VIDEO_PICTURE_API_BASE_URL": "http://127.0.0.1:19012",
+        "VIDEO_SAM3_VIDEO_TRACKER_ENDPOINT": "/v1/sam3/video-track",
+        "VIDEO_CLIP_MODERATION_TIMEOUT_SECONDS": "120",
+        "VIDEO_SAM3_VIDEO_TRACKER_RETURN_MASKS": "true",
+        "VIDEO_CLIP_MODERATION_CONFIDENCE_THRESHOLD": "0.55",
+        "VIDEO_FFMPEG_BIN": "${RUNTIME_ROOT}/models/ffmpeg-7.0.2-amd64-static/ffmpeg",
+        "COMPLIANCE_ASR_UNAVAILABLE_FALLBACK_ENABLED": "false",
+        "VIDEO_SCENE_DETECTION_ENABLED": "true",
+        "COMPLIANCE_ENABLE_HARD_CASE_ADJUDICATION": "false",
+        "VIDEO_CLIP_MODERATION_BASE_URL": "http://127.0.0.1:8219",
+        "VIDEO_SERVER_PORT": "19003",
+        "COMPLIANCE_OPA_ENABLED": "false",
+        "VIDEO_SAMPLE_FPS": "4.0",
+        "VIDEO_CLIP_WINDOW_OVERLAP_MS": "1000"
+      },
+      "required_paths": [
+        "models/ffmpeg-7.0.2-amd64-static/ffmpeg",
+        "models/ffmpeg-7.0.2-amd64-static/ffprobe"
+      ]
+    }
+  }
+}

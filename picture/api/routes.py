@@ -40,6 +40,7 @@ from picture.api.schemas import (
     ManualRedactionResponse,
 )
 from picture.application.services import build_redaction_operations, run_redaction
+from picture.application.result_projection import count_public_redaction_operations, project_picture_result
 from picture.application.use_cases import create_orchestrator
 from common.task_store import IdentityConflict, QueueFull
 from picture.api.task_runtime import PictureTaskRepository, enqueue
@@ -171,7 +172,9 @@ def _create_job_response(job: PictureJob) -> CreateJobResponse:
     )
 
 
-def _result_consistency(job: PictureJob) -> dict[str, Any]:
+def _result_consistency(job: PictureJob, *, redaction_count: int | None = None) -> dict[str, Any]:
+    if redaction_count is None:
+        redaction_count = count_public_redaction_operations(job.findings, job.redaction_operations)
     artifact_keys = [
         key
         for key, value in {
@@ -187,7 +190,7 @@ def _result_consistency(job: PictureJob) -> dict[str, Any]:
     return {
         "modality": "image",
         "evidence_record_count": len(job.findings),
-        "redaction_operation_count": len(job.redaction_operations),
+        "redaction_operation_count": redaction_count,
         "review_required": bool(job.policy_result and job.policy_result.review_required),
         "review_task_count": 1 if job.policy_result and job.policy_result.review_required else 0,
         "artifact_keys": artifact_keys,
@@ -353,6 +356,7 @@ def get_job_result(job_id: str) -> JobResultResponse:
     if job.status == JobStatus.FAILED:
         raise HTTPException(status_code=500, detail=job.error or "Job failed")
 
+    redaction_count = count_public_redaction_operations(job.findings, job.redaction_operations)
     decision = job.policy_result.decision.value if job.policy_result else "unknown"
     reason_codes = job.policy_result.reason_codes if job.policy_result else []
 
@@ -377,12 +381,12 @@ def get_job_result(job_id: str) -> JobResultResponse:
         ),
         stats=JobResultStats(
             total_findings=len(job.findings),
-            total_redactions=len(job.redaction_operations),
+            total_redactions=redaction_count,
             latency_ms=job.step_latencies,
             provider_versions=job.provider_versions,
         ),
         effective_request=job.effective_request or _effective_request(job),
-        result_consistency=_result_consistency(job),
+        result_consistency=_result_consistency(job, redaction_count=redaction_count),
         warnings=job.warnings,
         error_info=job.error_info,
     )
@@ -428,7 +432,8 @@ def get_job_findings(job_id: str) -> FindingsListResponse:
         raise HTTPException(status_code=404, detail=f"Job '{job_id}' not found")
 
     findings_response = []
-    for f in job.findings:
+    projection = project_picture_result(job.findings, job.redaction_operations)
+    for f in projection.findings:
         # 中文说明：领域层中的 RegionMask 会在这里显式展开成适合 JSON 输出的字典结构。
         region_dict = None
         metadata = dict(f.metadata or {})
@@ -559,6 +564,7 @@ def get_job_report(job_id: str) -> dict[str, Any]:
     if job.status == JobStatus.FAILED:
         raise HTTPException(status_code=500, detail=job.error or "Job failed")
 
+    projection = project_picture_result(job.findings, job.redaction_operations)
     return {
         "job_id": job.job_id,
         "contract_version": _RESULT_CONTRACT_VERSION,
@@ -573,14 +579,14 @@ def get_job_report(job_id: str) -> dict[str, Any]:
         "profile": job.profile,
         "options": job.options,
         "effective_request": job.effective_request or _effective_request(job),
-        "result_consistency": _result_consistency(job),
+        "result_consistency": _result_consistency(job, redaction_count=len(projection.redaction_operations)),
         "warnings": job.warnings,
         "precheck": job.precheck,
         "step_audits": job.step_audits,
-        "findings": [finding.model_dump(mode="json") for finding in job.findings],
+        "findings": [finding.model_dump(mode="json") for finding in projection.findings],
         "moderation": job.moderation_result.model_dump(mode="json") if job.moderation_result else None,
         "redaction_operations": [
-            operation.model_dump(mode="json") for operation in job.redaction_operations
+            operation.model_dump(mode="json") for operation in projection.redaction_operations
         ],
         "policy_snapshot": job.policy_result.model_dump(mode="json") if job.policy_result else {},
         "artifacts": {
