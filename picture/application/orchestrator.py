@@ -605,6 +605,9 @@ class PictureComplianceOrchestrator:
 
         语义初判在并发负载下会把工牌判为 present=false（实测）；工牌文字特征是强证据，
         聚焦复查（单类别提示）实测可稳定召回。"""
+        # Keyword hints must not re-enable a disabled visual-object branch.
+        if not self._should_run_visual_sensitive_objects(job):
+            return []
         targets = self._selected_list(job, "visual_sensitive_object_types") or self._default_visual_sensitive_object_types(job)
         if "badge" not in targets:
             return []
