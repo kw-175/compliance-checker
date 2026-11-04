@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-ACTION="${1:-plan}"
+ACTION="${1:-start}"
 if [[ $# -gt 0 ]]; then shift; fi
 if [[ "$ACTION" == "help" || "$ACTION" == "--help" || "$ACTION" == "-h" ]]; then
   exec "${STACK_PYTHON:-python3}" "$SCRIPT_DIR/compliance_stack.py" --help

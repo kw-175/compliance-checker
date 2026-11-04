@@ -1,105 +1,89 @@
-# KW 合规服务启动入口
+# KW 合规系统全套启停
 
-所有旧启动脚本现在只是统一控制器的兼容入口。没有参数时只显示 `plan`，不会隐式启动。
-
-## 代码目录与运行资源目录
-
-- `RUNTIME_ROOT`（兼容 `PROJECT`）：虚拟环境、`.env`、模型、历史产物及任务数据库所在目录，KW默认主项目 `/data/kw/compliance-checker`。
-- `CODE_ROOT`：实际加载的业务源码；默认是脚本所在项目。控制器使用 uvicorn `--app-dir` 选择源码，并保持 cwd 在 RUNTIME_ROOT，使原 `.env` 继续可用。
-- OCR、视觉安全及启动脚本修正已合并到 `main`。主项目切到 `main` 后，默认直接加载主项目源码；隔离工作区保留作追溯，不再是必需的启动来源。
-
-KW主项目启动命令如下。若当前shell曾设置旧隔离目录，请先覆盖 `CODE_ROOT`：
+从 kw 账户执行。无需先设置 CODE_ROOT、RUNTIME_ROOT，也无需附加复用/依赖开关。
 
 ```bash
 cd /data/kw/compliance-checker
-export CODE_ROOT=/data/kw/compliance-checker
-bash scripts/start_compliance_stack.sh plan
-bash scripts/start_compliance_stack.sh check
+
+# 无参数即启动全套；已有且通过核验、就绪的本项目实例会复用
+bash scripts/start_compliance_stack.sh
+# 等价显式写法
 bash scripts/start_compliance_stack.sh start
+
+# 停止全套合规API和模型依赖
+bash scripts/start_compliance_stack.sh stop
+
+# 停止全套，再按依赖顺序重新启动；更新源码/配置后用这个命令
+bash scripts/start_compliance_stack.sh restart
+
+# 只读查看状态、日志位置或完整重启计划
+bash scripts/start_compliance_stack.sh status
+bash scripts/start_compliance_stack.sh logs
+bash scripts/start_compliance_stack.sh plan --operation restart
 ```
 
-`check` 只检查本地路径、配置和所选源码特征，不连接服务、不导入模型、不启动进程。
-`plan` 显示拟用路径、服务、端口、GPU和非敏感环境配置，不写状态。
-**只有最后的 `start` 才实际启动服务。**代码合并、进程部署、检测/脱敏验收是不同状态；以对应部署报告为准。
+**本次脚本更新本身不等于执行重启。** start不偷偷重启已有进程；已管理实例源码/配置发生变化时会要求使用restart，避免把磁盘代码更新说成运行代码更新。
 
-如保留了旧启动器管理的OCR、ASR、Guard等就绪模型实例，显式复用它们：
+## 全套范围
 
-```bash
-bash scripts/start_compliance_stack.sh start --reuse-existing
-# 此后重启本控制器拥有的四个业务API，保留模型实例
-bash scripts/start_compliance_stack.sh restart --reuse-existing
-```
+| 组件 | 端口/通道 | 运行位置 |
+| --- | --- | --- |
+| PII隐私识别 | 5002 | CPU |
+| Qwen3Guard模型 / 适配器 | 8212 / 8215 | 模型物理GPU3 / 适配器CPU |
+| 文本合规API | 19002 | CPU |
+| PaddleOCR-VL模型 / 流水线API | 8216 / 8217 | 物理GPU3 |
+| SAM3 | 8218 | **物理GPU2** |
+| OCR细框worker | 项目tmp目录的Unix socket | CPU，2线程、nice=10 |
+| 图片合规API | 19012 | 物理GPU3 |
+| ASR | 19011 | 物理GPU3 |
+| 音频合规API | 19001 | CPU |
+| 视频Qwen适配器 | 8219 | CPU，转发到外部Qwen |
+| 视频合规API | 19003 | CPU |
 
-`--reuse-existing` 不会接管或停止外部模型进程。Qwen3.5由外部提供；未启动时不能进行依赖它的业务验收，不能据网关health或图片readiness声称推理可用。
+共13个组件。8219只是本项目适配器，不是8200外部Qwen服务。
 
-## 启动范围
+**始终排除、不启停：8200 Qwen、23000前端、8081平台后端、8300清洗服务。** 不因为某个进程属于kw账户，就停止同账户的其他项目。
 
-| 入口/参数 | 范围 |
-| --- | --- |
-| `start_compliance_stack.sh start` | 文本、音频、图片、视频及受管理依赖 |
-| `start_picture_local_stack.sh start` | 图片、文字API、OCR、SAM3、CPU细框worker及对应依赖 |
-| `start_text_8200_stack.sh start` | PII、Guard、文本API；8200只复用 |
-| `start_text_local_stack.sh start` | 同上；不再尝试启动另一套Qwen |
-| `start_audio_local_stack.sh start` | 文本依赖、ASR、音频API |
-| `start_video_compliance_stack.sh start` | 完整多模态栈，含8219视频适配器 |
-| `start_sam3_api.sh start` | SAM3 |
-| `start_paddleocr_vl_serving.sh start` | OCR vLLM和PaddleX两层服务 |
-| `start_ocr_finebox.sh start` | 独立CPU细框worker |
+## 已有实例与安全停止
 
-配置统一在 `scripts/compliance_stack_config.json`。脚本不安装依赖、不下载模型。
-原端口保留：5002、8212、8215、8216、8217、8218、8219、19011、19001、19002、19012、19003。
+- 本控制器创建的实例以UID、PID启动ticks、独立session/group和唯一实例标记验证。
+- 旧启动器的实例自动核验：端点PID、kw账户、项目cwd、虚拟环境解释器、精确模型/模块/配置参数、GPU映射及子进程关系。核验通过才复用或停止。
+- vLLM子进程可能重写进程标题，使/proc/environ不再显示实例标记；此时使用可信根进程的已验证PID树停止，而不按整个进程组停止。就绪后保存子进程身份，用于识别后续孤儿worker；无法核验的残留明确拒绝，不假装它已退出。
+- 旧实例只记录核验证据，**不冒充新控制器创建的独立进程组**。完整stop/restart可按精确pidfd停止其已验证的PID树。
+- 旧OCR组件曾共享PGID，禁止按该组停止；不使用全局pkill、按用户清空进程或tmux全局清理。
+- 归属不明、其他用户、错误模块/目录、保护服务或有歧义的端口占用：在本次生命周期操作前拒绝，不自动清理。
+- 停机前读取原任务数据库；有queued/running任务时拒绝stop/restart，待任务结束再执行，不强行清空队列。
+- 完整停机先关闭四个业务API，再按反向依赖顺序停止模型；切换期间请勿提交新任务（脚本不会关闭受保护前端）。
+- 先正常SIGTERM；超时才对仍满足原身份校验的目标升级SIGKILL。旧实例通过Linux pidfd发送信号，避免PID复用误杀。Python缺少封装时，用标准库ctypes及本机syscall头文件调用同一内核接口；不安装依赖，不退化成不安全的按PID发送。停止前先对启动器自身做无信号投递的能力检查，失败则不停止任何服务。记录中已退出的PID不会成为停止替代进程的依据。
+- Unix socket仅在记录证明属于已核验的旧实例/本控制器实例、inode未更换且确认无活跃服务时清理；未知socket或普通文件不删除。
 
-## GPU、模型与速度配置
+完整冷启动会重新加载OCR、ASR、Guard、PII、SAM3、细框权重，比复用耗时更长。失败会给出组件和日志位置；不会把其他服务一并清理或宣称完整成功。
 
-- SAM3：**物理 GPU2**；其余GPU组件（Guard、ASR、OCR、图片进程）：**物理 GPU3**。
-- PII、CPU细框worker、编排API等不额外占用CUDA设备。
-- 细框worker：PP-OCRv5 mobile recognition，CPU、2线程、nice=10。配置保留了服务器现有本地权重位置；若移动权重，显式覆盖 `OCR_FINEBOX_MODEL_DIR`，并保留同目录上层的原始tar校验包。缺失时失败，不自动下载。
-- 保留现用 ASR 0.12、Guard 0.08显存预算，384视觉token上限、768 OCR token上限、共享Qwen并发1、SAM图像特征缓存、视频4fps/分析1fps/并发2/clip最多4帧等已有设置。
-- COMPLIANCE_TASK_DB和COMPLIANCE_RESOURCE_DIR指向运行目录原有任务数据库/共享许可目录，避免选择隔离源码后意外建立第二套共享预算或丢失历史记录。
-- 配置中已有环境项可由显式同名环境变量覆盖。端口/host/服务清单由JSON配置统一管理；主GPU映射受校验约束。
+## 外部Qwen与验收边界
 
-## 外部共享服务与真实可用性
+默认只检查8200网关health：不可达时警告，但不阻止本项目自身组件启动；不会尝试启动或修复外部Qwen。网关health成功也不证明Qwen3.5下游推理可用。
 
-**永远不管理/启停：8200 Qwen、23000前端、8081平台后端、8300清洗服务。**受管理配置不能把这些端口冒充自己的服务。
-
-启动前只读检查Qwen gateway健康；它不代表下游推理可用。需要时由用户显式选择一个8-token推理探测：
+确需让启动前验证Qwen推理时，可显式选择：
 
 ```bash
 bash scripts/start_compliance_stack.sh start --probe-qwen
 ```
 
-若接口需要认证，事先在当前环境提供 `QWEN35_API_KEY` 或 `COMPLIANCE_LOCAL_COMPLIANCE_API_KEY`，不要把凭据写进命令参数、提交或日志。脚本不会输出认证内容。
+该选项会发送一次8-token探测，失败则在生命周期操作前停止。认证从环境读取，不输出凭据。不选它就不会发起Qwen推理探测。
 
-PII现有服务没有 `/health`；通过OpenAPI中存在 `/analyze` 检查接口能力，不代表模型推理验收。SAM3由启动器对自己新建的进程执行warmup，并要求 `/ready` 与 `/v1/sam3/box-detect` 能力存在。细框用UDS `/ready`，ASR用 `/ready`；四个合规API健康为 `/api/v1/health`。图片另查 `/api/v1/readiness`。这些检查不是枪图定位或脱敏正确性的实际验收。
+SAM3启动执行自身warmup，并要求/ready和/v1/sam3/box-detect能力；ASR用/ready，细框用UDS /ready。PII没有/health，检查OpenAPI中/analyze存在。四个合规API使用/api/v1/health，图片另查/api/v1/readiness。
 
-## 现有进程与安全切换
+**进程、端点、文件就绪不是检测正确或脱敏正确的验收。** Qwen未启动时不能声称完整合规业务可用；实际图片定位、OCR命中选择及脱敏产物需另行验证。
 
-- 已被本控制器启动且源码/配置未变的服务，重复 `start` 会复用。
-- **旧脚本、其他用户或其他启动器的进程不会被自动接管、停止或按端口杀掉。**默认检测到占用，在启动/停止任何本次服务前失败，需先安排旧实例的明确切换。不能对现有旧实例直接声称一条restart命令就能安全完成迁移。
-- `--reuse-existing` 是显式允许复用就绪的既有端点；不会写入所有权或随后停止它们，并明确提示其实际源码版本未核验。SAM3缺少box-detect时仍拒绝复用。此选项不证明所有新代码生效。
-- 不使用pkill或tmux全局清理。停止必须验证UID、PID启动时刻、唯一实例标记及独立进程组成员。
-- 日志按时间新增；不清空历史检测产物、数据库、缓存或旧PID文件。只清理本控制器记录且已退出、inode/UID相符的Unix socket，不删除不明socket或普通文件。
-- 新建组件启动失败只清理自己刚建的进程组，前面成功的组件保留，可通过status/logs诊断。整体启动前会检查未管理端口冲突，避免盲目部分启动。
-- 状态目录默认 `RUNTIME_ROOT/tmp/compliance-stack-v2`；并发生命周期操作由文件锁串行。
+## 默认目录与资源预算
 
-## 常用命令
+- 源码和运行资源默认均为脚本所在项目。保留原.venv/.venvs、模型、.env、历史产物、数据库及共享许可目录，不复制模型、不安装依赖、不下载权重。
+- COMPLIANCE_TASK_DB / COMPLIANCE_RESOURCE_DIR固定指向原运行目录；保持共享Qwen并发1。
+- 保留SAM3图像缓存/BF16配置，Guard显存0.08、现有max-num-seqs=8，ASR显存0.12及其token/batch上限、图片384视觉token/768 OCR token、视频采样及并发预算。
+- 细框使用既有PP-OCRv5 mobile本地权重与校验包，CPU2线程；模型路径在JSON中保留现址。
+- 配置统一为scripts/compliance_stack_config.json。高级场景仍可覆盖CODE_ROOT/RUNTIME_ROOT/PROJECT，但普通主目录启动不需要export。
+- 生命周期状态和日志位于tmp/compliance-stack-v2，操作由文件锁串行；状态文件不是单独的停止授权。
 
-先设置上面的CODE_ROOT；下列命令均从主项目执行：
+旧--reuse-existing参数保留兼容但不再必需，也不能绕过归属核验。整套入口的stop/restart默认已包含依赖，--with-dependencies仅兼容旧命令。
 
-```bash
-# 只读状态与日志位置；status不会触发模型warmup或业务检测
-bash scripts/start_compliance_stack.sh status
-bash scripts/start_compliance_stack.sh logs --service picture
-
-# 默认停止/重启本控制器拥有的业务API，保留模型等依赖
-bash scripts/start_compliance_stack.sh stop
-bash scripts/start_compliance_stack.sh restart
-
-# 明确包含本控制器拥有的模型依赖；仍绝不处理外部/未管理进程
-bash scripts/start_compliance_stack.sh stop --with-dependencies
-bash scripts/start_compliance_stack.sh restart --with-dependencies
-```
-
-单独的SAM3/OCR/细框入口，其 `stop` 已明确针对该组件，故会停止该入口拥有的对应依赖，无需另加flag。`--timeout` 是单组件就绪等待上限，默认900秒。
-
-旧的 `SESSION`、`ATTACH`、`STOP_DEPENDENCIES` 等tmux编排变量不再控制新流程；使用 `--profile`、`logs`、`--with-dependencies`。原脚本名保留，不保留其危险的端口清理行为。
+旧start_video_compliance_stack.sh也指向全套入口。其他文本/图片/音频/单模型包装脚本保留各自profile；要操作全系统请统一使用start_compliance_stack.sh，避免混用局部停止方式。局部API profile的默认stop仍保留共享模型，显式--with-dependencies才扩大其停止范围。

@@ -14,6 +14,22 @@ SPEC=importlib.util.spec_from_file_location('kw_stack',ROOT/'scripts/compliance_
 stack=importlib.util.module_from_spec(SPEC);SPEC.loader.exec_module(stack)
 
 
+@pytest.fixture(autouse=True)
+def no_production_process_inventory(monkeypatch):
+    monkeypatch.setattr(stack.legacy, 'listener_view', lambda ports: {'tcp': {}, 'unix': {}, 'protected': set()})
+    monkeypatch.setattr(stack.legacy, 'process_table', lambda: {})
+
+
+def verified_existing(monkeypatch, spec):
+    saved = {'kind': 'verified-project', 'identity_key': stack.legacy.identity_key(spec),
+             'root': {'pid': 123, 'uid': os.getuid(), 'start_ticks': '1'},
+             'members': [], 'source_root': str(ROOT)}
+    view = {'tcp': {spec['port']: {123}}, 'unix': {}, 'protected': set()}
+    monkeypatch.setattr(stack.legacy, 'listener_view', lambda ports: view)
+    monkeypatch.setattr(stack.legacy, 'snapshot', lambda *a: saved)
+    return saved
+
+
 @pytest.fixture
 def config(tmp_path):
     return stack.load_config(ROOT/'scripts/compliance_stack_config.json',tmp_path,ROOT)
@@ -50,6 +66,8 @@ def test_current_sampling_caps_and_asr_budget_are_preserved(config,tmp_path):
     assert v['VIDEO_CLIP_MODERATION_MAX_FRAMES']=='4'
     assert config['services']['asr']['env']['QWEN3ASR_GPU_MEMORY_UTILIZATION']=='0.12'
     assert config['services']['asr']['env']['QWEN3ASR_MAX_NEW_TOKENS']=='2048'
+    guard=stack.specification('guard-vllm',config,tmp_path,ROOT)['command']
+    assert guard[guard.index('--max-num-seqs')+1]=='8'
 
 
 @pytest.mark.parametrize('port',[8200,23000,8081,8300,0,65536])
@@ -105,26 +123,30 @@ def test_occupied_port_fails_before_spawn(config,tmp_path,monkeypatch):
     monkeypatch.setattr(stack,'endpoint_busy',lambda i:True)
     monkeypatch.setattr(stack,'source_revision',lambda p:'test')
     monkeypatch.setattr(stack.subprocess,'Popen',lambda *a,**kw:pytest.fail('port conflict spawned child'))
+    monkeypatch.setattr(stack.legacy,'listener_view',lambda ports: {'tcp': {spec['port']: set()}, 'unix': {}, 'protected': set()})
     with pytest.raises(stack.StackError,match='unmanaged endpoint'):
         stack.endpoint_preflight([spec],tmp_path,False)
-    with pytest.raises(stack.StackError,match='unowned endpoint'):
+    with pytest.raises(stack.StackError,match='unmanaged endpoint'):
         stack.start_one(spec,tmp_path,ROOT,timeout=1,reuse=False)
 
 
-def test_explicit_reuse_does_not_adopt_or_record_existing_process(config,tmp_path,monkeypatch):
+def test_verified_reuse_records_proof_but_does_not_adopt_a_shared_process_group(config,tmp_path,monkeypatch):
     spec=stack.specification('picture',config,tmp_path,ROOT)
     monkeypatch.setattr(stack,'endpoint_busy',lambda i:True)
     monkeypatch.setattr(stack,'http_probe',lambda *a,**kw:(True,'ok'))
     monkeypatch.setattr(stack,'source_revision',lambda p:'test')
     monkeypatch.setattr(stack.subprocess,'Popen',lambda *a,**kw:pytest.fail('reuse spawned child'))
-    stack.start_one(spec,tmp_path,ROOT,timeout=1,reuse=True)
+    verified_existing(monkeypatch,spec)
+    stack.start_one(spec,tmp_path,ROOT,timeout=1)
     assert not (tmp_path/'picture.json').exists()
+    assert (tmp_path/'picture.legacy.json').exists()
 
 
 def test_old_sam3_without_box_discovery_is_not_reused(config,tmp_path,monkeypatch):
     spec=stack.specification('sam3',config,tmp_path,ROOT)
     monkeypatch.setattr(stack,'endpoint_busy',lambda i:True)
     monkeypatch.setattr(stack,'http_probe',lambda i,path=None,**kw:(path!='/openapi.json','synthetic'))
+    verified_existing(monkeypatch,spec)
     with pytest.raises(stack.StackError,match='lacks box-detect'):
         stack.start_one(spec,tmp_path,ROOT,timeout=1,reuse=True)
 
@@ -170,7 +192,7 @@ def test_shell_entrypoints_share_one_lifecycle_and_are_syntax_valid(script,profi
     text=path.read_text()
     assert 'compliance_stack.py' in text and '--profile '+profile in text
     assert 'pkill' not in text and 'tmux kill' not in text
-    assert '${1:-plan}' in text
+    assert ('${1:-start}' if profile in ('all','video') else '${1:-plan}') in text
 
 
 def test_native_lifecycle_owns_only_its_temporary_cpu_child(tmp_path,monkeypatch):
@@ -235,13 +257,14 @@ def test_sam3_startup_warms_model_but_status_does_not(config,tmp_path,monkeypatc
     stack.wait_ready(item,{'log':'synthetic'},1.)
     assert calls==[('/warmup','POST'),('/ready','GET'),('/openapi.json','GET')]
     calls.clear()
+    monkeypatch.setattr(stack,'inspect_targets',lambda specs,d: {'sam3': {'mode': 'managed', 'record': {}}})
     stack.main(['status','--profile','sam3','--runtime-root',str(tmp_path),'--code-root',str(ROOT)])
     assert calls==[(None,'GET')]
 
 
 def test_stop_keeps_dependencies_unless_explicitly_selected(config,tmp_path,monkeypatch):
     calls=[]
-    monkeypatch.setattr(stack,'stop_one',lambda i,d:calls.append(i['name']))
+    monkeypatch.setattr(stack,'stop_one',lambda i,d,*a:calls.append(i['name']))
     stack.main(['stop','--profile','picture','--runtime-root',str(tmp_path)])
     assert set(calls)=={'picture','text'}
     calls.clear()

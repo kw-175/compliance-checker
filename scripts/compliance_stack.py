@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import re
 import signal
+import sqlite3
 import stat
 import socket
 import subprocess
@@ -23,6 +24,9 @@ import uuid
 
 PROTECTED_PORTS = {8200, 23000, 8081, 8300}
 ACTIONS = ('plan', 'check', 'status', 'start', 'stop', 'restart', 'logs')
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import compliance_legacy as legacy
+
 
 
 class StackError(RuntimeError):
@@ -78,7 +82,7 @@ def specification(name, config, runtime, code):
     elif item['kind'] == 'guard':
         command = [str(binary/'vllm'),'serve',str(runtime/'models/Qwen/Qwen3Guard-Gen-0.6B'),
             '--served-model-name','Qwen3Guard-Gen-0.6B','--host',item['host'],'--port',str(item['port']),
-            '--dtype','auto','--max-model-len','1536','--max-num-seqs','1',
+            '--dtype','auto','--max-model-len','1536','--max-num-seqs',env.get('QWEN3GUARD_MAX_NUM_SEQS','8'),
             '--gpu-memory-utilization',env.get('QWEN3GUARD_GPU_MEMORY_UTILIZATION','0.08'),'--trust-remote-code']
     elif item['kind'] == 'ocr-vllm':
         command = [str(binary/'paddleocr'),'genai_server','--model_name','PaddleOCR-VL-1.5-0.9B',
@@ -283,29 +287,142 @@ def clean_owned_socket(item,record):
         Path(item['socket']).unlink()  # Proven inactive IPC socket only, never data/history.
 
 
-def endpoint_preflight(specs,directory,reuse):
+def legacy_state_path(directory, item):
+    return directory / (item['name'] + '.legacy.json')
+
+
+def inspect_targets(specs, directory):
+    """Read-only inventory of the entire selected scope, before any signals."""
+    view = legacy.listener_view(PROTECTED_PORTS)
+    table = None
+    result = {}
     for item in specs:
-        record=read_record(directory/(item['name']+'.json'))
-        if owned(record):continue
-        # A recorded stale socket may only be removed by a subsequent owned lifecycle operation.
-        known_stale=owned_stale_socket(item,record)
-        if endpoint_busy(item) and not reuse and not known_stale:
-            raise StackError(item['name']+': unmanaged endpoint occupied; no service has been started/stopped. Schedule a cutover or explicitly --reuse-existing.')
+        name = item['name']
+        record = read_record(directory / (name + '.json'))
+        members = group_members(record) if record else []
+        if record and (owned(record) or safe_group(record)):
+            if {row['pid'] for row in members} & view['protected']:
+                raise StackError(name + ': managed group overlaps a protected service')
+            if owned(record) and not safe_group(record):
+                # vLLM setproctitle can erase child /proc/environ. A trusted
+                # root still proves ancestry, but never authorizes killpg.
+                if table is None:
+                    table = legacy.process_table()
+                saved = legacy.snapshot_root(item, record['pid'], view, table)
+                saved['launched_by_controller'] = True
+                result[name] = {'mode': 'managed-tree', 'record': saved}
+            else:
+                result[name] = {'mode': 'managed' if owned(record) else 'managed-orphans', 'record': record}
+            continue
+        stored = read_record(legacy_state_path(directory, item))
+        if stored and stored.get('identity_key') != legacy.identity_key(item):
+            stored = None  # A different component/config is never authority.
+        pids = legacy.endpoint_pids(item, view)
+        present = (item.get('socket') in view['unix'] or Path(item['socket']).exists()) if item.get('socket') else item.get('port') in view['tcp']
+        if pids:
+            if table is None:
+                table = legacy.process_table()
+            try:
+                saved = legacy.snapshot(item, view, table)
+            except (legacy.LegacyError, OSError) as exc:
+                raise StackError(name + ': unmanaged endpoint cannot be verified: ' + str(exc)) from exc
+            result[name] = {'mode': 'verified-project', 'record': saved}
+            continue
+        if stored:
+            live = legacy.surviving_members(stored)
+            if live:
+                if {row['pid'] for row in live} & view['protected']:
+                    raise StackError(name + ': legacy survivors overlap a protected service')
+                result[name] = {'mode': 'legacy-orphans', 'record': stored}
+                continue
+        if members:
+            raise StackError(name + ': unverified orphan process group remains; refusing to assume it exited')
+        known_stale = owned_stale_socket(item, record)
+        legacy_stale = False
+        if stored and item.get('socket') and stored.get('socket_identity'):
+            try:
+                info = Path(item['socket']).lstat()
+                legacy_stale = (stat.S_ISSOCK(info.st_mode) and info.st_uid == os.getuid()
+                    and [info.st_dev, info.st_ino, info.st_uid] == stored['socket_identity'])
+            except FileNotFoundError:
+                pass
+        if present and not known_stale and not legacy_stale:
+            raise StackError(name + ': unmanaged endpoint owner is unknown; no service has been started/stopped')
+        result[name] = {'mode': 'stale-socket' if known_stale or legacy_stale else 'absent',
+                        'record': stored if legacy_stale else record}
+    return result
 
 
-def start_one(item, directory, code, *, timeout, reuse):
+def endpoint_preflight(specs, directory, reuse=None):
+    # reuse is a backwards-compatible no-op. Unverified endpoints are NEVER reused.
+    return inspect_targets(specs, directory)
+
+
+def pending_tasks(config):
+    path = Path(config['global_env']['COMPLIANCE_TASK_DB'])
+    if not path.exists():
+        return []
+    try:
+        with sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True, timeout=5) as db:
+            return db.execute("SELECT namespace,state,count(*) FROM runtime_tasks WHERE state IN ('queued','running') GROUP BY namespace,state").fetchall()
+    except sqlite3.Error as exc:
+        raise StackError('Cannot verify an idle task queue; refusing stop/restart') from exc
+
+
+def ensure_idle(config):
+    pending = pending_tasks(config)
+    if pending:
+        raise StackError('Tasks are queued/running; wait before full stop/restart: ' + repr(pending))
+
+
+def stop_scope(specs, args):
+    full = args.with_dependencies or args.profile in ('all', 'video', 'sam3', 'ocr', 'finebox')
+    selected = [item for item in specs if full or item['role'] == 'application']
+    reverse = list(reversed(selected))
+    return [item for item in reverse if item['role'] == 'application'] + [item for item in reverse if item['role'] != 'application']
+
+
+def target_summary(target):
+    record = target.get('record') or {}
+    if target['mode'] in ('verified-project', 'legacy-orphans', 'managed-tree'):
+        return {'mode': target['mode'], 'pid': record['root']['pid'],
+                'member_pids': [row['pid'] for row in record['members']],
+                'source_root': record.get('source_root'), 'source_version_verified': False}
+    return {'mode': target['mode'], 'pid': record.get('pid')}
+
+
+def start_one(item, directory, code, *, timeout, reuse=None, target=None):
     state=directory/(item['name']+'.json');old=read_record(state)
     signature=fingerprint(item,code)
     if old and owned(old):
         if old.get('code_root')!=str(code) or old.get('launch_fingerprint')!=signature:
             raise StackError(item['name']+' code/config changed; schedule explicit restart (with dependencies when needed)')
         wait_ready(item,old,timeout);message(item['name']+': already managed and ready');return
-    if old:clean_owned_socket(item,old)
+    if old and safe_group(old):
+        raise StackError(item['name'] + ': orphan managed workers remain; use restart')
+    if target is None:
+        target = inspect_targets([item], directory)[item['name']]
+    if target['mode'] in ('managed-orphans', 'legacy-orphans'):
+        raise StackError(item['name'] + ': verified orphan workers remain; use restart')
+    if old:
+        clean_owned_socket(item, old)
+    if target['mode'] == 'stale-socket' and target.get('record', {}).get('kind') == 'verified-project':
+        legacy.clean_socket(item, target['record'])
     if endpoint_busy(item):
-        if not reuse:raise StackError(item['name']+': unowned endpoint occupied; no adoption/kill. Use status and plan a cutover (or explicit --reuse-existing).')
-        if not http_probe(item,item.get('ready'))[0]:raise StackError(item['name']+': existing endpoint is not ready')
-        if item['name']=='sam3' and not http_probe(item,'/openapi.json')[0]:raise StackError('Existing SAM3 lacks box-detect; cannot run current visual flow')
-        message(item['name']+': reused external/unmanaged endpoint; serving CODE_ROOT NOT VERIFIED; will never stop it')
+        # Recheck live ownership after the global preflight to close PID races.
+        current = inspect_targets([item], directory)[item['name']]
+        if current['mode'] != 'verified-project':
+            raise StackError(item['name'] + ': unowned endpoint could not be verified')
+        saved = current['record']
+        if item['role'] == 'application' and Path(saved['source_root']).resolve() != code:
+            raise StackError(item['name'] + ': existing application uses different source; use restart')
+        if not http_probe(item, item.get('ready'))[0]:
+            raise StackError(item['name'] + ': verified existing endpoint is not ready; use restart')
+        if item['name'] == 'sam3' and not http_probe(item, '/openapi.json')[0]:
+            raise StackError('Existing SAM3 lacks box-detect; use restart for the current visual flow')
+        write_record(legacy_state_path(directory, item), saved)
+        message(item['name'] + ': reused verified project process; legacy PID=' + str(saved['root']['pid'])
+                + '; source version UNVERIFIED; full stop/restart can safely migrate it')
         return
     logdir=directory/'logs';logdir.mkdir(exist_ok=True,mode=0o700)
     if item.get('socket'):
@@ -336,8 +453,19 @@ def start_one(item, directory, code, *, timeout, reuse):
     try:
         write_record(state,record)
         wait_ready(item,record,timeout)
+        if item.get('port') or item.get('socket'):
+            view = legacy.listener_view(PROTECTED_PORTS)
+            if legacy.endpoint_pids(item, view) != {record['pid']}:
+                raise StackError(item['name'] + ': ready endpoint does not belong to the newly launched PID')
+            saved = legacy.snapshot_root(item, record['pid'], view, legacy.process_table())
+            saved['launched_by_controller'] = True
+            write_record(legacy_state_path(directory, item), saved)
     except BaseException:
-        if owned(record) or safe_group(record):terminate(record)
+        if owned(record) or safe_group(record):
+            if group_members(record) and not safe_group(record):
+                terminate_managed(item, record)
+            else:
+                terminate(record)
         process.poll()
         raise
     if item.get('socket'):
@@ -346,14 +474,45 @@ def start_one(item, directory, code, *, timeout, reuse):
     message(item['name']+': ready (endpoint checks, not accuracy/redaction acceptance)')
 
 
-def stop_one(item, directory):
+def terminate_managed(item, record):
+    if safe_group(record):
+        terminate(record)
+        return
+    if not owned(record):
+        raise StackError(item['name'] + ': no trusted root or fully owned group for cleanup')
+    view = legacy.listener_view(PROTECTED_PORTS)
+    saved = legacy.snapshot_root(item, record['pid'], view, legacy.process_table())
+    legacy.terminate(legacy.refresh_members(saved, view['protected']), view['protected'])
+
+
+def stop_one(item, directory, target=None):
+    if target and target['mode'] in ('verified-project', 'legacy-orphans', 'managed-tree'):
+        saved = target['record']
+        if saved.get('identity_key') != legacy.identity_key(item):
+            raise StackError(item['name'] + ': component identity changed before stop')
+        view = legacy.listener_view(PROTECTED_PORTS)
+        pids = legacy.endpoint_pids(item, view)
+        if pids and pids != {saved['root']['pid']}:
+            raise StackError(item['name'] + ': endpoint identity changed since preflight; refusing stop')
+        saved = legacy.refresh_members(saved, view['protected'])
+        write_record(legacy_state_path(directory, item), saved)
+        legacy.terminate(saved, view['protected'])
+        legacy.clean_socket(item, saved)
+        saved['stopped_at'] = time.time()
+        write_record(legacy_state_path(directory, item), saved)
+        message(item['name'] + ': stopped verified project legacy PID tree (never its shared process group)')
+        return
     path=directory/(item['name']+'.json');record=read_record(path)
     if not record or not (owned(record) or safe_group(record)):
-        message(item['name']+': no matching managed process; untouched');return
+        if target and target['mode'] == 'stale-socket' and target.get('record', {}).get('kind') == 'verified-project':
+            legacy.clean_socket(item, target['record'])
+        message(item['name']+': no matching live project process; untouched');return
+    view = legacy.listener_view(PROTECTED_PORTS)
+    if {row['pid'] for row in group_members(record)} & view['protected']:
+        raise StackError(item['name'] + ': group now overlaps a protected service')
     terminate(record)
     record['stopped_at']=time.time();write_record(path,record)
     clean_owned_socket(item,record)
-    # Never unlink data, histories, unowned sockets, or legacy PID files.
     message(item['name']+': stopped owned process group')
 
 
@@ -387,8 +546,9 @@ def parser():
     p.add_argument('--config',default=str(Path(__file__).with_name('compliance_stack_config.json')))
     p.add_argument('--state-dir',default=os.environ.get('COMPLIANCE_STACK_STATE_DIR'))
     p.add_argument('--timeout',type=float,default=900.,help='per-service readiness timeout, seconds')
-    p.add_argument('--reuse-existing',action='store_true',help='explicitly reuse healthy unmanaged endpoints; never adopt/stop them')
-    p.add_argument('--with-dependencies',action='store_true',help='stop/restart also owned model/dependency groups')
+    p.add_argument('--reuse-existing',action='store_true',help='compatibility flag; verified project instances are reused automatically')
+    p.add_argument('--with-dependencies',action='store_true',help='compatibility flag; all/video stop and restart already include the whole stack')
+    p.add_argument('--operation',choices=('start','stop','restart'),help='with plan: read-only PID/ownership plan for this operation')
     p.add_argument('--probe-qwen',action='store_true',help='explicit opt-in: sends one tiny inference (not default)')
     p.add_argument('--service',help='select a service for logs')
     return p
@@ -401,18 +561,31 @@ def main(argv=None):
     directory=Path(args.state_dir or runtime/'tmp/compliance-stack-v2').resolve()
     config=load_config(args.config,runtime,code)
     specs=[specification(n,config,runtime,code) for n in config['profiles'][args.profile]]
+    if args.operation and args.action != 'plan':
+        raise StackError('--operation is only valid with plan')
     if args.action=='plan':
-        message(json.dumps({'runtime_root':str(runtime),'code_root':str(code),'state_dir':str(directory),
-          'code_revision':source_revision(code),'external_unmanaged_ports':sorted(PROTECTED_PORTS),'qwen_inference_default':'not_performed',
-          'services':[{**i,'environment':safe_environment(i['environment'])} for i in specs]},indent=2));return 0
+        plan = {'runtime_root':str(runtime),'code_root':str(code),'state_dir':str(directory),
+          'code_revision':source_revision(code),'external_unmanaged_ports':sorted(PROTECTED_PORTS),
+          'qwen_inference_default':'not_performed', 'full_stack_default':args.profile in ('all','video'),
+          'services':[{**i,'environment':safe_environment(i['environment'])} for i in specs]}
+        if args.operation:
+            selected = stop_scope(specs, args) if args.operation == 'stop' else specs
+            targets = inspect_targets(selected, directory)
+            plan['operation'] = args.operation
+            plan['stop_order'] = [item['name'] for item in stop_scope(specs, args)] if args.operation != 'start' else []
+            plan['start_order'] = [item['name'] for item in specs] if args.operation != 'stop' else []
+            plan['targets'] = {name:target_summary(t) for name,t in targets.items()}
+            plan['pending_tasks'] = pending_tasks(config) if args.operation != 'start' else []
+            plan['no_lifecycle_actions_performed'] = True
+        message(json.dumps(plan,indent=2));return 0
     if args.action=='check':
         check_files(specs,code,runtime);message('Local files/configs checked. No model imports, startup, network, or inference performed.');return 0
     if args.action=='status':
+        targets = inspect_targets(specs, directory)
         for item in specs:
-            record=read_record(directory/(item['name']+'.json'))
             ok,detail=http_probe(item)
-            ownership='managed' if owned(record) else 'unmanaged/absent'
-            message(item['name']+': '+ownership+' health='+str(ok)+' '+detail+'; inference/accuracy unverified')
+            target = targets[item['name']]
+            message(item['name']+': '+target['mode']+' health='+str(ok)+' '+detail+'; inference/accuracy unverified')
         return 0
     if args.action=='logs':
         for item in specs:
@@ -423,20 +596,35 @@ def main(argv=None):
     if args.timeout<=0:raise StackError('--timeout must be positive')
     if args.action in ('start','restart'):
         check_files(specs,code,runtime)
-        if args.profile not in ('ocr','sam3','finebox'):qwen_check(config,inference=args.probe_qwen)
+        if args.profile not in ('ocr','sam3','finebox'):
+            try:
+                qwen_check(config,inference=args.probe_qwen)
+            except StackError:
+                if args.probe_qwen:
+                    raise
+                message('WARNING: external Qwen gateway unavailable; excluded from lifecycle. Own-stack startup continues; dependent business inference is unavailable/unverified.')
     with state_lock(directory):
-        if args.action in ('start','restart'):endpoint_preflight(specs,directory,args.reuse_existing)
+        selected = stop_scope(specs, args) if args.action == 'stop' else specs
+        targets = endpoint_preflight(selected,directory)
+        needs_pidfd = any(target['mode'] in ('verified-project', 'legacy-orphans', 'managed-tree') for target in targets.values())
+        if args.action in ('start', 'restart'):
+            needs_pidfd = needs_pidfd or any(item.get('kind') in ('guard', 'ocr-vllm') or item['name'] == 'asr' for item in specs)
+        if needs_pidfd:
+            legacy.check_pidfd_support()
         if args.action in ('stop','restart'):
-            for item in reversed(specs):
-                if args.with_dependencies or args.profile in ('sam3','ocr','finebox') or item['role']=='application':stop_one(item,directory)
+            ensure_idle(config)
+            for item in stop_scope(specs, args):
+                stop_one(item,directory,targets[item['name']])
         if args.action in ('start','restart'):
-            for item in specs:start_one(item,directory,code,timeout=args.timeout,reuse=args.reuse_existing)
+            targets = endpoint_preflight(specs,directory)
+            for item in specs:
+                start_one(item,directory,code,timeout=args.timeout,target=targets[item['name']])
     return 0
 
 
 if __name__=='__main__':
     try:raise SystemExit(main())
-    except StackError as exc:
+    except (StackError, legacy.LegacyError) as exc:
         print('ERROR: '+str(exc),file=sys.stderr);raise SystemExit(1)
     except KeyboardInterrupt:
         print('Interrupted; only this launcher owns its recorded child groups. See status/logs.',file=sys.stderr);raise SystemExit(130)
