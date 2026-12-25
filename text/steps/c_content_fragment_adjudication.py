@@ -203,4 +203,4 @@ def run(
             continue
         for finding in result.findings:
             tasks.append((unit, finding))
-    return map_concurrently(_process_finding, tasks, step_name="content-frag")
+    return map_concurrently(_process_finding, tasks, step_name="content-frag", max_workers=settings.llm_max_concurrency)

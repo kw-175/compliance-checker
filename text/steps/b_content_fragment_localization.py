@@ -242,7 +242,7 @@ def run(
             for unit in ingest_units
             for window in windows_by_doc.get(unit.doc_id, [])
         ]
-        localized_payloads = dict(map_concurrently(_localize, localize_tasks, step_name="content-localize"))
+        localized_payloads = dict(map_concurrently(_localize, localize_tasks, step_name="content-localize", max_workers=settings.llm_max_concurrency))
     else:
         localized_payloads = {}
 

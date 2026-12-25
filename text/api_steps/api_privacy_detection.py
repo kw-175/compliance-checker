@@ -445,16 +445,6 @@ def _fallback_result(unit: IngestUnit, settings: Settings, error: str) -> Privac
     )
 
 
-def _privacy_request_payload(unit: IngestUnit, settings: Settings) -> dict[str, Any]:
-    # Keep the privacy detector focused on the raw text itself. System identifiers
-    # such as run_id/doc_id and transport metadata can bias the model and produce
-    # spans that point into surrounding JSON instead of the actual text body.
-    return {
-        "language": unit.language,
-        "text": unit.text[: settings.api_compliance_max_chars],
-    }
-
-
 def _request_payload(
     unit: IngestUnit,
     settings: Settings,
@@ -552,15 +542,17 @@ def run(
     ingest_units: list[IngestUnit],
     settings: Settings | None = None,
     document_contexts: list[DocumentContextRecord] | None = None,
+    *,
+    local_results: list[PrivacyDetectionResult] | None = None,
 ) -> list[PrivacyDetectionResult]:
     settings = settings or get_settings()
     provider = resolve_provider_config(settings)
     context_by_doc = {item.doc_id: item for item in (document_contexts or [])}
     local_results_by_doc: dict[str, PrivacyDetectionResult] = {}
     if provider.mode == "local_model":
-        local_results_by_doc = {
-            item.doc_id: item for item in local_privacy_detection.run(ingest_units, settings)
-        }
+        if local_results is None:
+            local_results = local_privacy_detection.run(ingest_units, settings)
+        local_results_by_doc = {item.doc_id: item for item in local_results}
     results: list[PrivacyDetectionResult] = []
 
     for unit in ingest_units:

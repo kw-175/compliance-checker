@@ -187,7 +187,7 @@ def _chunked_segments(model: Any, request: TranscribeRequest) -> list[dict[str, 
     chunks = _split_audio(request.audio_path, SEGMENT_SECONDS)
     results = model.transcribe(audio=[(chunk, SAMPLE_RATE) for chunk, _, _ in chunks])
     segments = []
-    for (_, start_time, end_time), result in zip(chunks, results or []):
+    for (_, start_time, end_time), result in zip(chunks, results or [], strict=True):
         text = str(getattr(result, "text", "") or "").strip()
         if not text:
             continue

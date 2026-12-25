@@ -245,4 +245,4 @@ def run(
             record.metadata["degrade_reason"] = str(exc)
             return [record]
 
-    return map_concurrently(_process_unit, ingest_units, step_name="content-doc")
+    return map_concurrently(_process_unit, ingest_units, step_name="content-doc", max_workers=settings.llm_max_concurrency)

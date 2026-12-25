@@ -54,7 +54,7 @@
 
 `picture/` 已经是一个完整的单帧合规引擎，具备：
 
-- route 机制：`document / natural / mixed`
+- 图片统一检测返回 `unified`，视频和分段沿用该值。兼容历史 `document / natural / mixed` 路由。
 - OCR 与 layout
 - 文本 PII 检测
 - 视觉检测
@@ -160,7 +160,7 @@ video/
 
 `analyze_frames()` 只对这些计划帧调用图片合规 API，而不是在视频进程内直接加载 `picture` pipeline。未选择的帧通过 `cached_from_frame_id` 复用之前的检测结果，仍保持与完整采样时间轴一一对齐。视频服务要求图片合规 API 可访问，默认地址为 `http://127.0.0.1:19012`。
 
-每个采样帧会提交到：
+每个实际提交的帧任务携带视频的 `root_task_id`，并以当前视频任务 ID 作为 `parent_task_id`。图片服务提供以下接口。
 
 - `POST /v1/picture/jobs`
 - `GET /v1/picture/jobs/{job_id}`
@@ -181,7 +181,7 @@ video/
 
 复用的是整条图像合规链，所以每帧天然支持：
 
-- `route_hint`
+- `route_hint` 兼容字段，当前图片服务统一执行 `unified` 检测
 - OCR
 - PII
 - 安全审核
@@ -202,14 +202,9 @@ video/
 
 ### 6.5 音轨处理
 
-音轨流程分为两步：
+优先使用外部音轨。缺少外部音轨时，根据抽帧阶段的 ffprobe 结果判断容器是否含音频流。有音频流且启用提取时，用 FFmpeg 提取单声道 PCM16 WAV。完整、非空且所有采样均为零的提取结果会跳过 ASR，保留静音轨用于渲染，并记录 `audio_skip_reason=silent_pcm`。
 
-1. `resolve_sidecar_audio()` 尝试找到 sidecar 音轨
-2. 如果没有 sidecar 且输入是视频容器，则 `extract_audio_track()` 使用 `ffmpeg` 抽取 native 音轨
-
-之后统一调用 `run_audio_sidecar()`，内部直接复用 `audio.pipeline.AudioCompliancePipeline`。
-
-如果音频流水线产出了 `redacted_audio_manifest.jsonl`，视频渲染优先使用音频脱敏后的产物，而不是原音轨。
+`run_audio_sidecar()` 默认在视频进程中调用 `AudioTextApiBridgeExecutor`，执行 ASR 并提交文本检测。local 路径调用 `AudioCompliancePipeline`。视频渲染优先使用已脱敏音轨。
 
 ### 6.6 视频级策略
 
@@ -219,6 +214,8 @@ video/
 - 任意帧需要脱敏，则视频整体 `pass_redacted`
 - sidecar/native 音轨若为 `reject/quarantine`，视频整体 `drop`
 - sidecar/native 音轨若为 `review`，视频整体 `pass_redacted`
+
+实际执行中出现音频、图片、片段审核或 SAM3 跟踪分支不完整时，交付快照记录 `partial`，统一报告给出可信等级和原因，治理决策至少要求人工复核。原有 `drop` 和 `reject` 保持优先。开启 `fail_on_audio_error` 时，音轨提取或分析失败会终止任务。
 
 ### 6.7 回写渲染
 

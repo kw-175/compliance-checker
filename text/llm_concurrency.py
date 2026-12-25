@@ -4,6 +4,7 @@ import logging
 from concurrent.futures import ThreadPoolExecutor
 from typing import Callable, TypeVar
 
+from common.resource_budget import model_capacity
 from text.config.settings import get_settings
 
 logger = logging.getLogger(__name__)
@@ -28,14 +29,16 @@ def map_concurrently(
         return []
     if max_workers is None:
         max_workers = get_settings().llm_max_concurrency
-    if max_workers <= 1:
+    # A worker starts its RPC deadline before waiting for the shared permit.
+    # Keep surplus work queued here so one document cannot time itself out.
+    workers = min(int(max_workers), len(items), model_capacity("qwen"))
+    if workers <= 1:
         merged: list[R] = []
         for item in items:
             merged.extend(fn(item))
         return merged
 
     merged: list[R] = []
-    workers = min(max_workers, len(items))
     with ThreadPoolExecutor(max_workers=workers, thread_name_prefix=step_name) as executor:
         for records in executor.map(fn, items):
             merged.extend(records)

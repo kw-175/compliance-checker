@@ -130,7 +130,7 @@ _VISUAL_SAFETY_LABEL_ALIASES.update({
 class PictureComplianceOrchestrator:
     def __init__(
         self,
-        router: Router,
+        router: Router | None,  # Retain constructor compatibility for older callers.
         preprocessor: Preprocessor,
         ocr_provider: OCRLayoutProvider,
         pii_detector: PIIDetector,
@@ -143,7 +143,6 @@ class PictureComplianceOrchestrator:
         repository: JobRepository,
         settings: Any | None = None,
     ) -> None:
-        self._router = router
         self._preprocessor = preprocessor
         self._ocr = ocr_provider
         self._pii = pii_detector
@@ -1339,16 +1338,6 @@ class PictureComplianceOrchestrator:
             else:
                 filtered.append(finding)
         return filtered
-
-    def _filter_selected_visual_findings(
-        self,
-        job: PictureJob,
-        findings: list[PictureFinding],
-    ) -> list[PictureFinding]:
-        target_types = set(self._selected_list(job, "visual_sensitive_object_types"))
-        if not target_types:
-            return findings
-        return [finding for finding in findings if self._finding_matches(finding, target_types)]
 
     def _filter_visual_findings_by_types(
         self,

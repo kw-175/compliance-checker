@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from itertools import chain
 
 from common.enums import TrustLevel, UnifiedDecision
 from text.config.settings import Settings, get_settings
@@ -365,7 +366,12 @@ def run(
             disposition,
             has_redactions=bool(redaction_targets),
         )
-        trust_level = TrustLevel.DEGRADED if adjudication and adjudication.is_degraded else TrustLevel.FULL
+        evaluations = chain(
+            (adjudication, document_context, privacy_assessment, content_assessment),
+            privacy_fragments, content_fragments, localized_fragments,
+        )
+        degraded = any(item.is_degraded for item in evaluations if item is not None)
+        trust_level = TrustLevel.DEGRADED if degraded else TrustLevel.FULL
 
         decisions.append(
             PolicyDecisionRecord(

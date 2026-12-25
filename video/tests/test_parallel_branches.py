@@ -1,7 +1,10 @@
 """音频侧路、片段审核与逐帧检测并行执行的回归测试（不依赖真实模型服务）。"""
 from __future__ import annotations
 
+import json
+import subprocess
 import threading
+import wave
 import uuid
 from pathlib import Path
 
@@ -207,3 +210,130 @@ def test_frame_detection_failure_does_not_wait_for_branches(tmp_path, monkeypatc
     job = result["job"]
     assert job.status == VideoJobStatus.FAILED
     assert "picture api down" in str(job.error)
+
+
+def test_missing_audio_evidence_requires_review_even_with_clean_frames(tmp_path, monkeypatch):
+    def fail_audio():
+        raise RuntimeError("ASR transcript unavailable")
+
+    _install_fakes(monkeypatch, frame_waits_for=[], audio_hook=fail_audio)
+    monkeypatch.setattr(video_pipeline, "moderate_clip_windows", lambda frames, windows, *a, **kw:
+                        ([], [{"status": "completed"} for window in windows]))
+    base = _case_dir(tmp_path)
+    pipeline = VideoCompliancePipeline(_settings(base))
+    job = pipeline.execute(str(base / "sequence"))
+
+    output = json.loads((pipeline.output_dir / "compliance_output.json").read_text())
+    assert job.asset.metadata["phase0_delivery"]["delivery_status"] == "partial"
+    assert output["trust_level"] == "partial"
+    assert "音频" in output["degrade_summary"]
+    assert output["decision"] == "review"
+    assert job.policy_result.decision.value == "review"
+    assert job.governance_result.requires_review
+    assert not job.governance_result.allow_original_for_annotation
+    assert (pipeline.output_dir / "review_queue.jsonl").read_text().strip()
+
+
+@pytest.mark.parametrize("track", ["absent", "silent", "nonzero", "failed"])
+def test_native_audio_coverage_and_single_probe(tmp_path, monkeypatch, track):
+    from video.application import services
+
+    base = _case_dir(tmp_path)
+    source = base / "source.mp4"
+    source.write_bytes(b"test")
+    calls = []
+    _install_fakes(monkeypatch, frame_waits_for=[], audio_hook=lambda: calls.append("asr"))
+    monkeypatch.setattr(video_pipeline, "resolve_sidecar_audio", lambda *a, **kw: None)
+    monkeypatch.setattr(video_pipeline, "moderate_clip_windows", lambda frames, windows, *a, **kw:
+                        ([], [{"status": "completed"} for window in windows]))
+
+    def decode(command, **kwargs):
+        if "-show_streams" in command:
+            calls.append("probe")
+            streams = [{"codec_type": "video", "width": 32, "avg_frame_rate": "4/1"}]
+            if track != "absent":
+                streams.append({"codec_type": "audio"})
+            payload = {"streams": streams, "format": {"duration": "0.25"}}
+            return subprocess.CompletedProcess(command, 0, stdout=json.dumps(payload))
+        target = Path(command[-1])
+        Image.new("RGB", (32, 24)).save(str(target).replace("%05d", "00001"))
+        return True
+
+    def extract(path, output_dir, **kwargs):
+        calls.append("extract")
+        if track == "failed":
+            return None
+        wav = base / "track.wav"
+        with wave.open(str(wav), "wb") as stream:
+            stream.setparams((1, 2, 16000, 0, "NONE", ""))
+            stream.writeframes(bytes(70000) + bytes([int(track == "nonzero"), 0]))
+        return str(wav)
+
+    monkeypatch.setattr(services, "run_command", decode)
+    monkeypatch.setattr(video_pipeline, "extract_audio_track", extract)
+    pipeline = VideoCompliancePipeline(_settings(base))
+    job = pipeline.execute(str(source))
+    assert job.status == VideoJobStatus.DONE, job.error
+    assert job.asset.metadata["width"] == 32
+    assert job.route.value == job.segments[0].route.value == "unified"
+    assert calls.count("probe") == 1
+    assert calls.count("extract") == int(track != "absent")
+    assert calls.count("asr") == int(track == "nonzero")
+    snapshot = job.asset.metadata["phase0_delivery"]
+    output = json.loads((pipeline.output_dir / "compliance_output.json").read_text())
+    if track == "failed":
+        assert snapshot["delivery_status"] == output["trust_level"] == "partial"
+    else:
+        assert snapshot["delivery_status"] == "complete"
+        assert output["trust_level"] == "full"
+    if track == "silent":
+        assert job.asset.metadata["audio_skip_reason"] == "silent_pcm"
+        assert snapshot["branch_status"]["audio"] == "skipped"
+
+
+def test_scene_and_sampling_share_one_thumbnail_per_frame(tmp_path, monkeypatch):
+    from video.application import scene_sampling
+
+    base = _case_dir(tmp_path)
+    _install_fakes(monkeypatch, frame_waits_for=[])
+    original = scene_sampling._thumbnail_vector
+    reads = []
+
+    def thumbnail(path):
+        reads.append(path)
+        return original(path)
+
+    monkeypatch.setattr(scene_sampling, "_thumbnail_vector", thumbnail)
+    pipeline = VideoCompliancePipeline(_settings(base, frame_stride=1))
+    job = pipeline.execute(str(base / "sequence"))
+    assert job.status == VideoJobStatus.DONE, job.error
+    assert len(reads) == len(set(reads)) == len(job.frames) == 3
+
+
+def test_partial_sam_request_is_reported_even_if_other_tracks_succeeded(tmp_path, monkeypatch):
+    _install_fakes(monkeypatch, frame_waits_for=[])
+    base = _case_dir(tmp_path)
+    pipeline = VideoCompliancePipeline(_settings(base))
+    monkeypatch.setattr(pipeline, "_sam3_video_tracking_report", lambda *args: {
+        "enabled": True, "applied": True, "failed_request_count": 1,
+    })
+    job = pipeline.execute(str(base / "sequence"))
+    assert job.asset.metadata["phase0_delivery"]["branch_status"]["sam"] == "partial"
+    output = json.loads((pipeline.output_dir / "compliance_output.json").read_text())
+    assert output["trust_level"] == "degraded"
+    assert "SAM3" in output["degrade_summary"]
+
+
+def test_silence_check_rejects_empty_truncated_and_unreadable_wav(tmp_path):
+    from video.application.services import is_silent_native_audio
+
+    path = tmp_path / "zero.wav"
+    assert not is_silent_native_audio(str(path))
+    with wave.open(str(path), "wb") as stream:
+        stream.setparams((1, 2, 16000, 0, "NONE", ""))
+    assert not is_silent_native_audio(str(path))
+    with wave.open(str(path), "wb") as stream:
+        stream.setparams((1, 2, 16000, 0, "NONE", ""))
+        stream.writeframes(bytes(256))
+    path.write_bytes(path.read_bytes()[:-2])
+    assert not is_silent_native_audio(str(path))

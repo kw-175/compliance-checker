@@ -1077,10 +1077,6 @@ def _encoded_frame_payload(frame: FrameReference) -> dict[str, Any]:
             "coordinate_format": "xywh_pixels", "image_base64": base64.b64encode(buffer.getvalue()).decode("ascii")}
 
 
-def _image_to_base64(image_uri: str) -> str:
-    return _encoded_frame_payload(FrameReference(frame_index=0,pts_ms=0,image_uri=image_uri))["image_base64"]
-
-
 def _video_end_ms(frames: list[FrameReference]) -> int:
     if not frames:
         return 1

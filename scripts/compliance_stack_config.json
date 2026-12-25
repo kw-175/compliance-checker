@@ -126,12 +126,12 @@
       "venv": "qwen-serving/asr-vllm/.venv",
       "kind": "guard",
       "health": "/v1/models",
-      "gpu": "3",
+      "gpu": "1",
       "role": "dependency",
       "host": "127.0.0.1",
       "env": {
         "QWEN3GUARD_GPU_MEMORY_UTILIZATION": "0.08",
-        "QWEN3GUARD_GPU": "3",
+        "QWEN3GUARD_GPU": "1",
         "QWEN3GUARD_MAX_NUM_SEQS": "8"
       },
       "required_paths": [
@@ -147,7 +147,7 @@
       "host": "127.0.0.1",
       "env": {
         "QWEN3GUARD_GPU_MEMORY_UTILIZATION": "0.08",
-        "QWEN3GUARD_GPU": "3",
+        "QWEN3GUARD_GPU": "1",
         "QWEN3GUARD_MODEL": "Qwen3Guard-Gen-0.6B",
         "QWEN3GUARD_VLLM_URL": "http://127.0.0.1:8212/v1/chat/completions"
       }
@@ -160,6 +160,7 @@
       "role": "application",
       "host": "127.0.0.1",
       "env": {
+        "COMPLIANCE_LOCAL_PRIVACY_FRAGMENT_BATCH_SIZE": "4",
         "COMPLIANCE_QWEN3GUARD_TIMEOUT_SECONDS": "90",
         "COMPLIANCE_UPLOAD_DIR": "${RUNTIME_ROOT}/temp/text_uploads",
         "COMPLIANCE_API_SERVER_PORT": "19002",
@@ -192,7 +193,7 @@
       "venv": ".venvs/paddleocr-vl-vllm",
       "kind": "ocr-vllm",
       "health": "/v1/models",
-      "gpu": "3",
+      "gpu": "1",
       "role": "dependency",
       "host": "0.0.0.0",
       "env": {},
@@ -205,7 +206,7 @@
       "venv": ".venvs/paddleocr-vl",
       "kind": "ocr-api",
       "health": "/docs",
-      "gpu": "3",
+      "gpu": "1",
       "role": "dependency",
       "host": "0.0.0.0",
       "env": {}
@@ -254,10 +255,11 @@
       "module": "picture.api.app:app",
       "health": "/api/v1/health",
       "ready": "/api/v1/readiness",
-      "gpu": "3",
+      "gpu": "1",
       "role": "application",
       "host": "127.0.0.1",
       "env": {
+        "COMPLIANCE_RESOURCE_QWEN_MEDIA_CONCURRENCY": "1",
         "PICTURE_SAFETY_PROVIDER": "qwen_sam3_safety_fusion",
         "PICTURE_TEXT_COMPLIANCE_PROVIDER": "text_api",
         "PICTURE_SAM3_API_TIMEOUT_SECONDS": "180",
@@ -276,7 +278,7 @@
         "PICTURE_QWEN_OCR_TIMEOUT_SECONDS": "180",
         "PICTURE_PADDLEOCR_VL_BACKEND": "transformers",
         "PICTURE_PADDLEOCR_VL_MAX_NEW_TOKENS": "768",
-        "PICTURE_GPU": "3",
+        "PICTURE_GPU": "1",
         "PICTURE_SAM3_DEVICE": "cuda:0",
         "COMPLIANCE_LOCAL_COMPLIANCE_BASE_URL": "http://127.0.0.1:8200/openai/v1",
         "PICTURE_SAM3_API_URL": "http://127.0.0.1:8218",
@@ -304,11 +306,11 @@
       "module": "ops.qwen3asr_vllm_adapter:app",
       "health": "/health",
       "ready": "/ready",
-      "gpu": "3",
+      "gpu": "1",
       "role": "dependency",
       "host": "127.0.0.1",
       "env": {
-        "QWEN3ASR_MAX_INFERENCE_BATCH_SIZE": "1",
+        "QWEN3ASR_MAX_INFERENCE_BATCH_SIZE": "4",
         "QWEN3ASR_TENSOR_PARALLEL_SIZE": "1",
         "QWEN3ASR_MAX_MODEL_LEN": "4096",
         "QWEN3ASR_DEVICE": "cuda",
@@ -377,6 +379,7 @@
       "role": "application",
       "host": "0.0.0.0",
       "env": {
+        "COMPLIANCE_RESOURCE_QWEN_MEDIA_CONCURRENCY": "1",
         "VIDEO_PICTURE_API_TIMEOUT_SECONDS": "30",
         "VIDEO_FRAME_STRIDE": "1",
         "VIDEO_CLIP_MODERATION_MAX_WORKERS": "2",

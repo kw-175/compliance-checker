@@ -8,6 +8,7 @@ from enum import Enum
 class VideoRouteType(str, Enum):
     """High-level route for video content."""
 
+    UNIFIED = "unified"
     SCREENCAST = "screencast"
     NATURAL = "natural"
     MIXED = "mixed"
@@ -33,6 +34,7 @@ class VideoDecisionType(str, Enum):
     """Final compliance decision."""
 
     PASS_RAW = "pass_raw"
+    REVIEW = "review"
     PASS_REDACTED = "pass_redacted"
     DROP = "drop"
 

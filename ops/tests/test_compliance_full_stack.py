@@ -367,10 +367,10 @@ def gpu_config(config, *overrides, profile='all'):
     return stack.select_gpus(config, list(overrides), config['profiles'][profile])
 
 
-def test_default_gpu_selection_keeps_original_mapping_and_cpu_services(config, tmp_path):
+def test_default_gpu_selection_fits_kw_inventory_and_keeps_cpu_services(config, tmp_path):
     selected = gpu_config(config)
     assert {name: s['gpu'] for name, s in selected['services'].items() if s.get('gpu') is not None} == {
-        name: '2' if name == 'sam3' else '3' for name in GPU_SERVICES}
+        name: '2' if name == 'sam3' else '1' for name in GPU_SERVICES}
     assert selected == config
     for name in config['profiles']['all']:
         spec = stack.specification(name, selected, tmp_path, ROOT)
@@ -602,7 +602,7 @@ http.server.HTTPServer(('127.0.0.1',port),Handler).serve_forever()
         reserve.bind(('127.0.0.1', 0));port = reserve.getsockname()[1]
     raw = json.loads((ROOT/'scripts/compliance_stack_config.json').read_text())
     raw['profiles']['picture'] = ['picture']
-    raw['services']['picture'].update(venv='.', module='stub.app:app', port=port, health='/health', ready='/health')
+    raw['services']['picture'].update(gpu='3', venv='.', module='stub.app:app', port=port, health='/health', ready='/health')
     raw['services']['picture']['env']['PYTHONPATH'] = str(tmp_path)
     custom = tmp_path/'config.json';custom.write_text(json.dumps(raw))
     loaded = stack.load_config(custom, tmp_path, tmp_path)

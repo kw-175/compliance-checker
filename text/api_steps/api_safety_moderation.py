@@ -603,38 +603,6 @@ def _guard_and_rule_local_result(
     )
 
 
-def _operator_payload(
-    unit: IngestUnit,
-    settings: Settings,
-    sub_operator: ContentSafetySubOperator,
-    catalog: dict[str, dict[str, Any]],
-    document_context: DocumentContextRecord | None,
-) -> dict[str, Any]:
-    scene_metadata = _scene_context(unit, settings, document_context)
-    provider = resolve_provider_config(settings)
-    return {
-        "run_id": unit.run_id,
-        "doc_id": unit.doc_id,
-        "language": unit.language,
-        "text": unit.text[: provider.max_chars],
-        "metadata": scene_metadata,
-        "document_context": document_context.model_dump(mode="json") if document_context else {},
-        "target_labels": sub_operator.target_labels,
-        "label_catalog": _compact_catalog(catalog, sub_operator.target_labels),
-        "custom_policy": settings.content_safety_custom_policy,
-        "custom_policy_config": settings.content_safety_custom_policy_config,
-        "training_context": settings.content_safety_training_context,
-        "sub_operator": {
-            "sub_operator_id": sub_operator.sub_operator_id,
-            "display_name": sub_operator.display_name,
-            "description": sub_operator.description,
-            "prompt_profile": sub_operator.prompt_profile,
-            "policy_version": sub_operator.policy_version or settings.policy_version,
-            "decision_source": sub_operator.decision_source,
-        },
-    }
-
-
 def _unique_labels(sub_operators: list[ContentSafetySubOperator]) -> list[str]:
     labels: dict[str, None] = {}
     for sub_operator in sub_operators:

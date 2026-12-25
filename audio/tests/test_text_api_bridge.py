@@ -275,6 +275,7 @@ def test_text_api_bridge_marks_long_single_segment_as_degraded(tmp_path: Path):
 
 
 def test_text_api_bridge_uses_qwen_asr_settings(monkeypatch, tmp_path: Path):
+    from audio import text_api_bridge
     from audio.steps import c1_asr_transcribe
 
     audio_path = tmp_path / "sample.wav"
@@ -305,14 +306,26 @@ def test_text_api_bridge_uses_qwen_asr_settings(monkeypatch, tmp_path: Path):
         ]
 
     monkeypatch.setattr(c1_asr_transcribe, "run", fake_asr)
+    intake_path = tmp_path / "intake.jsonl"
+    _write_jsonl(intake_path, [{"doc_id": "source-1"}])
+    reads = []
+    original_read = text_api_bridge._read_jsonl
+
+    def read(path):
+        if path == intake_path:
+            reads.append(path)
+        return original_read(path)
+
+    monkeypatch.setattr(text_api_bridge, "_read_jsonl", read)
     monkeypatch.setattr(
         executor,
         "_run_text_api",
-        lambda *args, **kwargs: {"task_id": "text-task", "metadata": {"artifact_paths": {}}},
+        lambda *args, **kwargs: {"task_id": "text-task", "metadata": {"artifact_paths": {"intake": str(intake_path)}}},
     )
 
     report = executor.execute([str(audio_path)], operator_id="CMP_008", dataset_name="audio-demo")
 
+    assert reads == [intake_path]
     assert captured == {"qwen_asr_enabled": True, "faster_whisper_enabled": False}
     assert report["execution_engine"] == "qwen3_asr_plus_text_api"
     assert report["raw_artifacts"]["transcript_sources"][0]["segments"][0]["engine_name"] == "qwen3-asr"

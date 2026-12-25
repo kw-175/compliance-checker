@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import logging
 import re
-from typing import Any
 
 from text.config.settings import Settings, get_settings
 from text.engines.content_rule_engine import ContentRuleHit, recall_content_rules
@@ -113,13 +112,32 @@ def run(
     document_contexts: list[DocumentContextRecord],
     settings: Settings | None = None,
 ) -> list[ContentCandidateWindowRecord]:
-    settings = settings or get_settings()
+    records = recall(ingest_units, settings or get_settings())
+    attach_context(records, document_contexts)
+    return records
+
+
+def attach_context(
+    records: list[ContentCandidateWindowRecord],
+    document_contexts: list[DocumentContextRecord],
+) -> None:
     context_by_doc = {item.doc_id: item for item in document_contexts}
+    for record in records:
+        context = context_by_doc.get(record.doc_id)
+        record.metadata.update(
+            document_type=context.document_type if context else "",
+            scene_type=context.scene_type if context else "",
+        )
+
+
+def recall(
+    ingest_units: list[IngestUnit],
+    settings: Settings,
+) -> list[ContentCandidateWindowRecord]:
     records: list[ContentCandidateWindowRecord] = []
 
     for unit in ingest_units:
         windows = _merge_short_windows(_sentence_windows(unit.text), settings.content_candidate_window_max_chars)
-        context = context_by_doc.get(unit.doc_id)
         selected_labels: list[str] = []
         rule_hits = recall_content_rules(unit.text, settings.content_rules_path, selected_labels)
         for index, (start, end, text) in enumerate(windows):
@@ -144,11 +162,7 @@ def run(
                     candidate_score=round(score, 4),
                     recall_sources=sorted(dict.fromkeys(recall_sources)),
                     rule_hits=[hit.as_dict() for hit in hits],
-                    metadata={
-                        "window_index": index,
-                        "document_type": context.document_type if context else "",
-                        "scene_type": context.scene_type if context else "",
-                    },
+                    metadata={"window_index": index},
                 )
             )
 

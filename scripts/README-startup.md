@@ -30,23 +30,23 @@ bash scripts/start_compliance_stack.sh plan --operation restart
 
 | 参数中的服务名 | 组件 | 默认物理GPU |
 | --- | --- | --- |
-| `guard-vllm` | Guard 模型，8212 | 3 |
-| `ocr-vllm` | OCR 模型，8216 | 3 |
-| `ocr-api` | OCR 流水线 API，8217 | 3 |
+| `guard-vllm` | Guard 模型，8212 | 1 |
+| `ocr-vllm` | OCR 模型，8216 | 1 |
+| `ocr-api` | OCR 流水线 API，8217 | 1 |
 | `sam3` | SAM3，8218 | 2 |
-| `picture` | 图片 API，19012 | 3 |
-| `asr` | ASR，19011 | 3 |
+| `picture` | 图片 API，19012 | 1 |
+| `asr` | ASR，19011 | 1 |
 
 例如，显式指定六个组件（将等号后的编号替换成目标物理卡）：
 
 ```bash
 bash scripts/start_compliance_stack.sh start \
-  --gpu guard-vllm=3 \
-  --gpu ocr-vllm=3 \
-  --gpu ocr-api=3 \
+  --gpu guard-vllm=1 \
+  --gpu ocr-vllm=1 \
+  --gpu ocr-api=1 \
   --gpu sam3=2 \
-  --gpu picture=3 \
-  --gpu asr=3
+  --gpu picture=1 \
+  --gpu asr=1
 ```
 
 未指定的组件保留默认卡。`--gpu all=编号` 可以统一设置本次 profile 内的所有 GPU 组件，然后用服务级参数例外覆盖；服务级参数始终优先，与两者书写顺序无关：
@@ -65,7 +65,7 @@ bash scripts/start_compliance_stack.sh restart --gpu all=1 --gpu sam3=2
 注意：
 
 - `start` 不迁移已有进程。现有 GPU 不同会在本轮启动任何组件前报错，要求显式 `restart`，或先 `stop` 再带新参数 `start`；不能把旧卡实例复用成换卡成功。
-- 参数仅对本次命令有效，不改写默认 JSON。自定义选卡后，后续启动/重启要重复相应参数；无参数仍采用默认 SAM3=2、其他GPU组件=3。
+- 参数仅对本次命令有效，不改写默认 JSON。自定义选卡后，后续启动/重启要重复相应参数；无参数仍采用默认 SAM3=2、其他GPU组件=1。
 - `stop` 不需要重复选卡参数：通过已验证的进程记录及实际旧卡安全停止；`status` 显示当前实际卡，`plan` 同时显示目标分配与已识别实例的实际卡。
 - `start`/`restart` 在启动或停止任何组件前，用只读 `nvidia-smi` 核对所选编号是否存在。不存在、重复指定同一服务、拼错服务名或向 CPU/受保护服务指定 GPU 都会拒绝；局部 profile 也拒绝不属于其范围的服务名。
 - GPU 存在不等于显存足够。不会自动换卡、驱逐其他用户进程或改显存/token/并发预算。显存不足仍按启动失败记录日志，不假装成功。
@@ -78,13 +78,13 @@ bash scripts/start_compliance_stack.sh restart --gpu all=1 --gpu sam3=2
 | 组件 | 端口/通道 | 默认运行位置 |
 | --- | --- | --- |
 | PII隐私识别 | 5002 | CPU |
-| Qwen3Guard模型 / 适配器 | 8212 / 8215 | 模型物理GPU3 / 适配器CPU |
+| Qwen3Guard模型 / 适配器 | 8212 / 8215 | 模型物理GPU1 / 适配器CPU |
 | 文本合规API | 19002 | CPU |
-| PaddleOCR-VL模型 / 流水线API | 8216 / 8217 | 物理GPU3 |
+| PaddleOCR-VL模型 / 流水线API | 8216 / 8217 | 物理GPU1 |
 | SAM3 | 8218 | **物理GPU2** |
 | OCR细框worker | 项目tmp目录的Unix socket | CPU，2线程、nice=10 |
-| 图片合规API | 19012 | 物理GPU3 |
-| ASR | 19011 | 物理GPU3 |
+| 图片合规API | 19012 | 物理GPU1 |
+| ASR | 19011 | 物理GPU1 |
 | 音频合规API | 19001 | CPU |
 | 视频Qwen适配器 | 8219 | CPU，转发到外部Qwen |
 | 视频合规API | 19003 | CPU |
@@ -127,8 +127,10 @@ SAM3启动执行自身warmup，并要求/ready和/v1/sam3/box-detect能力；ASR
 ## 默认目录与资源预算
 
 - 源码和运行资源默认均为脚本所在项目。保留原.venv/.venvs、模型、.env、历史产物、数据库及共享许可目录，不复制模型、不安装依赖、不下载权重。
-- COMPLIANCE_TASK_DB / COMPLIANCE_RESOURCE_DIR固定指向原运行目录；保持共享Qwen并发1。
-- 保留SAM3图像缓存/BF16配置，Guard显存0.08、现有max-num-seqs=8，ASR显存0.12及其token/batch上限、图片384视觉token/768 OCR token、视频采样及并发预算。
+- `COMPLIANCE_TASK_DB` 和 `COMPLIANCE_RESOURCE_DIR` 指向原运行目录。默认按 8200 网关单并发运行，四个模态共享 `COMPLIANCE_RESOURCE_QWEN_CONCURRENCY=1`。文本各阶段的实际线程数受该总上限和 `COMPLIANCE_LLM_MAX_CONCURRENCY` 共同限制。图片和视频还共享 `COMPLIANCE_RESOURCE_QWEN_MEDIA_CONCURRENCY=1`。调整总上限前先排空任务并统一重启调用方。
+- 文本与音频转写共用文本服务。启动脚本默认设置 `COMPLIANCE_LOCAL_PRIVACY_FRAGMENT_BATCH_SIZE=4`，在一次 Qwen 请求中最多裁决同一文档的 4 个强隐私标识符。未成年人信息、需单独判断的隐私、内容安全片段和自定义裁决提示词均逐条处理。响应缺项、重复或不合规则时逐条重试对应片段。设为 `1` 可恢复全部逐条裁决。
+- Presidio 和 Qwen3Guard 可与文档上下文生成同时执行。独立的 ASR 服务按原有时间边界每批推理最多 4 段，设置 `QWEN3ASR_MAX_INFERENCE_BATCH_SIZE=1` 可恢复逐段推理。
+- 保留SAM3图像缓存/BF16配置，Guard显存0.08、现有max-num-seqs=8，ASR显存0.12及其token上限、图片384视觉token/768 OCR token、视频采样及并发预算。
 - 细框使用既有PP-OCRv5 mobile本地权重与校验包，CPU2线程；模型路径在JSON中保留现址。
 - 配置统一为scripts/compliance_stack_config.json。高级场景仍可覆盖CODE_ROOT/RUNTIME_ROOT/PROJECT，但普通主目录启动不需要export。
 - 生命周期状态和日志位于tmp/compliance-stack-v2，操作由文件锁串行；状态文件不是单独的停止授权。

@@ -161,3 +161,32 @@ def test_failed_child_is_not_retried(setup, monkeypatch):
     with pytest.raises(RuntimeError, match="synthetic failure"):
         run(setup)
     assert len(calls) == 2 and setup[2].sleeps == []
+
+
+def test_analyze_frames_preserves_lineage_through_submission(setup, monkeypatch):
+    from video.application.services import analyze_frames
+    from video.domain.models import FrameReference
+
+    submitted = []
+    def send(request, timeout):
+        if request.full_url.endswith("/health"):
+            return Response({"status": "healthy"})
+        if request.method == "POST":
+            submitted.append(json.loads(request.data)["options"])
+        return result_for(request)
+
+    monkeypatch.setattr(api, "urlopen", send)
+    client, image, _, _ = setup
+    frame = FrameReference(frame_index=0, pts_ms=0, image_uri=str(image))
+    for root in ("root-a", "root-a", "root-b"):
+        analyze_frames(
+            [frame], "tenant", "full", picture_api_config=client.config,
+            options={"_runtime_root_task_id": root, "_runtime_parent_task_id": "video-id",
+                     "skip_duplicate_frames": False, "platform_task_id": "parent-platform"},
+        )
+    assert [item["root_task_id"] for item in submitted] == ["root-a", "root-a", "root-b"]
+    assert all(item["parent_task_id"] == "video-id" for item in submitted)
+    assert all(not any(key.startswith("_runtime_") for key in item) for item in submitted)
+    assert all("platform_task_id" not in item for item in submitted)
+    assert submitted[0]["idempotency_key"] == submitted[1]["idempotency_key"]
+    assert submitted[0]["idempotency_key"] != submitted[2]["idempotency_key"]

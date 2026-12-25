@@ -25,7 +25,7 @@ from video.application.redaction import render_redacted_derivative
 from video.application.risk_builder import build_audio_risks, build_frame_risks
 from video.application.picture_api_client import PictureApiConfig, PictureApiObservation
 from video.application.quality import build_quality_report, build_review_queue
-from video.application.scene_sampling import build_adaptive_analysis_plan, build_clip_windows, detect_scene_windows
+from video.application.scene_sampling import build_adaptive_analysis_plan, build_clip_windows, detect_scene_windows, frame_change_scores
 from video.application.sam3_video_tracker import Sam3VideoTrackerConfig, enrich_with_sam3_video_tracking
 from video.application.services import (
     aggregate_policy,
@@ -33,9 +33,9 @@ from video.application.services import (
     build_video_findings,
     derive_segments,
     extract_audio_track,
+    is_silent_native_audio,
     load_sequence,
     prepare_input_source,
-    probe_media,
     resolve_sidecar_audio,
     resolve_video_route,
     run_audio_sidecar,
@@ -143,12 +143,7 @@ class VideoCompliancePipeline:
                 "has_native_audio": sequence.has_native_audio,
             })
             if sequence.source_kind == "video_container":
-                media_info = probe_media(
-                    Path(prepared_source),
-                    ffprobe_bin=self.settings.ffprobe_bin,
-                    observer=media_observation,
-                )
-                job.asset.metadata.update({key: value for key, value in media_info.items() if value not in (None, "")})
+                job.asset.metadata.update({key: value for key, value in sequence.media_info.items() if value not in (None, "")})
                 job.provider_versions["video_demux"] = "ffmpeg"
             else:
                 job.provider_versions["video_demux"] = sequence.source_kind
@@ -156,11 +151,14 @@ class VideoCompliancePipeline:
             job.step_latencies["source_prepare"] = (time.monotonic() - total_start) * 1000
 
             scene_start = time.monotonic()
+            detect_scenes = bool(options.get("scene_detection_enabled", self.settings.scene_detection_enabled))
+            change_scores = frame_change_scores(sequence.frames) if detect_scenes else None
             scene_windows = detect_scene_windows(
                 sequence.frames,
                 change_threshold=float(options.get("scene_change_threshold", self.settings.scene_change_threshold)),
                 min_scene_duration_ms=int(options.get("scene_min_duration_ms", self.settings.scene_min_duration_ms)),
-            ) if bool(options.get("scene_detection_enabled", self.settings.scene_detection_enabled)) else []
+                change_scores=change_scores,
+            ) if detect_scenes else []
             clip_windows = build_clip_windows(
                 sequence.frames,
                 scene_windows,
@@ -170,6 +168,7 @@ class VideoCompliancePipeline:
             analysis_frames, analysis_plan = build_adaptive_analysis_plan(
                 sequence.frames,
                 scene_windows,
+                change_scores=change_scores,
                 enabled=bool(options.get("adaptive_frame_sampling_enabled", self.settings.adaptive_frame_sampling_enabled)),
                 target_fps=float(options.get("analysis_sample_fps", self.settings.analysis_sample_fps)),
                 max_gap_ms=int(options.get("analysis_max_gap_ms", self.settings.analysis_max_gap_ms)),
@@ -190,7 +189,10 @@ class VideoCompliancePipeline:
             branch_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="video-branch") if bool(
                 options.get("parallel_branches", self.settings.parallel_branches)
             ) else None
-            audio_branch = _Branch(branch_pool, self._run_audio_branch, prepared_source, sequence.source_kind, options, resolved_selection, dataset_id, media_observation)
+            audio_branch = _Branch(
+                branch_pool, self._run_audio_branch, prepared_source, sequence.source_kind,
+                options, resolved_selection, dataset_id, media_observation, sequence.has_native_audio,
+            )
             clip_branch = _Branch(
                 branch_pool,
                 self._run_clip_branch,
@@ -244,7 +246,13 @@ class VideoCompliancePipeline:
             write_jsonl(frame_manifest, self.output_dir / "frame_manifest.jsonl")
             write_jsonl(job.segments, self.output_dir / "segment_manifest.jsonl")
             write_jsonl(job.findings, self.output_dir / "video_findings.jsonl")
-            branch_status["picture"] = "completed"
+            if any(frame_job.trust_level != TrustLevel.FULL.value for frame_job in frame_jobs):
+                branch_status["picture"] = "partial"
+                failure_reasons.append({
+                    "code": "picture_degraded", "stage": "picture", "error_type": "PictureTrustDegraded",
+                })
+            else:
+                branch_status["picture"] = "completed"
 
             audio_work_dir = self.output_dir / "audio_work"
             current_stage = "audio"
@@ -295,8 +303,8 @@ class VideoCompliancePipeline:
                 write_jsonl([], self.output_dir / "clip_moderation_audit.jsonl")
                 job.step_latencies["clip_moderation"] = 0.0
             if clip_moderation_enabled:
-                failed_clip_count = sum(1 for item in clip_moderation_audits if item.get("status") == "failed")
-                if failed_clip_count:
+                completed = sum(item.get("status") == "completed" for item in clip_moderation_audits)
+                if completed != len(clip_windows) or completed != len(clip_moderation_audits):
                     branch_status["clip"] = "partial"
                     failure_reasons.append({
                         "code": "clip_window_failed",
@@ -319,6 +327,7 @@ class VideoCompliancePipeline:
             job.asset.metadata["sam3_video_tracking"] = sam3_tracking_report
             if sam3_tracking_report.get("applied"):
                 job.provider_versions["sam3_video_tracker"] = "sam3_video_tracker_api"
+            if sam3_tracking_report.get("applied") and not sam3_tracking_report.get("failed_request_count"):
                 branch_status["sam"] = "completed"
             elif not sam3_tracking_report.get("enabled"):
                 branch_status["sam"] = "skipped"
@@ -342,12 +351,17 @@ class VideoCompliancePipeline:
             )
             job.display_risks = consolidate_display_risks(job.risk_annotations)
             job.risk_tracks = build_risk_tracks(job.risk_annotations, sequence.frames)
+            incomplete_stages = tuple(stage for stage, status in branch_status.items() if status == "partial")
+            if incomplete_stages and job.policy_result.decision != VideoDecisionType.DROP:
+                job.policy_result.decision = VideoDecisionType.REVIEW
+                job.policy_result.reason_codes.extend(f"INCOMPLETE_{stage.upper()}" for stage in incomplete_stages)
             job.governance_result = evaluate_policy(
                 job.risk_annotations,
                 context,
                 profile=profile,
                 operator_selection=resolved_selection.selection,
                 preserved_targets=job.preserved_training_targets,
+                incomplete_stages=incomplete_stages,
             )
             job.action_plan = build_action_plan(job.risk_annotations, job.governance_result, context, options=options)
             review_queue = build_review_queue(job.risk_annotations, job.governance_result, job.action_plan)
@@ -405,7 +419,9 @@ class VideoCompliancePipeline:
                 clip_moderation_enabled,
                 clip_windows,
                 clip_moderation_audits,
+                incomplete_stages=incomplete_stages,
             )
+            job.asset.metadata.update(trust_level=trust_level.value, degrade_summary=degrade_summary)
             compliance_output = export_governance_artifacts(
                 self.output_dir,
                 self.run_id,
@@ -546,38 +562,52 @@ class VideoCompliancePipeline:
         resolved_selection: Any,
         dataset_id: str | None,
         media_observation: MediaObservation,
+        has_native_audio: bool | None = None,
     ) -> "_AudioBranchResult":
         """Resolve/extract audio and run the audio sidecar; returns results instead of mutating the job."""
         result = _AudioBranchResult()
         audio_path = resolve_sidecar_audio(prepared_source, options, enabled=bool(options.get("enable_audio_sidecar", self.settings.enable_audio_sidecar)), sidecar_extensions=list(self.settings.sidecar_audio_extensions))
-        native_audio_attempted = False
+        strict = self.settings.fail_on_audio_error or options.get("fail_on_audio_error") is True
         if source_kind == "video_container" and audio_path:
             media_observation.mark_skipped("native_audio_extract", "sidecar_present")
         elif source_kind == "video_container" and not bool(options.get("extract_native_audio", self.settings.extract_native_audio)):
             media_observation.mark_skipped("native_audio_extract", "disabled")
+        elif source_kind == "video_container" and has_native_audio is False:
+            media_observation.mark_not_applicable("native_audio_extract", "no_audio_stream")
+            result.asset_metadata["audio_skip_reason"] = "no_audio_stream"
         elif source_kind == "video_container":
-            native_audio_attempted = True
             extract_start = time.monotonic()
-            audio_path = extract_audio_track(
-                prepared_source,
-                self.output_dir / "native_audio",
-                ffmpeg_bin=self.settings.ffmpeg_bin,
-                observer=media_observation,
-            )
-            result.latencies["native_audio_extract"] = (time.monotonic() - extract_start) * 1000
-            if audio_path:
-                result.asset_metadata["native_audio_extracted"] = True
-        result.audio_path = audio_path
-        if not audio_path:
-            if native_audio_attempted:
-                result.status = "partial"
+            try:
+                audio_path = extract_audio_track(
+                    prepared_source,
+                    self.output_dir / "native_audio",
+                    ffmpeg_bin=self.settings.ffmpeg_bin,
+                    observer=media_observation,
+                )
+                if not audio_path:
+                    raise RuntimeError("Native audio extraction failed")
+            except Exception as exc:
+                result.status = "failed" if strict else "partial"
+                result.error = exc if strict else None
                 result.failure_reasons.append({
                     "code": "native_audio_extract_failed",
                     "stage": "audio",
                     "error_type": "NativeAudioExtractionError",
                 })
-            else:
-                result.status = "not_requested"
+                return result
+            finally:
+                result.latencies["native_audio_extract"] = (time.monotonic() - extract_start) * 1000
+
+            result.asset_metadata["native_audio_extracted"] = True
+            if is_silent_native_audio(audio_path):
+                result.status = "skipped"
+                result.audio_path = result.render_audio_path = audio_path
+                result.asset_metadata["audio_skip_reason"] = "silent_pcm"
+                result.latencies["audio_pipeline"] = 0.0
+                return result
+
+        result.audio_path = audio_path
+        if not audio_path:
             return result
 
         audio_start = time.monotonic()
@@ -608,7 +638,7 @@ class VideoCompliancePipeline:
                 "stage": "audio",
                 "error_type": type(audio_exc).__name__,
             })
-            if self.settings.fail_on_audio_error:
+            if strict:
                 result.status = "failed"
                 result.error = audio_exc
             else:
@@ -794,6 +824,27 @@ def _video_trust_level(
     clip_moderation_enabled: bool,
     clip_windows: list[dict[str, object]],
     clip_audits: list[dict[str, object]],
+    *,
+    incomplete_stages: tuple[str, ...] = (),
+) -> tuple[TrustLevel, str]:
+    trust, summary = _clip_trust_level(clip_moderation_enabled, clip_windows, clip_audits)
+    if "audio" in incomplete_stages:
+        trust = TrustLevel.PARTIAL
+        summary += "音频检测未完成，需复核音轨。"
+    if "picture" in incomplete_stages:
+        trust = TrustLevel.PARTIAL
+        summary += "部分帧的图片检测可信度不足，需复核画面。"
+    if "sam" in incomplete_stages:
+        if trust == TrustLevel.FULL:
+            trust = TrustLevel.DEGRADED
+        summary += "部分 SAM3 跟踪未完成，需复核定位。"
+    return trust, summary
+
+
+def _clip_trust_level(
+    clip_moderation_enabled: bool,
+    clip_windows: list[dict[str, object]],
+    clip_audits: list[dict[str, object]],
 ) -> tuple[TrustLevel, str]:
     if not clip_windows:
         return TrustLevel.FULL, ""
@@ -802,7 +853,7 @@ def _video_trust_level(
 
     completed = sum(1 for item in clip_audits if item.get("status") == "completed")
     failed = sum(1 for item in clip_audits if item.get("status") == "failed")
-    if completed == len(clip_windows) and failed == 0:
+    if completed == len(clip_windows) == len(clip_audits):
         return TrustLevel.FULL, ""
     if completed == 0:
         return TrustLevel.PARTIAL, "短片段行为审核未成功覆盖任何时间窗，时序动作风险可能漏检。"
@@ -826,31 +877,6 @@ def _attach_representative_frames(risks, frames) -> None:  # type: ignore[no-unt
         risk.metadata["representative_frame_id"] = frame.frame_id
         risk.metadata["representative_frame_uri"] = frame.image_uri
         risk.metadata["representative_frame_pts_ms"] = frame.pts_ms
-
-
-def _build_risk_tracks(risks) -> list[dict[str, object]]:  # type: ignore[no-untyped-def]
-    tracks: list[dict[str, object]] = []
-    for index, risk in enumerate(risks):
-        if not risk.track_id:
-            risk.track_id = f"track_{index + 1:04d}"
-        tracks.append({
-            "track_id": risk.track_id,
-            "risk_id": risk.risk_id,
-            "category": risk.category,
-            "source_modality": risk.source_modality,
-            "operator_id": risk.operator_id,
-            "source_operator_id": risk.source_operator_id,
-            "severity": risk.severity,
-            "confidence": risk.confidence,
-            "span": risk.span.model_dump(mode="json"),
-            "frame_ids": risk.frame_ids,
-            "representative_frame_id": risk.metadata.get("representative_frame_id", ""),
-            "representative_frame_uri": risk.metadata.get("representative_frame_uri", ""),
-            "region_count": len(risk.regions),
-            "audio_text": (risk.audio_segment or {}).get("text", "") if risk.audio_segment else "",
-            "text_span": risk.text_span or "",
-        })
-    return tracks
 
 
 def _collect_provider_versions(frame_jobs) -> dict[str, str]:  # type: ignore[no-untyped-def]

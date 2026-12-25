@@ -80,3 +80,10 @@ def test_id_card_ocr_task_preserves_disabled_id_card_operator():
     assert policy.decision == VideoGovernanceDecision.ALLOW
     assert any(target.target_type == "id_card" for target in preserved)
     assert plan.operations == []
+
+
+def test_incomplete_evidence_does_not_override_rejection():
+    policy = evaluate_policy([_risk("content.sexual_minor")], TaskContext(), incomplete_stages=("audio",))
+    assert policy.decision == VideoGovernanceDecision.REJECT
+    assert "INCOMPLETE_AUDIO" in policy.reason_codes
+    assert policy.requires_review and not policy.allow_original_for_annotation

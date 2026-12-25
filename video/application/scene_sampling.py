@@ -11,10 +11,25 @@ from PIL import Image
 from video.domain.models import FrameReference
 
 
+def frame_change_scores(frames: list[FrameReference]) -> list[float]:
+    """Share adjacent-frame differences between scene detection and sampling."""
+    if len(frames) < 2:
+        return [0.0] * len(frames)
+    previous = _thumbnail_vector(Path(frames[0].image_uri))
+    scores = [0.0]
+    for frame in frames[1:]:
+        current = _thumbnail_vector(Path(frame.image_uri))
+        scores.append(_mean_abs_diff(previous, current))
+        previous = current
+    return scores
+
+
 def detect_scene_windows(
     frames: list[FrameReference],
     change_threshold: float = 0.18,
     min_scene_duration_ms: int = 1000,
+    *,
+    change_scores: list[float] | None = None,
 ) -> list[dict[str, Any]]:
     """Build lightweight scene windows from sampled frame visual differences."""
     if not frames:
@@ -22,13 +37,11 @@ def detect_scene_windows(
     if len(frames) == 1:
         return [_scene_record(0, frames, 0, 0.0, "single_frame")]
 
-    hashes = [_thumbnail_vector(Path(frame.image_uri)) for frame in frames]
+    scores = frame_change_scores(frames) if change_scores is None else change_scores
     boundaries = [0]
     last_boundary_ms = frames[0].pts_ms
-    scores: list[float] = [0.0]
     for index in range(1, len(frames)):
-        score = _mean_abs_diff(hashes[index - 1], hashes[index])
-        scores.append(score)
+        score = scores[index]
         elapsed = frames[index].pts_ms - last_boundary_ms
         if score >= change_threshold and elapsed >= min_scene_duration_ms:
             boundaries.append(index)
@@ -117,6 +130,7 @@ def build_adaptive_analysis_plan(
     max_gap_ms: int = 1000,
     scene_keyframes: int = 3,
     change_threshold: float = 0.12,
+    change_scores: list[float] | None = None,
 ) -> tuple[list[FrameReference], dict[str, Any]]:
     """Select frames for heavyweight picture analysis while retaining timeline coverage.
 
@@ -182,9 +196,9 @@ def build_adaptive_analysis_plan(
             _select(frame, "scene_keyframe")
 
     if change_threshold > 0 and len(frames) > 1:
-        vectors = [_thumbnail_vector(Path(frame.image_uri)) for frame in frames]
+        scores = frame_change_scores(frames) if change_scores is None else change_scores
         for index in range(1, len(frames)):
-            if _mean_abs_diff(vectors[index - 1], vectors[index]) >= change_threshold:
+            if scores[index] >= change_threshold:
                 _select(frames[index], "visual_change")
 
     selected = [frame for frame in frames if frame.frame_id in reasons]
@@ -266,7 +280,7 @@ def _frame_end_ms(frame: FrameReference) -> int:
 def _thumbnail_vector(path: Path, size: int = 32) -> list[int]:
     try:
         with Image.open(path) as image:
-            return list(image.convert("L").resize((size, size)).getdata())
+            return list(image.convert("L").resize((size, size)).tobytes())
     except Exception:
         return []
 

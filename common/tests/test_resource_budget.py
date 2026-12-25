@@ -159,3 +159,22 @@ def test_filesystem_errors_fail_closed(tmp_path, monkeypatch):
     with pytest.raises(PermissionError, match="synthetic lock permission"):
         with ResourcePermit(tmp_path, "qwen", timeout=1):
             pytest.fail("must not execute unbudgeted")
+
+
+def test_media_limit_and_text_share_one_qwen_budget(tmp_path, monkeypatch):
+    monkeypatch.setenv("COMPLIANCE_RESOURCE_DIR", str(tmp_path))
+    monkeypatch.setenv("COMPLIANCE_RESOURCE_QWEN_CONCURRENCY", "3")
+    monkeypatch.setenv("COMPLIANCE_RESOURCE_QWEN_MEDIA_CONCURRENCY", "1")
+    with model_permit("qwen", timeout=2):
+        with pytest.raises(ResourceBusy):
+            with model_permit("qwen", timeout=.08):
+                pytest.fail("a second media call entered")
+        # Text APIs consume the same global budget without the media sublimit.
+        monkeypatch.delenv("COMPLIANCE_RESOURCE_QWEN_MEDIA_CONCURRENCY")
+        with model_permit("qwen", timeout=2), model_permit("qwen", timeout=2):
+            with pytest.raises(ResourceBusy):
+                with model_permit("qwen", timeout=.08):
+                    pytest.fail("combined limit exceeded")
+    monkeypatch.setenv("COMPLIANCE_RESOURCE_QWEN_MEDIA_CONCURRENCY", "1")
+    with model_permit("qwen", timeout=1) as permit:
+        assert 0 < permit.remaining() <= 1

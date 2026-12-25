@@ -44,9 +44,9 @@ from picture.application.result_projection import count_public_redaction_operati
 from picture.application.use_cases import create_orchestrator
 from common.task_store import IdentityConflict, QueueFull
 from picture.api.task_runtime import PictureTaskRepository, enqueue
-from picture.domain.enums import FindingType, JobStatus, RedactionMode
+from picture.domain.enums import FindingType, JobStatus
 from picture.domain.exceptions import JobNotFoundError
-from picture.domain.models import BBox, PictureFinding, PictureJob, Polygon, RedactionOperation, RegionMask, SourceSpec
+from picture.domain.models import BBox, PictureFinding, PictureJob, Polygon, RegionMask, SourceSpec
 from picture.infra.config import get_settings
 
 logger = logging.getLogger(__name__)
@@ -801,19 +801,6 @@ def _manual_polygon_to_domain(value: Any) -> Polygon | None:
     if len(points) < 3:
         return None
     return Polygon(points=points)
-
-
-def _manual_operation(item: Any, finding: PictureFinding) -> RedactionOperation:
-    try:
-        mode = RedactionMode(item.redaction_mode)
-    except ValueError:
-        mode = RedactionMode.BLACK_BOX
-    return RedactionOperation(
-        finding_id=finding.finding_id,
-        region=finding.region,
-        mode=mode,
-        metadata={"source": "manual_review", "category": finding.category},
-    )
 
 
 def _apply_manual_redaction_modes(redaction_config: dict[str, str], findings: list[Any]) -> None:

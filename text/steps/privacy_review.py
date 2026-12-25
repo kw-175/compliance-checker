@@ -3,8 +3,6 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any
 
-TRAINING_RANK = {"allowed": 0, "restricted": 1, "blocked": 2}
-
 
 def build_final_decisions(
     decision_records: list[dict[str, Any]],
@@ -107,7 +105,3 @@ def _apply_reviews_to_decision(record: dict[str, Any], reviews: list[dict[str, A
     record["training_suitability"] = training
     record["annotation_suitability"] = annotation
     record["summary_zh"] = explanation.strip()
-
-
-def _max_training(left: str, right: str) -> str:
-    return right if TRAINING_RANK.get(right, -1) > TRAINING_RANK.get(left, -1) else left

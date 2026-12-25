@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
 
 from pydantic import Field
 from pydantic_settings import BaseSettings
+
+
+PrivacyFragmentBatchSize = Annotated[int, Field(ge=1, le=4)]
 
 
 class Settings(BaseSettings):
@@ -89,6 +92,7 @@ class Settings(BaseSettings):
     local_compliance_timeout_seconds: int = 120
     local_compliance_temperature: float = 0.0
     local_compliance_max_chars: int = 12000
+    local_privacy_fragment_batch_size: PrivacyFragmentBatchSize = 1
     llm_max_concurrency: int = 8  # 独立 LLM 调用的并发上限；1=串行（历史行为）
     parallel_modality_chains: bool = False  # full 档位下内容链与隐私链是否并行（当前 8200 后端下并行更慢，默认关闭）
     local_compliance_max_tokens: int = 4096

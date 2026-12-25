@@ -39,10 +39,15 @@ def test_registry_excludes_external_services_and_defaults_gpu_and_dependencies(c
     services=config['services']
     assert not {s.get('port') for s in services.values()} & stack.PROTECTED_PORTS
     assert services['sam3']['gpu']=='2'
-    assert all(s.get('gpu') in (None,'3') for k,s in services.items() if k!='sam3')
+    assert all(s.get('gpu') in (None,'1') for k,s in services.items() if k!='sam3')
     assert 'finebox' in config['profiles']['picture']
     assert config['profiles']['all'].index('finebox')<config['profiles']['all'].index('picture')
     assert config['global_env']['COMPLIANCE_RESOURCE_QWEN_CONCURRENCY']=='1'
+    assert services['text']['env']['COMPLIANCE_LOCAL_PRIVACY_FRAGMENT_BATCH_SIZE']=='4'
+    for name in ('picture', 'video'):
+        assert services[name]['env']['COMPLIANCE_RESOURCE_QWEN_MEDIA_CONCURRENCY']=='1'
+    assert 'COMPLIANCE_RESOURCE_QWEN_MEDIA_CONCURRENCY' not in services['text']['env']
+    assert services['asr']['env']['QWEN3ASR_MAX_INFERENCE_BATCH_SIZE']=='4'
     assert config['global_env']['COMPLIANCE_TASK_DB']==str(tmp_path/'.tmp/task-runtime/tasks.sqlite3')
 
 

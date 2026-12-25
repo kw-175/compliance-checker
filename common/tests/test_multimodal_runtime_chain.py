@@ -35,10 +35,11 @@ from text import api_server as text_server
 from text.config.settings import Settings as TextSettings
 from text.jsonl_utils import write_jsonl
 from video import server as video_server
-from video.application.picture_api_client import PictureApiConfig, PictureComplianceApiClient
+from video.application.picture_api_client import PictureApiConfig
+from video.application.services import analyze_frames
 from video.config.settings import Settings as VideoSettings
 from video.domain.enums import VideoJobStatus
-from video.domain.models import VideoAsset, VideoJob
+from video.domain.models import FrameReference, VideoAsset, VideoJob
 
 picture_server = importlib.import_module("picture.api.app")
 MODULES = {"text": text_server, "audio": audio_server, "picture": picture_server, "video": video_server}
@@ -160,17 +161,17 @@ def test_actual_http_chain_backpressure_lineage_and_restart(monkeypatch, tmp_pat
 
             def execute(self, **kwargs):
                 options = kwargs["options"]
-                client = PictureComplianceApiClient(PictureApiConfig(base_url=urls["picture"],
-                    task_timeout_seconds=20, poll_interval_seconds=.05))
+                config = PictureApiConfig(base_url=urls["picture"], task_timeout_seconds=20, poll_interval_seconds=.05)
+                sample = FrameReference(frame_index=0, pts_ms=0, image_uri=str(frame))
                 inline_audio = AudioExecutor(audio_settings, self.run_id + "_audio_bridge", self.output_dir)
                 # Synthetic media branches, actual HTTP clients. Inline audio never
                 # calls the audio task API; its text parent is the real video task.
                 with ThreadPoolExecutor(max_workers=2) as pool:
-                    frame_job = pool.submit(client.run_frame, image_uri=str(frame), tenant_id="tenant", profile="default",
-                        options=options)
+                    frame_job = pool.submit(analyze_frames, [sample], tenant_id="tenant", profile="default",
+                        options=options, picture_api_config=config)
                     audio_job = pool.submit(inline_audio.execute, [str(package)], operator_id="CMP_008",
                         dataset_name="inline-video", config_overrides=options)
-                    picture = frame_job.result()
+                    [picture] = frame_job.result()
                     audio = audio_job.result()
                 return VideoJob(status=VideoJobStatus.DONE, options=options,
                     asset=VideoAsset(original_uri=kwargs["input_path"], metadata={"picture_job_id": picture.job_id,

@@ -376,11 +376,6 @@ def _mask_polygons(mask: Any, max_points: int = 80, max_contours: int = 8) -> li
         return None
 
 
-def _mask_polygon(mask: Any, max_points: int = 80) -> list[list[float]] | None:
-    polygons = _mask_polygons(mask, max_points=max_points, max_contours=1)
-    return polygons[0] if polygons else None
-
-
 def _mask_stats(mask: Any, bbox: BBoxModel | None = None) -> dict[str, float | int]:
     try:
         import numpy as np
@@ -494,15 +489,9 @@ def _load_video_images(frames: list[VideoFrameModel]) -> list[Any]:
         path = Path(_video_frame_path(frame))
         if not path.is_file():
             raise FileNotFoundError(f"Video frame does not exist: {path}")
-        images.append(Image.open(path).convert("RGB"))
+        with Image.open(path) as image:
+            images.append(image.convert("RGB"))
     return images
-
-
-def _seed_frame_position(track: VideoTrackSeedModel, frame_position_by_id: dict[str, int]) -> int:
-    for region in track.seed_regions:
-        if region.frame_id and region.frame_id in frame_position_by_id:
-            return int(frame_position_by_id[region.frame_id])
-    return 0
 
 
 def _seed_region(track: VideoTrackSeedModel, frame_by_id: dict[str, VideoFrameModel]) -> RegionModel | None:
@@ -538,19 +527,21 @@ def _video_output_points(
     outputs: dict[str, Any],
     frame: VideoFrameModel,
     *,
-    image_path: str,
+    image_size: tuple[int, int],
     return_masks: bool,
     return_polygons: bool,
+    seed_obj_id: int | None = None,
 ) -> list[dict[str, Any]]:
     boxes = _to_list(outputs.get("out_boxes_xywh"))
     obj_ids = _to_list(outputs.get("out_obj_ids"))
     scores = _to_list(outputs.get("out_probs")) or _to_list(outputs.get("out_tracker_probs"))
     masks = _video_masks(outputs)
     points: list[dict[str, Any]] = []
-    from PIL import Image
-
-    width, height = Image.open(image_path).size
+    width, height = image_size
     for index, box in enumerate(boxes):
+        obj_id = int(obj_ids[index]) if index < len(obj_ids) else index
+        if seed_obj_id is not None and obj_id != seed_obj_id:
+            continue
         bbox = _absolute_bbox_from_normalized(box, width, height)
         if bbox is None:
             continue
@@ -563,7 +554,7 @@ def _video_output_points(
         mask = masks[index] if index < len(masks) else None
         mask_payload = _mask_payload(
             mask,
-            image_path,
+            _video_frame_path(frame),
             "video_track",
             return_masks=return_masks,
             return_polygons=return_polygons,
@@ -574,7 +565,7 @@ def _video_output_points(
             "frame_index": frame.frame_index,
             "pts_ms": frame.pts_ms,
             "duration_ms": frame.duration_ms,
-            "obj_id": int(obj_ids[index]) if index < len(obj_ids) else index,
+            "obj_id": obj_id,
             "bbox": bbox.model_dump(),
             "confidence": score,
             **mask_payload,
@@ -601,20 +592,6 @@ def _select_seed_obj_id(points: list[dict[str, Any]], seed: RegionModel) -> int 
         return int(obj_id)
     except (TypeError, ValueError):
         return None
-
-
-def _filter_video_points_for_obj(points: list[dict[str, Any]], obj_id: int | None) -> list[dict[str, Any]]:
-    if obj_id is None:
-        return points
-    filtered: list[dict[str, Any]] = []
-    for point in points:
-        try:
-            point_obj_id = int(point.get("obj_id", -1))
-        except (TypeError, ValueError):
-            point_obj_id = -1
-        if point_obj_id == obj_id:
-            filtered.append(point)
-    return filtered
 
 
 def _coherent_video_points(points: list[dict[str, Any]], seed: RegionModel) -> tuple[list[dict[str, Any]], list[str]]:
@@ -1012,6 +989,10 @@ def _video_track_locked(request: VideoTrackRequest) -> dict[str, Any]:
         max_frame_num_to_track = request.max_frame_num_to_track or len(request.frames)
         offload_video_to_cpu = SAM3_VIDEO_OFFLOAD_TO_CPU if request.offload_video_to_cpu is None else bool(request.offload_video_to_cpu)
         tracks: list[dict[str, Any]] = []
+        # Reuse preprocessed frames only inside this request. Each box starts
+        # with a clean tracker state, including when the backend lacks reset_state.
+        inference_state = None
+        reset_state = getattr(model, "reset_state", None)
         for track_index, track in enumerate(request.tracks):
             seed = _seed_region(track, frame_by_id)
             if seed is None:
@@ -1022,18 +1003,19 @@ def _video_track_locked(request: VideoTrackRequest) -> dict[str, Any]:
                     "metadata": {"reason": "no_seed_region"},
                 })
                 continue
-            seed_frame_position = _seed_frame_position(track, frame_position_by_id)
-            seed_frame_position = max(0, min(seed_frame_position, len(request.frames) - 1))
+            seed_frame_position = frame_position_by_id.get(seed.frame_id, 0)
             seed_frame = request.frames[seed_frame_position]
-            seed_image_path = _video_frame_path(seed_frame)
             width, height = images[seed_frame_position].size
             seed_box = _normalized_xywh_box(seed.bbox, width, height)
             with _inference_context():
-                inference_state = model.init_state(
-                    resource_path=images,
-                    offload_video_to_cpu=offload_video_to_cpu,
-                    offload_state_to_cpu=bool(request.offload_state_to_cpu),
-                )
+                if inference_state is None or not callable(reset_state):
+                    inference_state = model.init_state(
+                        resource_path=images,
+                        offload_video_to_cpu=offload_video_to_cpu,
+                        offload_state_to_cpu=bool(request.offload_state_to_cpu),
+                    )
+                else:
+                    reset_state(inference_state)
                 _, prompted_outputs = model.add_prompt(
                     inference_state,
                     frame_idx=seed_frame_position,
@@ -1047,55 +1029,31 @@ def _video_track_locked(request: VideoTrackRequest) -> dict[str, Any]:
                 _video_output_points(
                     prompted_outputs,
                     seed_frame,
-                    image_path=seed_image_path,
+                    image_size=(width, height),
                     return_masks=request.return_masks,
                     return_polygons=request.return_polygons,
                 ),
             )
             seed_obj_id = _select_seed_obj_id(list(points_by_key.values()), seed)
             with _inference_context():
-                for frame_position, outputs in model.propagate_in_video(
-                    inference_state,
-                    start_frame_idx=seed_frame_position,
-                    max_frame_num_to_track=max_frame_num_to_track,
-                    reverse=False,
-                ):
-                    if 0 <= frame_position < len(request.frames):
-                        frame = request.frames[frame_position]
-                        _merge_video_points(
-                            points_by_key,
-                            _filter_video_points_for_obj(
-                                _video_output_points(
-                                    outputs,
-                                    frame,
-                                    image_path=_video_frame_path(frame),
-                                    return_masks=request.return_masks,
-                                    return_polygons=request.return_polygons,
-                                ),
-                                seed_obj_id,
-                            ),
-                        )
-                for frame_position, outputs in model.propagate_in_video(
-                    inference_state,
-                    start_frame_idx=seed_frame_position,
-                    max_frame_num_to_track=max_frame_num_to_track,
-                    reverse=True,
-                ):
-                    if 0 <= frame_position < len(request.frames):
-                        frame = request.frames[frame_position]
-                        _merge_video_points(
-                            points_by_key,
-                            _filter_video_points_for_obj(
-                                _video_output_points(
-                                    outputs,
-                                    frame,
-                                    image_path=_video_frame_path(frame),
-                                    return_masks=request.return_masks,
-                                    return_polygons=request.return_polygons,
-                                ),
-                                seed_obj_id,
-                            ),
-                        )
+                directions = (False, True) if seed_frame_position > 0 else (False,)
+                for reverse in directions:
+                    for frame_position, outputs in model.propagate_in_video(
+                        inference_state,
+                        start_frame_idx=seed_frame_position,
+                        max_frame_num_to_track=max_frame_num_to_track,
+                        reverse=reverse,
+                    ):
+                        if 0 <= frame_position < len(request.frames):
+                            points = _video_output_points(
+                                outputs,
+                                request.frames[frame_position],
+                                image_size=images[frame_position].size,
+                                return_masks=request.return_masks,
+                                return_polygons=request.return_polygons,
+                                seed_obj_id=seed_obj_id,
+                            )
+                            _merge_video_points(points_by_key, points)
             points, quality_flags = _coherent_video_points(list(points_by_key.values()), seed)
             tracks.append({
                 "risk_id": track.risk_id,

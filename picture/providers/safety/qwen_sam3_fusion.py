@@ -1321,35 +1321,6 @@ def _backfill_exposed_upper_body_policy(violation: dict[str, Any]) -> None:
         violation["sam_prompt_text"] = prompts[0] if prompts else "bare torso"
 
 
-def _upper_body_candidate_can_bypass_local_rejection(
-    evidence: dict[str, Any],
-    violation: dict[str, Any],
-    image_width: int,
-    image_height: int,
-) -> bool:
-    if not _is_exposed_upper_body_violation(violation) or not _is_exposed_upper_body_evidence(evidence):
-        return False
-    review = evidence.get("local_review")
-    if not isinstance(review, dict) or _local_review_hard_rejection(review) or review.get("is_authentic_violation") is not True or review.get("is_target_region") is not True or _local_review_explicitly_rejects_torso(review):
-        return False
-    bbox = evidence.get("bbox")
-    if not isinstance(bbox, list) or len(bbox) != 4 or not all(_is_number(item) for item in bbox):
-        return False
-    confidence = float(evidence.get("confidence") or 0.0)
-    if confidence < 0.45:
-        return False
-    area_ratio = _bbox_image_area_ratio([float(item) for item in bbox], image_width, image_height)
-    if area_ratio < 0.01 or area_ratio > 0.85:
-        return False
-    center = violation.get("center_point")
-    if isinstance(center, list) and len(center) == 2 and _is_number(center[0]) and _is_number(center[1]):
-        return _point_near_bbox(float(center[0]), float(center[1]), [float(item) for item in bbox], expand=1.50)
-    rough = _bbox(violation.get("rough_bbox"))
-    if rough is not None:
-        return _bbox_iou([float(item) for item in bbox], rough) >= 0.03
-    return True
-
-
 def _local_review_hard_rejection(review: Any) -> bool:
     if not isinstance(review, dict) or review.get("review_error"):
         return False
@@ -1929,44 +1900,6 @@ def _center_points(value: Any) -> list[list[float]]:
 
 def _normalize_violation_geometry(violation: dict[str, Any], image_width: int, image_height: int) -> dict[str, Any]:
     return violation
-
-
-def _violation_looks_like_qwen_1000_space(violation: dict[str, Any]) -> bool:
-    values: list[float] = []
-    center = violation.get("center_point")
-    if isinstance(center, list) and len(center) == 2 and all(_is_number(item) for item in center):
-        values.extend(float(item) for item in center)
-    for point in _center_points(violation.get("center_points") or []):
-        values.extend(point)
-    bbox = _bbox(violation.get("rough_bbox"))
-    if bbox is not None:
-        x, y, w, h = bbox
-        values.extend([x, y, w, h, x + w, y + h])
-    if not values:
-        return False
-    return min(values) >= -25.0 and max(values) <= 1125.0
-
-
-def _scale_point(value: Any, scale_x: float, scale_y: float) -> list[float] | None:
-    if not isinstance(value, list) or len(value) != 2 or not all(_is_number(item) for item in value):
-        return None
-    return [float(value[0]) * scale_x, float(value[1]) * scale_y]
-
-
-def _scale_bbox(value: Any, scale_x: float, scale_y: float, image_width: int, image_height: int) -> list[float] | None:
-    bbox = _bbox(value)
-    if bbox is None:
-        return None
-    x, y, w, h = bbox
-    x *= scale_x
-    y *= scale_y
-    w *= scale_x
-    h *= scale_y
-    x = max(0.0, min(x, float(image_width)))
-    y = max(0.0, min(y, float(image_height)))
-    w = max(1.0, min(w, float(image_width) - x))
-    h = max(1.0, min(h, float(image_height) - y))
-    return [x, y, w, h]
 
 
 def _bbox(value: Any) -> list[float] | None:

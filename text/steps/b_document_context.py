@@ -195,6 +195,6 @@ def run(
                 )
             ]
 
-    results = map_concurrently(_process_unit, ingest_units, step_name="doc-context")
+    results = map_concurrently(_process_unit, ingest_units, step_name="doc-context", max_workers=settings.llm_max_concurrency)
     logger.info("Document-context build completed: %d documents", len(results))
     return results

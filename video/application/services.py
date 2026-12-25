@@ -6,9 +6,10 @@ import json
 import logging
 import math
 import shutil
+import wave
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from PIL import Image
@@ -47,6 +48,7 @@ class SequenceBundle:
     source_path: str = ""
     fps: float = 0.0
     has_native_audio: bool = False
+    media_info: dict[str, object] = field(default_factory=dict)
 
 
 def write_json(record: object, output_path: Path) -> None:
@@ -287,6 +289,7 @@ def _load_from_video_container(
         str(source.resolve()),
         fps,
         bool(metadata.get("has_audio", False)),
+        media_info=metadata,
     )
 
 
@@ -407,6 +410,26 @@ def extract_audio_track(
     return str(target_path.resolve())
 
 
+def is_silent_native_audio(path: str) -> bool:
+    """Skip ASR only for a complete, nonempty, all-zero PCM16 extraction."""
+    try:
+        with wave.open(path, "rb") as stream:
+            if stream.getsampwidth() != 2 or stream.getnchannels() != 1 or stream.getcomptype() != "NONE":
+                return False
+            remaining = stream.getnframes()
+            if remaining <= 0:
+                return False
+            while remaining:
+                count = min(remaining, 32768)
+                block = stream.readframes(count)
+                if len(block) != count * 2 or block.strip(b"\0"):
+                    return False
+                remaining -= count
+            return True
+    except (OSError, EOFError, wave.Error):
+        return False
+
+
 def analyze_frames(
     frames: list[FrameReference],
     tenant_id: str,
@@ -424,6 +447,8 @@ def analyze_frames(
         "redaction_mode_face": str(options.get("redaction_mode_face", "gaussian_blur")),
     }
     for key in (
+        "_runtime_root_task_id",
+        "_runtime_parent_task_id",
         "enable_total_compliance",
         "enable_text_privacy_detection",
         "enable_text_content_detection",
@@ -539,7 +564,7 @@ def _select_submission_frames(frames: list[FrameReference], difference_threshold
 def _average_hash(path: Path, size: int = 8) -> tuple[int, ...] | None:
     try:
         with Image.open(path) as image:
-            pixels = list(image.convert("L").resize((size, size)).getdata())
+            pixels = image.convert("L").resize((size, size)).tobytes()
     except Exception:
         return None
     avg = sum(pixels) / max(len(pixels), 1)
@@ -594,17 +619,24 @@ def _expand_cached_frame_results(
     return expanded
 
 
+_VIDEO_ROUTES = {
+    RouteType.UNIFIED: VideoRouteType.UNIFIED,
+    RouteType.DOCUMENT: VideoRouteType.SCREENCAST,
+    RouteType.NATURAL: VideoRouteType.NATURAL,
+    RouteType.MIXED: VideoRouteType.MIXED,
+}
+
+
 def derive_segments(frames: list[FrameReference], frame_jobs: list[PictureJob]) -> list[VideoSegment]:
     if not frames or not frame_jobs:
         return []
-    route_map = {RouteType.DOCUMENT: VideoRouteType.SCREENCAST, RouteType.NATURAL: VideoRouteType.NATURAL, RouteType.MIXED: VideoRouteType.MIXED}
     segments: list[VideoSegment] = []
-    current_route = route_map.get(frame_jobs[0].route or RouteType.MIXED, VideoRouteType.MIXED)
+    current_route = _VIDEO_ROUTES.get(frame_jobs[0].route or RouteType.MIXED, VideoRouteType.MIXED)
     current_ids = [frames[0].frame_id]
     start_ms = frames[0].pts_ms
     end_ms = frames[0].pts_ms + int(frames[0].metadata.get("duration_ms", 0))
     for frame, frame_job in zip(frames[1:], frame_jobs[1:]):
-        route = route_map.get(frame_job.route or RouteType.MIXED, VideoRouteType.MIXED)
+        route = _VIDEO_ROUTES.get(frame_job.route or RouteType.MIXED, VideoRouteType.MIXED)
         frame_end_ms = frame.pts_ms + int(frame.metadata.get("duration_ms", 0))
         if route == current_route:
             current_ids.append(frame.frame_id)
@@ -680,8 +712,7 @@ def _compute_iou(left_bbox, right_bbox) -> float:  # type: ignore[no-untyped-def
 def resolve_video_route(frame_jobs: list[PictureJob]) -> VideoRouteType:
     if not frame_jobs:
         return VideoRouteType.MIXED
-    mapping = {RouteType.DOCUMENT: VideoRouteType.SCREENCAST, RouteType.NATURAL: VideoRouteType.NATURAL, RouteType.MIXED: VideoRouteType.MIXED}
-    return Counter(mapping.get(job.route or RouteType.MIXED, VideoRouteType.MIXED) for job in frame_jobs).most_common(1)[0][0]
+    return Counter(_VIDEO_ROUTES.get(job.route or RouteType.MIXED, VideoRouteType.MIXED) for job in frame_jobs).most_common(1)[0][0]
 
 
 def aggregate_policy(frame_jobs: list[PictureJob], profile: str, audio_decision: AudioDecision | None = None) -> VideoPolicyResult:

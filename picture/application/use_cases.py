@@ -536,7 +536,7 @@ def create_orchestrator(
     # 中文说明：这里把所有 provider、policy、storage、repository 一次性装配完成，
     # 让调用方拿到的 orchestrator 已经是可直接执行任务的完整实例。
     return PictureComplianceOrchestrator(
-        router=create_router(settings),
+        router=None,  # Unified detection has no classification stage.
         preprocessor=create_preprocessor(settings),
         ocr_provider=create_ocr_provider(settings, openai_analyzer=openai_analyzer),
         pii_detector=create_pii_detector(settings, openai_analyzer=openai_analyzer),

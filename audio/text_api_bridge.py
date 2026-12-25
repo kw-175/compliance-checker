@@ -182,13 +182,6 @@ def _text_api_headers(settings: Settings) -> dict[str, str]:
     return headers
 
 
-def _normalize_route(value: str) -> str:
-    route = str(value or "").strip().lower()
-    if route in {"api", "bridge", "text_api_bridge", "external_api", "compat"}:
-        return "api"
-    return "local"
-
-
 def _format_seconds(value: float | None) -> str:
     if value is None:
         return "-"
@@ -413,6 +406,7 @@ class AudioTextApiBridgeExecutor:
             source_documents=source_documents,
             text_api_result=text_api_result,
             local_artifacts=paths,
+            text_governance=text_governance,
             config_overrides=config_overrides or {},
         )
         _write_json(report, paths["audio_report"])
@@ -1483,15 +1477,18 @@ class AudioTextApiBridgeExecutor:
         text_api_result: dict[str, Any],
         local_artifacts: dict[str, Path],
         config_overrides: dict[str, Any] | None = None,
+        text_governance: dict[str, list[dict[str, Any]]] | None = None,
     ) -> dict[str, Any]:
         text_artifact_paths = _artifact_paths(text_api_result.get("metadata") or {})
-        intake_records = _read_jsonl(text_artifact_paths.get("intake"))
-        privacy_records = _read_jsonl(text_artifact_paths.get("privacy"))
-        safety_records = _read_jsonl(text_artifact_paths.get("content_safety"))
-        redaction_records = _read_jsonl(text_artifact_paths.get("redaction_plan"))
-        annotation_records = _read_jsonl(text_artifact_paths.get("annotation"))
-        policy_records = _read_jsonl(text_artifact_paths.get("policy"))
-        summary_records = _read_jsonl(text_artifact_paths.get("summary"))
+        if text_governance is None:
+            text_governance = self._load_text_governance_artifacts(text_artifact_paths)
+        intake_records = text_governance["intake"]
+        privacy_records = text_governance["privacy"]
+        safety_records = text_governance["content_safety"]
+        redaction_records = text_governance["redaction_plan"]
+        annotation_records = text_governance["annotation"]
+        policy_records = text_governance["policy"]
+        summary_records = text_governance["summary"]
         audio_text_risk_records = _read_jsonl(local_artifacts.get("audio_text_risk_records"))
         audio_document_assessments = _read_jsonl(local_artifacts.get("audio_document_assessments"))
         audio_policy_decisions = _read_jsonl(local_artifacts.get("audio_policy_decisions"))

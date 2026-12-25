@@ -1,11 +1,16 @@
 from __future__ import annotations
 
 import logging
+from collections import Counter
+from collections.abc import Iterator
+from threading import Event
 from typing import Any
 
 from text.api_clients import OpenAICompatibleComplianceClient, resolve_provider_config
 from text.config.settings import Settings, get_settings
+from text.llm_concurrency import map_concurrently
 from text.models.schemas import (
+    DetectionFinding,
     DocumentContextRecord,
     IngestUnit,
     PrivacyDetectionResult,
@@ -13,7 +18,7 @@ from text.models.schemas import (
 )
 from text.prompt_loader import load_prompt
 from text.steps.adjudication_payloads import compact_privacy_finding_payload, snippet_window
-from text.llm_concurrency import map_concurrently
+from text.steps.fragment_batch import complete_privacy_batch, privacy_batch_size
 
 logger = logging.getLogger(__name__)
 
@@ -273,6 +278,47 @@ def _normalize_records(
     return normalized
 
 
+def _privacy_batches(
+    unit: IngestUnit,
+    findings: list[DetectionFinding],
+    size: int,
+    max_chars: int,
+) -> Iterator[list[DetectionFinding]]:
+    """Keep input order. Ambiguous evidence always gets a separate model call."""
+    if size == 1:
+        for finding in findings:
+            yield [finding]
+        return
+
+    counts = Counter(f.finding_id for f in findings)
+    batch = []
+    chars = 0
+    for finding in findings:
+        span = finding.span
+        eligible = (
+            finding.risk_type in STRONG_PRIVACY_TYPES
+            # A minor's age may need human review even with a deterministic masking policy.
+            and finding.risk_type != "minor_info"
+            and not finding.needs_adjudication
+            and finding.doc_id == unit.doc_id
+            and bool(finding.finding_id.strip())
+            and counts[finding.finding_id] == 1
+            and span is not None and 0 <= span.start < span.end <= len(unit.text)
+        )
+        length = len(snippet_window(unit.text, span.start, span.end)) if eligible else 0
+        if batch and (not eligible or len(batch) == size or chars + length > max_chars):
+            yield batch
+            batch = []
+            chars = 0
+        if eligible:
+            batch.append(finding)
+            chars += length
+        else:
+            yield [finding]
+    if batch:
+        yield batch
+
+
 def run(
     ingest_units: list[IngestUnit],
     privacy_results: list[PrivacyDetectionResult],
@@ -296,16 +342,22 @@ def run(
     client = OpenAICompatibleComplianceClient(settings)
     system_prompt = load_prompt(str(settings.local_privacy_fragment_prompt_path))
 
-    def _process_finding(task):
-        unit, finding = task
+    def _process_finding(
+        unit: IngestUnit,
+        finding: DetectionFinding,
+        row: dict[str, Any] | None,
+    ) -> list[PrivacyFragmentAdjudicationRecord]:
         result = privacy_by_doc.get(unit.doc_id)
         document_context = context_by_doc.get(unit.doc_id)
         try:
-            payload = client.complete_json(
-                task_name="privacy_fragment_adjudication",
-                system_prompt=system_prompt,
-                payload=_payload(unit, finding, document_context, provider.max_chars),
-            )
+            if row is None:
+                payload = client.complete_json(
+                    task_name="privacy_fragment_adjudication",
+                    system_prompt=system_prompt,
+                    payload=_payload(unit, finding, document_context, provider.max_chars),
+                )
+            else:
+                payload = {"adjudications": [row]}
             records = _normalize_records(
                 unit,
                 result.model_copy(update={"findings": [finding]}),
@@ -321,11 +373,26 @@ def run(
             logger.warning("Local privacy fragment adjudication failed for %s/%s: %s", unit.doc_id, finding.finding_id, exc)
             return [_degraded_review_record(unit, finding, document_context, str(exc))]
 
+    batch_size = privacy_batch_size(settings)
+    batch_disabled = Event()
+
+    def _process_batch(task: tuple[IngestUnit, list[DetectionFinding]]) -> list[PrivacyFragmentAdjudicationRecord]:
+        unit, findings = task
+        rows = {}
+        if len(findings) > 1 and not batch_disabled.is_set():
+            rows = complete_privacy_batch(client, unit, findings, context_by_doc.get(unit.doc_id))
+            if not rows:
+                # Stop scheduling new batch requests if the gateway rejects the format.
+                batch_disabled.set()
+        records = []
+        for finding in findings:
+            records.extend(_process_finding(unit, finding, rows.get(finding.finding_id)))
+        return records
+
     tasks = []
     for unit in ingest_units:
         result = privacy_by_doc.get(unit.doc_id)
-        if result is None or not result.findings:
-            continue
-        for finding in result.findings:
-            tasks.append((unit, finding))
-    return map_concurrently(_process_finding, tasks, step_name="privacy-frag")
+        if result:
+            batches = _privacy_batches(unit, result.findings, batch_size, provider.max_chars)
+            tasks.extend((unit, batch) for batch in batches)
+    return map_concurrently(_process_batch, tasks, step_name="privacy-frag", max_workers=settings.llm_max_concurrency)

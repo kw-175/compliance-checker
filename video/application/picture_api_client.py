@@ -145,8 +145,10 @@ class PictureComplianceApiClient:
             deadline = time.monotonic() + max(1, self.config.task_timeout_seconds)
             parent_id = str(options.get("_runtime_parent_task_id") or Path(image_uri).parent)
             root_id = str(options.get("_runtime_root_task_id") or parent_id)
-            task_options = {key: value for key, value in options.items()
-                            if key not in {"idempotency_key", "platform_task_id", "root_task_id", "parent_task_id"}}
+            task_options = {
+                key: value for key, value in options.items()
+                if not key.startswith("_runtime_") and key not in {"idempotency_key", "platform_task_id"}
+            }
             task_options.update(root_task_id=root_id, parent_task_id=parent_id)
             task_options["idempotency_key"] = child_task_key("video-frame", parent_id, Path(image_uri).read_bytes(),
                 {"tenant_id": tenant_id, "profile": profile, "image_uri": image_uri, "options": task_options})

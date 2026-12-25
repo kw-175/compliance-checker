@@ -15,7 +15,14 @@ from text.engines.privacy_decision_engine import aggregate_privacy_document, dec
 from text.engines.privacy_policy_engine import load_privacy_policies, match_privacy_policy_hits
 from text.engines.privacy_rule_engine import load_privacy_entity_catalog, privacy_rule_hit
 from text.jsonl_utils import write_jsonl, write_single_jsonl
-from text.models.schemas import DispositionLevel, RunSummaryRecord
+from text.models.schemas import (
+    ContentCandidateWindowRecord,
+    DispositionLevel,
+    DocumentContextRecord,
+    IngestUnit,
+    PrivacyDetectionResult,
+    RunSummaryRecord,
+)
 from text.steps import (
     a_source_intake,
     b_document_context,
@@ -27,6 +34,7 @@ from text.steps import (
     d_content_document_assessment,
     d_privacy_document_assessment,
     downstream_annotation_export,
+    f_privacy_detection,
     h_evidence_aggregation,
     i_policy_decision,
     privacy_review,
@@ -74,11 +82,15 @@ class APICompliancePipeline:
         if not ingest_units:
             return self._empty_output(artifact_paths, active_profile, provider_meta)
 
-        document_contexts = self._build_document_contexts(ingest_units, provider_meta)
+        document_contexts, local_privacy, local_windows = self._prepare_local_inputs(
+            ingest_units, active_profile, provider_meta,
+        )
         write_jsonl(document_contexts, artifact_paths["document_context"])
 
         if active_profile == PipelineProfile.PRIVACY_ONLY:
-            privacy_results = api_privacy_detection.run(ingest_units, self.settings, document_contexts=document_contexts)
+            privacy_results = api_privacy_detection.run(
+                ingest_units, self.settings, document_contexts=document_contexts, local_results=local_privacy,
+            )
             write_jsonl(privacy_results, artifact_paths["privacy"])
             privacy_fragment_adjudications = c_privacy_fragment_adjudication.run(
                 ingest_units,
@@ -129,10 +141,9 @@ class APICompliancePipeline:
             )
 
         if active_profile == PipelineProfile.SAFETY_ONLY:
-            content_candidate_windows = []
+            content_candidate_windows = local_windows
             localized_fragments = []
             if provider_meta["mode"] == "local_model":
-                content_candidate_windows = b_content_candidate_windows.run(ingest_units, document_contexts, self.settings)
                 write_jsonl(content_candidate_windows, artifact_paths["content_candidate_windows"])
                 localized_fragments, safety_results = b_content_fragment_localization.run(
                     ingest_units,
@@ -193,10 +204,9 @@ class APICompliancePipeline:
             )
 
         def _run_content_chain():
-            content_candidate_windows = []
+            content_candidate_windows = local_windows
             localized_fragments = []
             if provider_meta["mode"] == "local_model":
-                content_candidate_windows = b_content_candidate_windows.run(ingest_units, document_contexts, self.settings)
                 write_jsonl(content_candidate_windows, artifact_paths["content_candidate_windows"])
                 localized_fragments, safety_results = b_content_fragment_localization.run(
                     ingest_units,
@@ -241,7 +251,9 @@ class APICompliancePipeline:
             )
 
         def _run_privacy_chain():
-            privacy_results = api_privacy_detection.run(ingest_units, self.settings, document_contexts=document_contexts)
+            privacy_results = api_privacy_detection.run(
+                ingest_units, self.settings, document_contexts=document_contexts, local_results=local_privacy,
+            )
             write_jsonl(privacy_results, artifact_paths["privacy"])
             privacy_fragment_adjudications = c_privacy_fragment_adjudication.run(
                 ingest_units,
@@ -1098,92 +1110,6 @@ class APICompliancePipeline:
             },
         )
 
-    def _output_from_partial_findings(
-        self,
-        *,
-        profile: PipelineProfile,
-        ingest_units: list,
-        artifact_paths: dict[str, Path],
-        downstream_export_dir: Path,
-        provider_meta: dict[str, str],
-        safety_results: list,
-        privacy_results: list,
-    ) -> ComplianceOutput:
-        decision = UnifiedDecision.ALLOW
-        review_suggestions: list[str] = []
-
-        if safety_results:
-            for result in safety_results:
-                if result.status.value == "flagged":
-                    decision = UnifiedDecision.REJECT
-                elif result.status.value == "hard_case" and decision != UnifiedDecision.REJECT:
-                    decision = UnifiedDecision.REVIEW
-                if result.status.value in {"flagged", "hard_case"}:
-                    review_suggestions.append(f"{result.doc_id}: {result.summary}")
-
-        if privacy_results:
-            privacy_hits = [result for result in privacy_results if result.findings]
-            if privacy_hits and decision == UnifiedDecision.ALLOW:
-                decision = UnifiedDecision.QUARANTINE
-            for result in privacy_hits:
-                review_suggestions.append(f"{result.doc_id}: {result.summary}")
-
-        disposition = self._disposition_for_partial_decision(decision)
-        counts_by_disposition = {disposition.value: len(ingest_units)} if ingest_units else {}
-        counts_by_decision = {decision.value: len(ingest_units)} if ingest_units else {}
-        explanation_summary = (
-            f"Processed {len(ingest_units)} cleaned documents with {provider_meta['label']} "
-            f"for the {profile.value} workflow."
-        )
-        artifact_metadata = self._artifact_path_metadata(artifact_paths, downstream_export_dir)
-        summary_record = RunSummaryRecord(
-            run_id=self.run_id,
-            processed_documents=len(ingest_units),
-            overall_disposition=disposition,
-            unified_decision=decision,
-            trust_level=TrustLevel.FULL,
-            counts_by_disposition=counts_by_disposition,
-            counts_by_decision=counts_by_decision,
-            artifact_paths=artifact_metadata,
-            review_suggestions=review_suggestions[:20],
-            explanation_summary=explanation_summary,
-            metadata={
-                "execution_mode": provider_meta["mode"],
-                "pipeline_profile": profile.value,
-                "provider_base_url": provider_meta["base_url"],
-                "provider_model": provider_meta["model"],
-                "api_base_url": self.settings.api_compliance_base_url,
-                "api_model": self.settings.api_compliance_model,
-                "local_base_url": self.settings.local_compliance_base_url,
-                "local_model": self.settings.local_compliance_model,
-            },
-        )
-        write_single_jsonl(summary_record, artifact_paths["summary"])
-
-        return ComplianceOutput(
-            pipeline_run_id=self.run_id,
-            modality=Modality.TEXT,
-            decision=decision,
-            trust_level=TrustLevel.FULL,
-            annotation_package_uri=str(artifact_paths["annotation"]),
-            audit_package_uri=str(artifact_paths["audit"]),
-            review_suggestions=summary_record.review_suggestions,
-            explanation_summary=explanation_summary,
-            legacy_decision={
-                "overall_disposition": disposition.value,
-                "overall_decision": decision.value,
-                "counts_by_disposition": counts_by_disposition,
-                "counts_by_decision": counts_by_decision,
-                "documents": [],
-            },
-            metadata={
-                "artifact_paths": artifact_metadata,
-                "execution_mode": provider_meta["mode"],
-                "pipeline_profile": profile.value,
-                "document_views": [],
-            },
-        )
-
     def _empty_output(self, artifact_paths: dict[str, Path], profile: PipelineProfile, provider_meta: dict[str, str]) -> ComplianceOutput:
         downstream_export_dir = self.output_dir / "10_annotation_exports"
         artifact_metadata = self._artifact_path_metadata(artifact_paths, downstream_export_dir)
@@ -1241,10 +1167,27 @@ class APICompliancePipeline:
                 "label": "heuristic compliance operators",
             }
 
-    def _build_document_contexts(self, ingest_units: list, provider_meta: dict[str, str]) -> list:
+    def _prepare_local_inputs(
+        self, ingest_units: list[IngestUnit], profile: PipelineProfile, provider_meta: dict[str, str],
+    ) -> tuple[list[DocumentContextRecord], list[PrivacyDetectionResult] | None, list[ContentCandidateWindowRecord]]:
         if provider_meta["mode"] != "local_model":
-            return []
-        return b_document_context.run(ingest_units, self.settings)
+            return [], None, []
+
+        # Guard and Presidio use separate services. Both read the original text,
+        # while Qwen builds the context used later for filtering and localization.
+        privacy = None
+        windows = None
+        with ThreadPoolExecutor(max_workers=2, thread_name_prefix="recall") as pool:
+            if profile != PipelineProfile.SAFETY_ONLY and self.settings.enable_presidio:
+                privacy = pool.submit(f_privacy_detection.run, ingest_units, self.settings)
+            if profile != PipelineProfile.PRIVACY_ONLY:
+                windows = pool.submit(b_content_candidate_windows.recall, ingest_units, self.settings)
+            contexts = b_document_context.run(ingest_units, self.settings)
+
+        local_privacy = privacy.result() if privacy is not None else None
+        local_windows = windows.result() if windows is not None else []
+        b_content_candidate_windows.attach_context(local_windows, contexts)
+        return contexts, local_privacy, local_windows
 
     def _normalize_profile(self, profile: str | PipelineProfile) -> PipelineProfile:
         if isinstance(profile, PipelineProfile):
@@ -1254,12 +1197,3 @@ class APICompliancePipeline:
         except ValueError:
             logger.warning("Unknown API pipeline profile '%s', fallback to full", profile)
             return PipelineProfile.FULL
-
-    def _disposition_for_partial_decision(self, decision: UnifiedDecision) -> DispositionLevel:
-        if decision == UnifiedDecision.REJECT:
-            return DispositionLevel.P4
-        if decision == UnifiedDecision.REVIEW:
-            return DispositionLevel.P3
-        if decision == UnifiedDecision.QUARANTINE:
-            return DispositionLevel.P1
-        return DispositionLevel.P0

@@ -1393,3 +1393,40 @@ def test_clip_moderation_risks_are_merged_when_enabled(monkeypatch: pytest.Monke
     assert result.status == VideoJobStatus.DONE
     assert any(risk.source_modality == "video_clip" and risk.category == "content.graphic_violence" for risk in result.risk_annotations)
     assert any(track["source_modality"] == "video_clip" for track in result.risk_tracks)
+
+
+def test_sam3_reuses_only_frame_data_and_prompts_on_the_best_seed(monkeypatch, tmp_path):
+    calls = []
+    for i in range(2):
+        Image.new("RGB", (100, 80)).save(tmp_path / f"{i}.png")
+
+    class Model:
+        def init_state(self, **kwargs):
+            calls.append("init")
+            return {}
+
+        def reset_state(self, state):
+            calls.append("reset")
+            state.clear()
+
+        def add_prompt(self, state, frame_idx, boxes_xywh, box_labels):
+            assert not state
+            state["seed"] = frame_idx
+            calls.append(frame_idx)
+            return frame_idx, {"out_obj_ids": [1], "out_probs": [0.95], "out_boxes_xywh": boxes_xywh}
+
+        def propagate_in_video(self, state, **kwargs):
+            return iter(())
+
+    monkeypatch.setattr(sam3_api, "_get_video_runtime", lambda: {"model": Model(), "device": "cpu", "checkpoint_path": "fake"})
+    monkeypatch.setattr(sam3_api, "_inference_context", sam3_api.nullcontext)
+    frames = [sam3_api.VideoFrameModel(frame_id=str(i), frame_index=i, pts_ms=i * 250, image_path=str(tmp_path / f"{i}.png"))
+              for i in range(2)]
+    bbox = sam3_api.BBoxModel(x=10, y=10, w=30, h=20)
+    seeds = [sam3_api.RegionModel(frame_id=str(i), bbox=bbox, confidence=0.6 + 0.2 * i) for i in range(2)]
+    tracks = [sam3_api.VideoTrackSeedModel(risk_id="a", seed_regions=seeds),
+              sam3_api.VideoTrackSeedModel(risk_id="b", seed_regions=seeds[:1])]
+    request = sam3_api.VideoTrackRequest(frames=frames, tracks=tracks, return_masks=False)
+    result = sam3_api._video_track_sync(request)
+    assert calls == ["init", 1, "reset", 0]
+    assert [t["points"][0]["frame_id"] for t in result["tracks"]] == ["1", "0"]

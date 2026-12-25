@@ -4,6 +4,7 @@ import asyncio
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
 from PIL import Image
 
 from ops import qwen3asr_vllm_adapter as asr
@@ -136,3 +137,14 @@ def test_asr_segment_seconds_zero_keeps_whole_audio_behavior(monkeypatch):
     assert model.calls == ["/tmp/x.wav"]
     assert response["segments"][0]["metadata"]["timestamp_granularity"] == "whole_audio"
     assert (response["segments"][0]["start_time"], response["segments"][0]["end_time"]) == (0.0, 12.0)
+
+
+def test_asr_does_not_silently_lose_segments_in_a_short_batch(monkeypatch):
+    model = _FakeAsrModel()
+    chunks = [(np.zeros(16000), i, i + 1) for i in range(5)]
+    monkeypatch.setattr(asr, "_split_audio", lambda path, seconds: chunks)
+    monkeypatch.setitem(__import__("sys").modules, "qwen_asr.inference.utils", SimpleNamespace(SAMPLE_RATE=16000))
+    monkeypatch.setattr(model, "transcribe", lambda audio: [SimpleNamespace(text="ok")] * 4)
+    request = asr.TranscribeRequest(source_id="s1", audio_path="/tmp/test.wav")
+    with pytest.raises(ValueError, match="zip"):
+        asr._chunked_segments(model, request)

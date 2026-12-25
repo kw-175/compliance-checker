@@ -18,6 +18,7 @@ def evaluate_policy(
     profile: str = "default_cn_enterprise",
     operator_selection: ComplianceOperatorSelection | None = None,
     preserved_targets: list[PreservedTrainingTarget] | None = None,
+    incomplete_stages: tuple[str, ...] = (),
 ) -> VideoGovernancePolicyResult:
     """Evaluate enabled operator findings; disabled operators are training targets."""
     preserved_targets = preserved_targets or []
@@ -66,6 +67,13 @@ def evaluate_policy(
             requires_transformation = True
             reason_codes.append(f"PLAN_REDACTION_FOR_ENABLED_OPERATOR_{_code(category)}")
             matched_rules.append("redact_enabled_privacy_operator")
+
+    if incomplete_stages:
+        decision = _raise_decision(decision, VideoGovernanceDecision.REVIEW_REQUIRED)
+        requires_review = True
+        allow_original = False
+        matched_rules.append("incomplete_detection")
+        reason_codes.extend(f"INCOMPLETE_{stage.upper()}" for stage in incomplete_stages)
 
     return VideoGovernancePolicyResult(
         decision=decision,

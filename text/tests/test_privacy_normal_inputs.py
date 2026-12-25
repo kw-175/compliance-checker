@@ -113,3 +113,71 @@ def test_pronoun_substrings_are_not_personal_context(text, settings):
 def test_family_email_is_one_combination_attribute(settings):
     findings = detect("姓名：张文博。家庭住址：示例市育才路18号。监护人邮箱：wenbo@example.com。", settings)
     assert {"person_name", "address", "parent_contact", "combined_identity"} <= {f.risk_type for f in findings}
+
+
+def test_privacy_recall_overlaps_context_and_runs_once(tmp_path, settings, monkeypatch):
+    import threading
+    from text.api_pipeline import APICompliancePipeline
+    from text.steps import b_document_context
+
+    started = threading.Event()
+    release = threading.Event()
+    calls = []
+    original = f_privacy_detection.run
+
+    def recall(units, config):
+        calls.append("recall")
+        started.set()
+        assert release.wait(3)
+        return original(units, config)
+
+    def context(units, config):
+        assert started.wait(3)
+        release.set()
+        return [b_document_context._heuristic_context(item) for item in units]
+
+    source = tmp_path / "ordinary.txt"
+    source.write_text("这里是一段普通的教学材料。")
+    monkeypatch.setattr(f_privacy_detection, "run", recall)
+    monkeypatch.setattr(b_document_context, "run", context)
+    settings.enable_presidio = True
+    monkeypatch.setattr(f_privacy_detection, "_call_presidio_analyzer", lambda *a: ([], ""))
+    pipeline = APICompliancePipeline(settings)
+    pipeline.execute([str(source)], profile="privacy_only")
+    assert calls == ["recall"]
+
+
+@pytest.mark.parametrize("workers, budget", [(1, 8), (8, 1)])
+def test_fragment_concurrency_respects_request_and_preserves_order(settings, monkeypatch, workers, budget):
+    import threading
+    from text.steps import c_privacy_fragment_adjudication as stage
+
+    sample = unit("电话：13900001234，邮箱：sample@example.org。")
+    result = api_privacy_detection.run([sample], settings)[0]
+    ids = [f.finding_id for f in result.findings]
+    assert len(ids) >= 2
+
+    threads = []
+
+    def complete(self, *, task_name, system_prompt, payload):
+        threads.append(threading.get_ident())
+        assert len(payload["findings"]) == 1
+        finding_id = payload["findings"][0]["finding_id"]
+        if finding_id == ids[0]:
+            raise RuntimeError("one failed request")
+        return {"adjudications": [{"finding_id": finding_id, "governance_action": "redact"}]}
+
+    monkeypatch.setattr(stage.OpenAICompatibleComplianceClient, "complete_json", complete)
+    monkeypatch.setenv("COMPLIANCE_LLM_MAX_CONCURRENCY", "8")
+    monkeypatch.setenv("COMPLIANCE_RESOURCE_QWEN_CONCURRENCY", str(budget))
+    settings.llm_max_concurrency = workers
+    rows = stage.run([sample], [result], [], settings)
+    assert set(threads) == {threading.get_ident()}
+    assert [r.finding_id for r in rows] == ids
+    assert [r.is_degraded for r in rows] == [True] + [False] * (len(ids) - 1)
+
+    from common.enums import TrustLevel
+    from text.steps import i_policy_decision
+
+    [policy] = i_policy_decision.run([sample], [], [], settings, privacy_fragment_adjudications=rows)
+    assert policy.trust_level == TrustLevel.DEGRADED

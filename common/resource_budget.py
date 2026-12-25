@@ -5,7 +5,7 @@ lock, but cannot guarantee cancellation of work already accepted by a remote mod
 """
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import fcntl
 import math
 import os
@@ -122,6 +122,11 @@ class ResourcePermit:
         self._close()
 
 
+def model_capacity(resource: str) -> int:
+    """The configured cross-process RPC limit, including callers outside this worker."""
+    return int(os.environ.get(f"COMPLIANCE_RESOURCE_{resource.upper()}_CONCURRENCY", "1"))
+
+
 @contextmanager
 def model_permit(resource: str, *, timeout: float) -> Iterator[ResourcePermit]:
     """Resolve shared settings lazily; no filesystem work or threads on import.
@@ -132,6 +137,14 @@ def model_permit(resource: str, *, timeout: float) -> Iterator[ResourcePermit]:
     database = Path(os.environ.get("COMPLIANCE_TASK_DB", "").strip() or
         Path(__file__).resolve().parents[1] / ".tmp/task-runtime/tasks.sqlite3")
     directory = os.environ.get("COMPLIANCE_RESOURCE_DIR", "").strip() or str(database.parent / "resource-locks")
-    capacity = int(os.environ.get(f"COMPLIANCE_RESOURCE_{resource.upper()}_CONCURRENCY", "1"))
-    with ResourcePermit(directory, resource, capacity=capacity, timeout=timeout) as permit:
-        yield permit
+    capacity = model_capacity(resource)
+    with ExitStack() as locks:
+        # Only the picture and video launch profiles set this sublimit. Wait
+        # for it first so queued media calls never occupy shared Qwen slots.
+        media_limit = os.environ.get("COMPLIANCE_RESOURCE_QWEN_MEDIA_CONCURRENCY")
+        if resource == "qwen" and media_limit:
+            media = locks.enter_context(ResourcePermit(
+                directory, "qwen_media", capacity=int(media_limit), timeout=timeout,
+            ))
+            timeout = media.remaining()
+        yield locks.enter_context(ResourcePermit(directory, resource, capacity=capacity, timeout=timeout))

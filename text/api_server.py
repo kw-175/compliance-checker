@@ -12,6 +12,7 @@ from typing import Any
 
 from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from pydantic import TypeAdapter
 
 from starlette.concurrency import run_in_threadpool
 from common.contracts import ComplianceOutput
@@ -22,7 +23,7 @@ from common.task_store import IdentityConflict, QueueFull, TaskRecord
 from text.api_clients import resolve_provider_config
 from text.api_content_safety_service import check_content_safety
 from text.api_pipeline import APICompliancePipeline
-from text.config.settings import get_settings
+from text.config.settings import PrivacyFragmentBatchSize, get_settings
 from text.jsonl_utils import read_jsonl, write_jsonl
 from text.models.schemas import (
     CheckRequest,
@@ -210,6 +211,9 @@ def _settings_with_overrides(config_overrides: dict[str, Any]):
     for key, value in list(valid_overrides.items()):
         if key.endswith("_path") or key in {"work_dir", "upload_dir"}:
             valid_overrides[key] = Path(value)
+        elif key == "local_privacy_fragment_batch_size":
+            # model_copy does not validate overrides against the environment setting's bounds.
+            valid_overrides[key] = TypeAdapter(PrivacyFragmentBatchSize).validate_python(value)
     return settings.model_copy(update=valid_overrides)
 
 
