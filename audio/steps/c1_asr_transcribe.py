@@ -99,6 +99,7 @@ def _candidate_transcript_paths(record: NormalizedAudioRecord) -> list[tuple[Pat
 def _segment_payload(row: dict[str, Any], record: NormalizedAudioRecord, sidecar_path: Path) -> dict[str, Any]:
     text = str(row.get("text") or row.get("transcript") or row.get("asr_text") or "")
     end_time = row.get("end_time", row.get("end", record.duration_seconds))
+    metadata = row.get("metadata") if isinstance(row.get("metadata"), dict) else {}
     payload: dict[str, Any] = {
         "source_id": record.source_id,
         "start_time": float(row.get("start_time", row.get("start", 0.0)) or 0.0),
@@ -108,6 +109,10 @@ def _segment_payload(row: dict[str, Any], record: NormalizedAudioRecord, sidecar
         "engine_name": str(row.get("engine_name") or row.get("engine") or "sidecar"),
         "language": str(row.get("language", "")),
         "metadata": {
+            "timestamp_granularity": str(
+                row.get("timestamp_granularity") or
+                metadata.get("timestamp_granularity") or "segment"
+            ),
             "sidecar_path": str(sidecar_path),
             "sidecar_audio_id": str(row.get("audio_id", "")),
             "sidecar_source_id": str(row.get("source_id", "")),

@@ -121,6 +121,7 @@ class Settings(BaseSettings):
 
     # Audio redaction rendering settings. The bridge always writes a redaction
     # span plan; rendering modified audio is opt-in.
+    audio_risk_alignment_enabled: bool = Field(default=False)
     audio_redaction_enabled: bool = Field(default=False)
     audio_redaction_padding_ms: int = Field(default=200)
     audio_redaction_min_confidence: float = Field(default=0.0)

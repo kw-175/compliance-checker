@@ -298,3 +298,29 @@ def test_openapi_probe_checks_each_services_required_capability(config,tmp_path,
     body=json.dumps({'paths':{p:{} for p in paths}}).encode()
     monkeypatch.setattr(stack.urllib.request,'urlopen',lambda *a,**kw:io.BytesIO(body))
     assert stack.http_probe(item,'/openapi.json')[0] is expected
+
+
+def test_asr_profiles_preflight_and_verify_configured_aligner(tmp_path, monkeypatch):
+    import io
+
+    model = tmp_path / "nas" / "Qwen3-ForcedAligner-0.6B"
+    monkeypatch.setenv("QWEN3ASR_RISK_ALIGNER", str(model))
+    cfg = stack.load_config(ROOT / "scripts/compliance_stack_config.json", tmp_path, ROOT)
+    for profile in ("all", "video", "audio"):
+        assert "asr" in cfg["profiles"][profile]
+    for name in ("audio", "video"):
+        assert cfg["services"][name]["env"]["COMPLIANCE_AUDIO_RISK_ALIGNMENT_ENABLED"] == "true"
+    spec = stack.specification("asr", cfg, tmp_path, ROOT)
+    assert str(model / "model.safetensors") in spec["required_paths"]
+    with pytest.raises(stack.StackError, match="Qwen3-ForcedAligner-0.6B/model.safetensors"):
+        stack.check_files([spec], ROOT, tmp_path)
+
+    payload = {"status": "ready", "loaded": True}
+    monkeypatch.setattr(stack.urllib.request, "urlopen", lambda *a, **kw: io.BytesIO(json.dumps(payload).encode()))
+    assert not stack.http_probe(spec, "/ready")[0]
+    payload.update(risk_aligner=str(model), risk_aligner_loaded=False)
+    assert not stack.http_probe(spec, "/ready")[0]
+    payload["risk_aligner_loaded"] = True
+    assert stack.http_probe(spec, "/ready")[0]
+    payload["risk_aligner"] = str(model.parent / "stale")
+    assert not stack.http_probe(spec, "/ready")[0]

@@ -1,6 +1,11 @@
 from __future__ import annotations
 
+import hashlib
 import os
+import re
+from collections import OrderedDict
+from functools import lru_cache
+from pathlib import Path
 from threading import Lock
 from typing import Any
 
@@ -25,6 +30,11 @@ RETURN_TIME_STAMPS = os.getenv("QWEN3ASR_RETURN_TIME_STAMPS", "false").lower() i
 # 无强制对齐时，按低能量边界把音频切成约 N 秒的分段并批量转写，得到分段级时间戳；0 表示整段转写。
 SEGMENT_SECONDS = max(0.0, float(os.getenv("QWEN3ASR_SEGMENT_SECONDS", "20")))
 
+RISK_ALIGNER = os.getenv("QWEN3ASR_RISK_ALIGNER", "").strip()
+QUALITY_CHECKS = os.getenv("QWEN3ASR_QUALITY_CHECKS", "false").lower() in {"1", "true", "yes"}
+CACHE_SIZE = max(0, int(os.getenv("QWEN3ASR_CACHE_SEGMENTS", "0")))
+# Protected by _infer_lock. Only successful transcription data lives here, never task IDs or policy.
+_transcripts: OrderedDict[bytes, tuple[str, str]] = OrderedDict()
 _model = None
 _lock = Lock()
 # vLLM 离线引擎的 generate 不是线程安全的，转写请求在线程池中串行执行。
@@ -68,6 +78,14 @@ def load_model():
         return _model
 
 
+def _risk_alignment_status() -> dict[str, Any]:
+    return {
+        "risk_alignment": bool(RISK_ALIGNER),
+        "risk_aligner": RISK_ALIGNER or None,
+        "risk_aligner_loaded": _risk_aligner.cache_info().currsize > 0,
+    }
+
+
 @app.get("/health")
 async def health() -> dict[str, Any]:
     return {
@@ -88,13 +106,26 @@ async def health() -> dict[str, Any]:
         "forced_aligner": FORCED_ALIGNER,
         "return_time_stamps": RETURN_TIME_STAMPS,
         "segment_seconds": SEGMENT_SECONDS,
+        **_risk_alignment_status(),
+        "cache_segments": CACHE_SIZE,
+        "quality_checks": QUALITY_CHECKS,
     }
+
+
+def _load_ready_models() -> None:
+    load_model()
+    if RISK_ALIGNER and not _risk_aligner.cache_info().currsize:
+        # Share the same model and GPU lock as /align, including during concurrent probes.
+        with _infer_lock:
+            _risk_aligner()
 
 
 @app.get("/ready")
 async def ready() -> dict[str, Any]:
     try:
-        load_model()
+        await run_in_threadpool(_load_ready_models)
+    except HTTPException:
+        raise
     except Exception as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     return {
@@ -103,6 +134,7 @@ async def ready() -> dict[str, Any]:
         "model": MODEL_PATH,
         "backend": "vllm",
         "loaded": True,
+        **_risk_alignment_status(),
         "gpu_memory_utilization": GPU_MEMORY_UTILIZATION,
         "max_inference_batch_size": MAX_INFERENCE_BATCH_SIZE,
         "max_new_tokens": MAX_NEW_TOKENS,
@@ -154,6 +186,7 @@ def _item_bounds(item: Any, default_start: float, default_end: float) -> tuple[f
 def _segment_metadata(timestamp_granularity: str) -> dict[str, Any]:
     return {
         "asr_backend": "qwen3-asr-vllm",
+        "confidence_source": "unavailable",
         "timestamp_granularity": timestamp_granularity,
         "gpu_memory_utilization": GPU_MEMORY_UTILIZATION,
         "max_inference_batch_size": MAX_INFERENCE_BATCH_SIZE,
@@ -181,29 +214,179 @@ def _split_audio(audio_path: str, segment_seconds: float) -> list[tuple[Any, flo
     return chunks
 
 
+def _quality_issue(wav, rate: int, text: str) -> str:
+    import numpy as np
+
+    if not text:
+        return "missing"
+    compact = re.sub(r"[\W_]+", "", text)
+    if re.search(r"(.{2,24})\1{5,}", compact):
+        return "repetition"
+    # A short, explicitly labelled mainland mobile number is worth another
+    # decode. Do not treat a cut at the end of a window as a missing digit.
+    if re.search(r"手机号(?:码)?[是为：:\s]*[1幺一][0-9零〇幺一二两三四五六七八九]{8,9}[。；！？]", text):
+        return "incomplete_phone"
+    # Count active frames rather than penalizing a short utterance surrounded by pauses.
+    frame = rate // 50
+    frames = wav[:len(wav) // frame * frame].reshape(-1, frame)
+    active = np.count_nonzero(np.max(np.abs(frames), axis=1) > 0.01) / 50
+    if active >= 6 and len(compact) < active * 0.5:
+        return "sparse"
+    return ""
+
+
+def _retry_chunk(model, wav, rate: int) -> str:
+    """Retry just the suspect window, splitting near a quiet midpoint."""
+    import numpy as np
+
+    parts = [wav]
+    if len(wav) >= 4 * rate:
+        frame = rate // 50
+        middle = len(wav) // 2
+        region = wav[middle - rate:middle + rate].reshape(-1, frame)
+        split = middle - rate + int(np.argmin(np.mean(region ** 2, axis=1))) * frame
+        parts = [wav[:split], wav[split:]]
+    results = model.transcribe(audio=[(part, rate) for part in parts])
+    texts = []
+    for part, result in zip(parts, results or [], strict=True):
+        text = str(result.text or "").strip()
+        if np.any(part) and _quality_issue(part, rate, text):
+            return ""
+        texts.append(text)
+    return " ".join(texts).strip()
+
+
 def _chunked_segments(model: Any, request: TranscribeRequest) -> list[dict[str, Any]]:
+    import numpy as np
     from qwen_asr.inference.utils import SAMPLE_RATE
 
     chunks = _split_audio(request.audio_path, SEGMENT_SECONDS)
-    results = model.transcribe(audio=[(chunk, SAMPLE_RATE) for chunk, _, _ in chunks])
-    segments = []
-    for (_, start_time, end_time), result in zip(chunks, results or [], strict=True):
-        text = str(getattr(result, "text", "") or "").strip()
-        if not text:
+    active = []
+    pending = {}
+    decoded = {}
+    for index, (wav, start, end) in enumerate(chunks):
+        if QUALITY_CHECKS and not np.any(wav):
             continue
-        segments.append(
-            {
-                "source_id": request.source_id,
-                "start_time": round(start_time, 3),
-                "end_time": round(end_time, 3),
-                "text": text,
-                "confidence": 0.9,
-                "engine_name": "qwen3-asr-vllm",
-                "language": str(getattr(result, "language", "") or ""),
-                "metadata": {**_segment_metadata("chunk"), "segment_seconds": SEGMENT_SECONDS},
-            }
-        )
+        # This cache belongs to one immutable model/decoder instance. Hash the actual
+        # PCM sent to it so a replaced file or different cut cannot hit a stale entry.
+        key = hashlib.sha256(wav.tobytes()).digest() if CACHE_SIZE else index
+        active.append((key, wav, start, end))
+        if key in _transcripts:
+            _transcripts.move_to_end(key)
+            decoded[key] = (*_transcripts[key], {"cache_hit": True})
+        else:
+            pending[key] = wav
+    if chunks and not active:
+        # Distinguish a verified silent source from a decoder that failed to return data.
+        return [{
+            "source_id": request.source_id, "start_time": 0.0, "end_time": chunks[-1][2],
+            "text": "", "confidence": 0.0, "engine_name": "qwen3-asr-vllm",
+            "metadata": {**_segment_metadata("chunk"), "silent_pcm": True},
+        }]
+    if pending:
+        results = model.transcribe(audio=[(wav, SAMPLE_RATE) for wav in pending.values()])
+        pairs = list(zip(pending.items(), results or [], strict=True))
+        for (key, wav), result in pairs:
+            text = str(getattr(result, "text", "") or "").strip()
+            language = str(getattr(result, "language", "") or "")
+            extra = {"cache_hit": False}
+            issue = _quality_issue(wav, SAMPLE_RATE, text) if QUALITY_CHECKS else ""
+            if issue:
+                extra["retry_reason"] = issue
+                try:
+                    revised = _retry_chunk(model, wav, SAMPLE_RATE)
+                except Exception:
+                    revised = ""
+                if issue == "incomplete_phone":
+                    # Competing identifiers require human confirmation even if the second looks complete.
+                    extra["unresolved_asr"] = issue
+                    if re.search(r"手机号码?[是为：:\s]*[1幺一][0-9零〇幺一二两三四五六七八九]{10}(?!\d)", revised):
+                        text = revised
+                elif revised and not _quality_issue(wav, SAMPLE_RATE, revised):
+                    text = revised
+                else:
+                    extra["unresolved_asr"] = issue
+            decoded[key] = (text, language, extra)
+            if CACHE_SIZE and text and not issue:
+                _transcripts[key] = (text, language)
+                if len(_transcripts) > CACHE_SIZE:
+                    _transcripts.popitem(last=False)
+
+    segments = []
+    for key, _, start_time, end_time in active:
+        text, language, extra = decoded[key]
+        if not text and not extra.get("unresolved_asr"):
+            continue
+        segments.append({
+            "source_id": request.source_id,
+            "start_time": round(start_time, 3),
+            "end_time": round(end_time, 3),
+            "text": text,
+            "confidence": 0.0,
+            "engine_name": "qwen3-asr-vllm",
+            "language": language,
+            "metadata": {**_segment_metadata("chunk"), "segment_seconds": SEGMENT_SECONDS, **extra},
+        })
     return segments
+
+
+class AlignmentWindow(BaseModel):
+    unit_id: str
+    start_time: float = Field(ge=0, allow_inf_nan=False)
+    end_time: float = Field(gt=0, allow_inf_nan=False)
+    text: str = Field(min_length=1, max_length=2048)
+    language: str = "Chinese"
+
+
+class AlignmentRequest(BaseModel):
+    audio_path: str
+    windows: list[AlignmentWindow] = Field(min_length=1, max_length=4)
+
+
+@lru_cache(maxsize=1)
+def _risk_aligner():
+    if not RISK_ALIGNER or not Path(RISK_ALIGNER).is_dir():
+        raise HTTPException(status_code=503, detail="Risk aligner unavailable")
+    import torch
+    from qwen_asr import Qwen3ForcedAligner
+
+    return Qwen3ForcedAligner.from_pretrained(
+        RISK_ALIGNER, dtype=torch.bfloat16, device_map="cuda:0", local_files_only=True,
+    )
+
+
+@app.post("/align")
+def align(request: AlignmentRequest) -> dict[str, Any]:
+    """Align only selected, already-transcribed windows on the same ASR device."""
+    import soundfile as sf
+
+    if not RISK_ALIGNER:
+        raise HTTPException(status_code=503, detail="Risk aligner disabled")
+    audio = []
+    with sf.SoundFile(request.audio_path) as source:
+        rate = source.samplerate
+        for window in request.windows:
+            if not 0 < window.end_time - window.start_time <= 30:
+                raise HTTPException(status_code=422, detail="Invalid alignment window")
+            if window.end_time > source.frames / rate + 0.01:
+                raise HTTPException(status_code=422, detail="Window exceeds source duration")
+            source.seek(round(window.start_time * rate))
+            samples = source.read(round((window.end_time - window.start_time) * rate), dtype="float32")
+            if samples.ndim > 1:
+                samples = samples.mean(axis=1)
+            audio.append((samples, rate))
+    with _infer_lock:
+        results = _risk_aligner().align(
+            audio=audio, text=[item.text for item in request.windows],
+            language=[item.language or "Chinese" for item in request.windows],
+        )
+    return {"windows": [
+        {"unit_id": window.unit_id, "words": [
+            {"text": word.text, "start": word.start_time, "end": word.end_time}
+            for word in result
+        ]}
+        for window, result in zip(request.windows, results, strict=True)
+    ]}
 
 
 @app.post("/transcribe")
@@ -241,7 +424,7 @@ def _transcribe_sync(request: TranscribeRequest) -> dict[str, Any]:
                     "start_time": start_time,
                     "end_time": end_time,
                     "text": item_text,
-                    "confidence": 0.9,
+                    "confidence": 0.0,
                     "engine_name": "qwen3-asr-vllm",
                     "language": language,
                     "metadata": _segment_metadata("forced_alignment"),
@@ -254,7 +437,7 @@ def _transcribe_sync(request: TranscribeRequest) -> dict[str, Any]:
                     "start_time": 0.0,
                     "end_time": request.duration_seconds,
                     "text": text,
-                    "confidence": 0.9,
+                    "confidence": 0.0,
                     "engine_name": "qwen3-asr-vllm",
                     "language": language,
                     "metadata": _segment_metadata("whole_audio"),

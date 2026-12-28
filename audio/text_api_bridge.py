@@ -5,14 +5,17 @@ import json
 import logging
 import re
 import time
-from collections import defaultdict
+from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
 import httpx
 
 from audio.config.settings import Settings
-from audio.models.schemas import NormalizedAudioRecord, RedactionSpan, TranscriptUnit
+from audio.operator_selection import PII_TARGETS, resolve_audio_operator_selection
+from audio.steps import c1c_alignment, speech_governance
+from audio.models.schemas import NormalizedAudioRecord, RedactionSpan, RenderStrategy, TranscriptUnit
 
 logger = logging.getLogger(__name__)
 
@@ -105,7 +108,6 @@ _SPOKEN_DIGIT_MAP = {
     "九": "9",
 }
 _SPOKEN_DIGIT_CHARS = "零〇○洞Oo幺一二两三四五六七八九0-9"
-_SPOKEN_NUMBER_CHARS = _SPOKEN_DIGIT_CHARS + r"\s\-—_杠"
 _ASR_LOW_CONFIDENCE_THRESHOLD = 0.65
 _ASR_LONG_SINGLE_SEGMENT_SECONDS = 45.0
 _ASR_MIN_TEXT_CHARS_PER_MINUTE = 12.0
@@ -210,23 +212,23 @@ def _risk_level_label_zh(risk_level: str) -> str:
 
 
 def _apply_redactions(text: str, targets: list[dict[str, Any]]) -> str:
-    redacted = text
-    ordered = sorted(
-        [
-            target for target in targets
-            if isinstance(target, dict) and isinstance(target.get("start"), int) and isinstance(target.get("end"), int)
-        ],
-        key=lambda item: item["start"],
-        reverse=True,
+    # Apply masks in source coordinates. A partial overlap must consume the union,
+    # even if an earlier replacement is shorter than the original text.
+    spans = sorted(
+        (target for target in targets if isinstance(target, dict)
+         and isinstance(target.get("start"), int) and isinstance(target.get("end"), int)
+         and 0 <= target["start"] < target["end"] <= len(text)),
+        key=lambda target: (target["start"], -target["end"]),
     )
-    for target in ordered:
-        start = target["start"]
-        end = target["end"]
-        replacement = str(target.get("replacement") or "<REDACTED>")
-        if start < 0 or end <= start or end > len(redacted):
-            continue
-        redacted = redacted[:start] + replacement + redacted[end:]
-    return redacted
+    parts = []
+    cursor = 0
+    for target in spans:
+        if target["start"] >= cursor:
+            parts.append(text[cursor:target["start"]])
+            parts.append(str(target.get("replacement") or "<REDACTED>"))
+        cursor = max(cursor, target["end"])
+    parts.append(text[cursor:])
+    return "".join(parts)
 
 
 def _replacement_for(finding: dict[str, Any], redaction_by_finding: dict[str, dict[str, Any]]) -> str:
@@ -282,7 +284,6 @@ class AudioTextApiBridgeExecutor:
             c0_audio_normalize,
             c1_asr_transcribe,
             c1b_diarization,
-            c1c_alignment,
             c2_transcript_build,
         )
 
@@ -303,14 +304,23 @@ class AudioTextApiBridgeExecutor:
         profiles = b1_source_classify.run(sources)
         _write_jsonl(profiles, paths["source_profile"])
 
-        normalized = c0_audio_normalize.run(profiles, self.settings, self.output_dir)
-        _write_jsonl(normalized, paths["normalized_audio"])
+        # FFmpeg can prepare subsequent files while ASR is processing the first.
+        def normalize(profile):
+            return c0_audio_normalize.run([profile], self.settings, self.output_dir)
+
+        normalized = []
+        asr_segments = []
+        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="audio-normalize") as pool:
+            for index, records in enumerate(pool.map(normalize, profiles)):
+                normalized.extend(records)
+                if index + 1 == len(profiles):
+                    _write_jsonl(normalized, paths["normalized_audio"])
+                if records:
+                    asr_segments.extend(c1_asr_transcribe.run(records, self.settings))
         if not normalized:
             report = self._empty_report(operator_id, dataset_name, "No usable audio records were discovered after intake.")
             _write_json(report, paths["audio_report"])
             return report
-
-        asr_segments = c1_asr_transcribe.run(normalized, self.settings)
         _write_jsonl(asr_segments, paths["asr"])
 
         try:
@@ -331,7 +341,7 @@ class AudioTextApiBridgeExecutor:
             return report
 
         source_documents = self._build_source_documents(transcript_units, sources)
-        if not source_documents:
+        if not source_documents or not any(doc["text"].strip() for doc in source_documents):
             report = self._empty_report(operator_id, dataset_name, "Audio transcript was empty after ASR transcription.")
             _write_json(report, paths["audio_report"])
             return report
@@ -351,8 +361,6 @@ class AudioTextApiBridgeExecutor:
             ],
         }
         _write_json(asr_payload, paths["asr_json"])
-        alignment_index = self._build_alignment_index(source_documents)
-        _write_jsonl(alignment_index, paths["alignment_index"])
 
         text_input_rows = [
             {
@@ -360,12 +368,18 @@ class AudioTextApiBridgeExecutor:
                 "text": item["text"],
                 "metadata": {
                     "source_path": item["source_path"],
+                    "source_type": "audio_transcript",
                     "unit_count": len(item["segments"]),
                     "source_id": item["source_id"],
-                    "asr_quality": item.get("asr_quality") or {},
+                    # Operational timings and diagnostics belong in the audio sidecar,
+                    # not the model's interpretation of a conversation.
+                    "asr_quality": {
+                        "is_degraded": item["asr_quality"]["is_degraded"],
+                        "warnings": [warning["code"] for warning in item["asr_quality"]["warnings"]],
+                    },
                 },
             }
-            for item in source_documents
+            for item in source_documents if item["text"].strip()
         ]
         _write_jsonl(text_input_rows, paths["text_api_input"])
         _write_json(source_documents, paths["text_api_source_map"])
@@ -375,6 +389,17 @@ class AudioTextApiBridgeExecutor:
 
         text_artifact_paths = _artifact_paths(text_api_result.get("metadata") or {})
         text_governance = self._load_text_governance_artifacts(text_artifact_paths)
+        self._prepare_audio_evidence(
+            operator_id, config_overrides or {}, source_documents, text_governance,
+        )
+        c1c_alignment.refine(source_documents, normalized, text_governance, self.settings)
+        source_map = {doc["source_id"]: doc for doc in source_documents}
+        for row in text_governance["privacy"]:
+            for hit in row.get("findings") or []:
+                if hit.get("source_tool") == "audio_speech_privacy_fallback" and "start" in hit:
+                    hit.update(self._locate_span(source_map[row["doc_id"]], hit["start"], hit["end"]))
+                    hit["time_label"] = _format_time_label(hit["start_time"], hit["end_time"])
+        _write_jsonl(self._build_alignment_index(source_documents), paths["alignment_index"])
         redaction_records = text_governance["redaction_plan"]
         audio_text_risk_records = self._build_audio_text_risk_records(source_documents, text_governance)
         _write_jsonl(audio_text_risk_records, paths["audio_text_risk_records"])
@@ -513,6 +538,7 @@ class AudioTextApiBridgeExecutor:
                     "doc_id": source_id,
                     "source_path": source_path,
                     "unit_id": str(segment.get("unit_id") or ""),
+                    "word_spans": segment.get("word_spans", []),
                     "speaker_id": str(segment.get("speaker_id") or "speaker_0"),
                     "start_time": float(segment.get("start_time") or 0.0),
                     "end_time": float(segment.get("end_time") or 0.0),
@@ -549,6 +575,21 @@ class AudioTextApiBridgeExecutor:
             "downstream_annotation_manifest",
         ]
         return {name: _read_jsonl(text_artifact_paths.get(name)) for name in names}
+
+    def _prepare_audio_evidence(
+        self, operator_id: str, overrides: dict, documents: list[dict], governance: dict,
+    ) -> None:
+        if operator_id in {"CMP_001", "CMP_008"}:
+            existing = [
+                {"doc_id": row["doc_id"], "risk_type": finding.get("risk_type"), **(finding.get("span") or {})}
+                for row in governance["privacy"]
+                for finding in row.get("findings", [])
+            ]
+            speech = self._speech_privacy_fallback_findings(
+                source_documents=documents, existing_findings=existing, config_overrides=overrides,
+            )
+            speech_governance.add_speech_evidence(governance, speech)
+        speech_governance.apply_audio_policy(documents, governance)
 
     def _finding_maps(self, governance: dict[str, list[dict[str, Any]]]) -> dict[str, dict[str, Any]]:
         finding_by_id: dict[str, dict[str, Any]] = {}
@@ -685,7 +726,7 @@ class AudioTextApiBridgeExecutor:
                 "run_id": self.run_id,
                 "source_id": doc_id,
                 "doc_id": doc_id,
-                "risk_source": "transcript_text",
+                "risk_source": event.get("source_tool") or "transcript_text",
                 "chain": chain,
                 "finding_id": finding_id,
                 "event_id": event_id,
@@ -829,6 +870,7 @@ class AudioTextApiBridgeExecutor:
         risk_records: list[dict[str, Any]],
     ) -> list[dict[str, Any]]:
         policy_by_doc = self._doc_record_map(governance.get("policy", []))
+        original_policy = self._doc_record_map(governance.get("text_policy", governance["policy"]))
         records: list[dict[str, Any]] = []
         for source_doc in source_documents:
             doc_id = str(source_doc.get("source_id") or "")
@@ -850,7 +892,7 @@ class AudioTextApiBridgeExecutor:
                 "review_priority": str(decision.get("review_priority") or "low"),
                 "reason_codes": list(decision.get("reason_codes") or []),
                 "explanation": str(decision.get("explanation") or decision.get("summary") or ""),
-                "text_policy_decision": decision,
+                "text_policy_decision": original_policy.get(doc_id, {}),
             })
         return records
 
@@ -941,7 +983,7 @@ class AudioTextApiBridgeExecutor:
             return "failed"
         if disposition in {"P2", "P3"} or decision in {"review", "quarantine"}:
             return "review"
-        return _conclusion(risk_level, total_findings)
+        return "passed" if decision == "allow" else _conclusion(risk_level, total_findings)
 
     def _overall_text_decision(self, text_api_result: dict[str, Any], governance: dict[str, list[dict[str, Any]]]) -> dict[str, Any]:
         summary = governance.get("summary", [])
@@ -978,19 +1020,20 @@ class AudioTextApiBridgeExecutor:
         mapped = sum(1 for item in risk_records if item.get("audio_span", {}).get("mapping_status") == "mapped")
         unmapped = len(risk_records) - mapped
         policy_decisions = text_governance.get("policy", [])
+        dispositions = Counter(row["disposition_level"] for row in policy_decisions)
+        decisions = Counter(row["unified_decision"] for row in policy_decisions)
         worst_disposition = max(
-            (str(item.get("disposition_level") or "P0") for item in policy_decisions),
+            [*dispositions, text_decision.get("overall_disposition") or "P0"],
             key=lambda value: _DISPOSITION_RANK.get(value, 0),
-            default=str(text_decision.get("overall_disposition") or "P0"),
         )
         worst_decision = max(
-            (str(item.get("unified_decision") or "allow") for item in policy_decisions),
+            [*decisions, text_decision.get("unified_decision") or "allow"],
             key=lambda value: _DECISION_RANK.get(value, 0),
-            default=str(text_decision.get("unified_decision") or "allow"),
         )
-        explanation = text_decision.get("explanation_summary") or (
-            f"Processed {len(source_documents)} audio source(s) through Qwen3-ASR and text compliance. "
-            f"{len(risk_records)} transcript text risk record(s) were found."
+        degraded = any(row.get("trust_level") == "degraded" for row in policy_decisions)
+        explanation = (
+            f"Processed {len(source_documents)} audio source(s). "
+            f"{len(risk_records)} risk record(s), decision {worst_decision} ({worst_disposition})."
         )
         return {
             "run_id": self.run_id,
@@ -998,16 +1041,16 @@ class AudioTextApiBridgeExecutor:
             "decision_source": "text_governance_enriched_with_audio_timeline",
             "processed_sources": len(source_documents),
             "processed_transcript_units": sum(len(item.get("segments") or []) for item in source_documents),
-            "overall_disposition": text_decision.get("overall_disposition") or worst_disposition,
-            "unified_decision": text_decision.get("unified_decision") or worst_decision,
-            "trust_level": text_decision.get("trust_level") or "full",
-            "training_eligibility": "exclude" if worst_disposition in {"P4", "P5"} else "restricted" if worst_disposition in {"P2", "P3"} else "allow",
-            "annotation_eligibility": "block" if worst_disposition in {"P4", "P5"} else "review" if worst_disposition in {"P2", "P3"} else "allow",
+            "overall_disposition": worst_disposition,
+            "unified_decision": worst_decision,
+            "trust_level": "degraded" if degraded else text_decision.get("trust_level") or "full",
+            "training_eligibility": self._training_eligibility({"disposition_level": worst_disposition}),
+            "annotation_eligibility": self._annotation_eligibility({"disposition_level": worst_disposition}),
             "risk_record_count": len(risk_records),
             "mapped_risk_record_count": mapped,
             "unmapped_risk_record_count": unmapped,
-            "counts_by_disposition": text_decision.get("counts_by_disposition") or {},
-            "counts_by_decision": text_decision.get("counts_by_decision") or {},
+            "counts_by_disposition": dict(dispositions),
+            "counts_by_decision": dict(decisions),
             "explanation_summary": explanation,
             "artifact_paths": {name: str(path) for name, path in artifact_paths.items()},
         }
@@ -1055,6 +1098,7 @@ class AudioTextApiBridgeExecutor:
                         replacement=str(target.get("replacement") or "<REDACTED>"),
                         metadata={
                             "finding_id": str(target.get("finding_id") or ""),
+                            "finding_ids": [str(target.get("finding_id") or "")],
                             "mapping_precision": overlap.get("mapping_precision", "unmapped"),
                             "timestamp_granularity": overlap.get("timestamp_granularity", ""),
                             "mapping_note": overlap.get("mapping_note", ""),
@@ -1072,6 +1116,7 @@ class AudioTextApiBridgeExecutor:
                 continue
             previous = merged[-1]
             previous.end_time = max(previous.end_time, span.end_time)
+            previous.metadata.setdefault("finding_ids", []).extend(span.metadata.get("finding_ids", []))
             previous.entity_type = ",".join(sorted({*previous.entity_type.split(","), span.entity_type}))
             if span.original_text and span.original_text not in previous.original_text:
                 previous.original_text = " ".join(part for part in (previous.original_text, span.original_text) if part)
@@ -1079,6 +1124,7 @@ class AudioTextApiBridgeExecutor:
             span_precision = str((span.metadata or {}).get("mapping_precision") or "")
             if "coarse" in {previous_precision, span_precision}:
                 previous.metadata["mapping_precision"] = "coarse"
+                previous.metadata["mapping_note"] = "Merged span contains estimated timestamps."
             previous_granularity = str((previous.metadata or {}).get("timestamp_granularity") or "")
             span_granularity = str((span.metadata or {}).get("timestamp_granularity") or "")
             granularities = {item for item in (previous_granularity, span_granularity) if item}
@@ -1100,17 +1146,19 @@ class AudioTextApiBridgeExecutor:
     ) -> list[Any]:
         if not redaction_spans or not self.settings.audio_redaction_enabled:
             return []
-        renderable_spans = [
-            span for span in redaction_spans
-            if str((span.metadata or {}).get("mapping_precision") or "").lower() != "coarse"
-        ]
-        skipped_spans = [span for span in redaction_spans if span not in renderable_spans]
+        # Never hand off a partially masked source as a finished audio file.
+        blocked_sources = {
+            span.source_id for span in redaction_spans
+            if span.metadata.get("mapping_precision") not in {"segment", "forced_alignment"}
+        }
+        renderable_spans = [span for span in redaction_spans if span.source_id not in blocked_sources]
+        skipped_spans = [span for span in redaction_spans if span.source_id in blocked_sources]
         if skipped_spans:
             skipped_manifest = paths["redacted_audio"].with_suffix(".skipped.json")
             _write_json(
                 {
                     "reason": "coarse_asr_timestamps",
-                    "message": "Audio redaction rendering was skipped for spans mapped from whole-audio ASR timestamps.",
+                    "message": "Audio redaction rendering was skipped for estimated timestamps.",
                     "skipped_span_count": len(skipped_spans),
                     "renderable_span_count": len(renderable_spans),
                     "skipped_spans": [span.model_dump(mode="json") for span in skipped_spans],
@@ -1122,7 +1170,9 @@ class AudioTextApiBridgeExecutor:
         try:
             from audio.legacy_steps.k_audio_redaction import run as render_audio_redaction
 
-            return render_audio_redaction(normalized, renderable_spans, self.settings, self.output_dir)
+            eligible = [record for record in normalized if record.source_id not in blocked_sources]
+            outputs = render_audio_redaction(eligible, renderable_spans, self.settings, self.output_dir)
+            return [record for record in outputs if record.render_strategy != RenderStrategy.COPY]
         except Exception as exc:
             logger.warning("Audio redaction rendering failed: %s", exc)
             failure_manifest = paths["redacted_audio"].with_suffix(".failure.json")
@@ -1168,8 +1218,18 @@ class AudioTextApiBridgeExecutor:
                 parts.append(text)
                 cursor = end_offset
                 if index < len(sorted_units) - 1:
-                    parts.append("\n")
-                    cursor += 1
+                    following = sorted_units[index + 1]
+                    # A decoder cut is not necessarily a sentence boundary. Preserve real
+                    # pauses and explicit boundaries, but let the text event model see continuations.
+                    separator = "\n"
+                    if (unit.metadata.get("timestamp_granularity") == "chunk"
+                            and following.metadata.get("timestamp_granularity") == "chunk"
+                            and following.start_time - unit.end_time < 1.0
+                            and unit.speaker_id == following.speaker_id
+                            and not text.rstrip().endswith(("。", "！", "？", ".", "!", "?"))):
+                        separator = " " if text[-1:].isascii() and following.text[:1].isascii() else ""
+                    parts.append(separator)
+                    cursor += len(separator)
             documents.append({
                 "source_id": source_id,
                 "source_path": source_paths.get(source_id, ""),
@@ -1186,6 +1246,7 @@ class AudioTextApiBridgeExecutor:
             float(segment.get("confidence") or 0.0)
             for segment in segments
             if segment.get("confidence") not in (None, "")
+            and segment.get("metadata", {}).get("confidence_source") != "unavailable"
         ]
         avg_confidence = sum(confidences) / len(confidences) if confidences else 0.0
         granularities = {
@@ -1197,6 +1258,15 @@ class AudioTextApiBridgeExecutor:
         text_len = len(str(text or "").strip())
         minutes = max(duration / 60.0, 1.0 / 60.0)
 
+        unresolved = [
+            [segment["start_time"], segment["end_time"]]
+            for segment in segments if segment.get("metadata", {}).get("unresolved_asr")
+        ]
+        if unresolved:
+            warnings.append({
+                "code": "asr_unresolved_windows", "level": "high", "windows": unresolved,
+                "message": "局部重转写后仍存在异常片段，请复听对应时间段。",
+            })
         if not segments or text_len == 0:
             warnings.append({
                 "code": "asr_empty_transcript",
@@ -1232,7 +1302,8 @@ class AudioTextApiBridgeExecutor:
             "segment_count": len(segments),
             "duration_seconds": duration,
             "text_length": text_len,
-            "avg_confidence": round(avg_confidence, 4),
+            "avg_confidence": round(avg_confidence, 4) if confidences else None,
+            "retried_segments": sum(bool(s.get("metadata", {}).get("retry_reason")) for s in segments),
             "timestamp_granularity": ",".join(sorted(granularities)) if granularities else "segment",
             "warning_count": len(warnings),
             "warnings": warnings,
@@ -1247,25 +1318,39 @@ class AudioTextApiBridgeExecutor:
         existing_findings: list[dict[str, Any]],
         config_overrides: dict[str, Any],
     ) -> list[dict[str, Any]]:
-        enabled_types = self._enabled_privacy_types(config_overrides)
+        nested = config_overrides.get("remoteConfig") or config_overrides.get("remote_config")
+        options = {**nested, **config_overrides} if isinstance(nested, dict) else config_overrides
+        selection = resolve_audio_operator_selection(self.settings, options)
+        if not selection.privacy_enabled or options.get("pipeline_profile") == "safety_only":
+            return []
+        enabled_types = set(selection.privacy_target_types)
+        requested = self._enabled_privacy_types(options)
+        excluded = set(selection.disabled_target_types)
+        for operator, targets in PII_TARGETS.items():
+            if any(item == operator or item.endswith("_" + operator) for item in selection.disabled_operator_ids):
+                excluded.update(targets)
         results: list[dict[str, Any]] = []
 
         def enabled(risk_type: str) -> bool:
-            if not enabled_types:
-                return True
             aliases = {
-                "phone_number": {"phone", "phone_number", "parent_contact"},
+                "phone_number": {"phone", "phone_number"},
                 "bank_card": {"bank_card", "bank_account", "payment_account"},
-                "password": {"password", "secret", "api_key", "token"},
+                "password": {"password", "secret", "api_key", "token", "credential"},
+                "id_card": {"id_card", "id_number"},
             }.get(risk_type, {risk_type})
-            return bool(enabled_types & aliases)
+            return (
+                bool(enabled_types & aliases) and not excluded.intersection(aliases)
+                and (not requested or bool(requested & aliases))
+            )
 
-        number = rf"[{_SPOKEN_NUMBER_CHARS}]"
+        digit = rf"[{_SPOKEN_DIGIT_CHARS}]"
+        # Keep separators inside the match so offsets are always in the source transcript.
+        spoken = rf"(?:[ \t\n，,、\-—_杠]{{0,3}}{digit})"
         detectors = [
-            ("id_card", "pii.id_card", "high", rf"(?:身份证号|身份证)[^。；\n]{{0,18}}?(?P<value>{number}{{15,40}})", 15),
-            ("phone_number", "pii.phone_number", "high", rf"(?:备用手机号|手机号|联系电话|联系方式|家长电话|电话)[^。；\n]{{0,12}}?(?P<value>{number}{{11,24}})", 11),
-            ("bank_card", "pii.bank_card", "high", rf"(?:银行卡号|银行卡|银行账号|卡号)[^。；\n]{{0,12}}?(?P<value>{number}{{12,32}})", 12),
-            ("student_id", "pii.student_id", "medium", rf"(?:学号)[^。；\n]{{0,12}}?(?P<value>[A-Za-z]?{number}{{5,30}})", 5),
+            ("id_card", "pii.id_card", "high", rf"(?:身份证号|身份证)[^。；]{{0,18}}?(?P<value>{digit}{spoken}{{14,17}}[xX]?)", 15),
+            ("phone_number", "pii.phone_number", "high", rf"(?:手机号|联系电话|联系方式|家长电话|电话)[^。；]{{0,12}}?(?P<value>{digit}{spoken}{{10,12}})", 11),
+            ("bank_card", "pii.bank_card", "high", rf"(?:银行卡号|银行卡|银行账号|卡号)[^。；]{{0,12}}?(?P<value>{digit}{spoken}{{11,18}})", 12),
+            ("student_id", "pii.student_id", "medium", rf"学号[^。；]{{0,12}}?(?P<value>[A-Za-z]?{digit}{spoken}{{4,19}})", 5),
         ]
 
         all_existing = [*existing_findings]
@@ -1276,11 +1361,20 @@ class AudioTextApiBridgeExecutor:
                 continue
 
             for risk_type, policy_tag, severity, pattern, min_digits in detectors:
-                if not enabled(risk_type):
-                    continue
                 for match in re.finditer(pattern, text, flags=re.IGNORECASE):
+                    if not enabled(risk_type) and not (
+                        risk_type == "phone_number" and match.group().startswith("家长电话")
+                        and enabled("parent_contact")
+                    ):
+                        continue
                     value = match.group("value").strip()
                     digits = self._spoken_digits(value)
+                    if any(
+                        unit["start_time"] - prev["end_time"] > 1.5
+                        and match.start() < unit["text_start"] < match.end()
+                        for prev, unit in zip(source_doc["segments"], source_doc["segments"][1:])
+                    ):
+                        continue
                     if len(digits) < min_digits:
                         continue
                     item = self._speech_privacy_item(
@@ -1293,7 +1387,7 @@ class AudioTextApiBridgeExecutor:
                         start=match.start("value"),
                         end=match.end("value"),
                         text=value,
-                        normalized_value=digits,
+                        normalized_value=digits + ("X" if value.lower().endswith("x") else ""),
                     )
                     if self._is_new_audio_finding(item, all_existing):
                         results.append(item)
@@ -1311,6 +1405,10 @@ class AudioTextApiBridgeExecutor:
                         policy_tag="pii.address",
                         severity="high",
                         confidence=0.88,
+                        normalized_value=re.sub(
+                            rf"[{_SPOKEN_DIGIT_CHARS}]{{2,}}(?=室|楼|栋|号)",
+                            lambda part: self._spoken_digits(part.group()), value,
+                        ),
                         start=match.start("value"),
                         end=match.end("value"),
                         text=value,
@@ -1320,7 +1418,12 @@ class AudioTextApiBridgeExecutor:
                         all_existing.append(item)
 
             if enabled("email"):
-                email_pattern = r"(?P<value>(?:[A-Za-z]\s*){2,}(?:点|\.)?(?:[A-Za-z]\s*){0,20}\s*(?:at|@)\s*(?:[A-Za-z]\s*){2,}(?:点|\.)(?:[A-Za-z]\s*){2,})"
+                email_pattern = (
+                    r"(?P<value>[A-Za-z0-9](?:\s*[A-Za-z0-9._+点-]){0,63}"
+                    r"\s*(?:@|艾特|艾塔|\bat\b)\s*"
+                    r"[A-Za-z0-9](?:\s*[A-Za-z0-9-]){0,62}\s*(?:点|\.)\s*"
+                    r"[A-Za-z](?:\s*[A-Za-z]){1,23}(?:\s*(?:点|\.)\s*[A-Za-z]{2,12})?)"
+                )
                 for match in re.finditer(email_pattern, text, flags=re.IGNORECASE):
                     value = match.group("value").strip()
                     item = self._speech_privacy_item(
@@ -1330,6 +1433,9 @@ class AudioTextApiBridgeExecutor:
                         policy_tag="pii.email",
                         severity="medium",
                         confidence=0.84,
+                        normalized_value=re.sub(r"\s+", "", re.sub(
+                            r"艾特|艾塔|(?<=\s)at(?=\s)", "@", value, flags=re.IGNORECASE,
+                        ).replace("点", ".")),
                         start=match.start("value"),
                         end=match.end("value"),
                         text=value,
@@ -1362,10 +1468,10 @@ class AudioTextApiBridgeExecutor:
 
     def _enabled_privacy_types(self, config_overrides: dict[str, Any]) -> set[str]:
         privacy = config_overrides.get("privacyCompliance") or config_overrides.get("privacy_compliance") or {}
-        if not isinstance(privacy, dict):
-            return set()
-        raw = privacy.get("target_types") or privacy.get("targetTypes") or []
-        return {str(item).strip() for item in raw if str(item).strip()} if isinstance(raw, list) else set()
+        nested = (privacy.get("target_types") or privacy.get("targetTypes")) if isinstance(privacy, dict) else None
+        raw = nested or config_overrides.get("privacy_target_types") or config_overrides.get("audio_privacy_target_types")
+        raw = raw or self.settings.privacy_target_types or self.settings.audio_privacy_target_types
+        return {str(item).strip().lower() for item in raw if str(item).strip()} if isinstance(raw, list) else set()
 
     def _spoken_digits(self, value: str) -> str:
         digits: list[str] = []
@@ -1418,12 +1524,15 @@ class AudioTextApiBridgeExecutor:
             "timestamp_granularity": overlap.get("timestamp_granularity", ""),
             "mapping_note": overlap.get("mapping_note", ""),
             "replacement": f"<{risk_type.upper()}>",
-            "suggestion": "manual_review",
+            "remediation_suggestion": "manual_review",
             "source_tool": "audio_speech_privacy_fallback",
             "explanation": f"语音转写中检测到疑似{label}，该类信息常以中文读数或口述形式出现，需要纳入音频合规证据。",
             "context_before": str(source_doc.get("text", ""))[max(0, start - 20):start],
             "context_after": str(source_doc.get("text", ""))[end:end + 20],
             "speech_normalized_value": normalized_value,
+            "normalized_digit_offsets": [
+                start + i for i, ch in enumerate(text) if ch.isdigit() or ch in _SPOKEN_DIGIT_MAP
+            ] if risk_type in {"phone_number", "id_card", "bank_card", "student_id"} else [],
         }
 
     def _is_new_audio_finding(self, item: dict[str, Any], existing_findings: list[dict[str, Any]]) -> bool:
@@ -1432,6 +1541,10 @@ class AudioTextApiBridgeExecutor:
         risk_type = str(item.get("risk_type") or "")
         if not isinstance(start, int) or not isinstance(end, int):
             return True
+        aliases = {
+            "phone": "phone_number", "id_number": "id_card", "payment_account": "bank_card",
+            "bank_account": "bank_card", "secret": "password", "credential": "password",
+        }
         for existing in existing_findings:
             if str(existing.get("doc_id") or existing.get("source_id") or "") != str(item.get("doc_id") or ""):
                 continue
@@ -1439,9 +1552,8 @@ class AudioTextApiBridgeExecutor:
             ex_end = existing.get("end")
             if not isinstance(ex_start, int) or not isinstance(ex_end, int):
                 continue
-            overlaps = start < ex_end and ex_start < end
-            same_type = risk_type == str(existing.get("risk_type") or "")
-            if overlaps and same_type:
+            previous_type = str(existing.get("risk_type") or "")
+            if ex_start <= start and ex_end >= end and risk_type == aliases.get(previous_type, previous_type):
                 return False
         return True
 
@@ -1482,6 +1594,7 @@ class AudioTextApiBridgeExecutor:
         text_artifact_paths = _artifact_paths(text_api_result.get("metadata") or {})
         if text_governance is None:
             text_governance = self._load_text_governance_artifacts(text_artifact_paths)
+            self._prepare_audio_evidence(operator_id, config_overrides or {}, source_documents, text_governance)
         intake_records = text_governance["intake"]
         privacy_records = text_governance["privacy"]
         safety_records = text_governance["content_safety"]
@@ -1494,7 +1607,10 @@ class AudioTextApiBridgeExecutor:
         audio_policy_decisions = _read_jsonl(local_artifacts.get("audio_policy_decisions"))
         audio_annotation_records = _read_jsonl(local_artifacts.get("audio_annotation"))
         audio_audit_records = _read_jsonl(local_artifacts.get("audio_audit"))
-        audio_summary = _read_json(local_artifacts.get("audio_summary"))
+        audio_summary = _read_json(local_artifacts.get("audio_summary")) or self._build_audio_summary(
+            source_documents=source_documents, text_api_result=text_api_result, text_governance=text_governance,
+            risk_records=audio_text_risk_records, artifact_paths=local_artifacts,
+        )
         audio_redaction_spans = _read_jsonl(local_artifacts.get("audio_redaction_spans"))
         redacted_audio_records = _read_jsonl(local_artifacts.get("redacted_audio"))
 
@@ -1504,18 +1620,10 @@ class AudioTextApiBridgeExecutor:
 
         privacy_view = self._build_privacy_view(source_map, privacy_records, redaction_records, redaction_by_finding)
         content_view = self._build_content_view(source_map, safety_records)
-        speech_privacy_fallback = self._speech_privacy_fallback_findings(
-            source_documents=source_documents,
-            existing_findings=[*privacy_view["findings"], *privacy_view["supplemental_findings"]],
-            config_overrides=config_overrides or {},
-        )
+        speech_privacy_fallback = [
+            item for item in privacy_view["findings"] if item["source_tool"] == "audio_speech_privacy_fallback"
+        ]
         if speech_privacy_fallback:
-            privacy_view["findings"].extend(speech_privacy_fallback)
-            privacy_view["summary"]["privacy_hits"] = privacy_view["summary"].get("privacy_hits", 0) + len(speech_privacy_fallback)
-            for item in speech_privacy_fallback:
-                risk_type = str(item.get("risk_type") or "")
-                if risk_type:
-                    privacy_view["summary"][risk_type] = privacy_view["summary"].get(risk_type, 0) + 1
             _write_jsonl(speech_privacy_fallback, local_artifacts["speech_privacy_fallback"])
 
         if operator_id == "CMP_001":
@@ -1591,6 +1699,8 @@ class AudioTextApiBridgeExecutor:
             conclusion = "review"
             risk_level = "low" if risk_level == "none" else risk_level
         review_suggestions = list(text_api_result.get("review_suggestions") or [])
+        if speech_privacy_fallback:
+            review_suggestions.append(f"请复核 {len(speech_privacy_fallback)} 处口述隐私及其脱敏区间。")
         review_suggestions.extend(
             f"{item.get('source_id')}: {warning.get('message')}"
             for item in asr_quality.get("sources", [])
@@ -1616,6 +1726,7 @@ class AudioTextApiBridgeExecutor:
             },
             "conclusion": conclusion,
             "risk_level": risk_level,
+            "review_required": conclusion == "review",
             "is_compliant": (
                 normalized_decision == "allow"
                 and normalized_disposition in {"P0", "P1"}
@@ -1668,12 +1779,17 @@ class AudioTextApiBridgeExecutor:
         findings: list[dict[str, Any]] = []
         supplemental_findings: list[dict[str, Any]] = []
 
+        text_plan_docs = {
+            row.get("doc_id") for row in redaction_records
+            if any(target.get("source_tool") != "audio_speech_privacy_fallback"
+                   for target in row.get("redaction_targets") or [])
+        }
         for record in privacy_records:
             source_id = str(record.get("doc_id") or "")
             source_doc = source_map.get(source_id)
             for finding in record.get("findings") or []:
                 finding_id = str(finding.get("finding_id") or "")
-                if redaction_by_finding and isinstance(finding.get("span"), dict) and finding_id not in redaction_by_finding:
+                if source_id in text_plan_docs and isinstance(finding.get("span"), dict) and finding_id not in redaction_by_finding:
                     continue
                 item = self._map_finding(
                     finding=finding,
@@ -1785,6 +1901,9 @@ class AudioTextApiBridgeExecutor:
             "mapping_note": overlap.get("mapping_note", ""),
             "replacement": replacement,
             "suggestion": str(finding.get("remediation_suggestion") or ""),
+            **({"speech_normalized_value": finding["speech_normalized_value"],
+                "normalized_digit_offsets": finding["normalized_digit_offsets"],
+                "severity": finding["severity"]} if "speech_normalized_value" in finding else {}),
             "source_tool": str(finding.get("source_tool") or ""),
             "explanation": str(finding.get("explanation") or ""),
             "context_before": str(span.get("context_before") or ""),
@@ -1835,7 +1954,11 @@ class AudioTextApiBridgeExecutor:
         }
         granularities.discard("")
         timestamp_granularity = ",".join(sorted(granularities)) if granularities else "segment"
-        coarse = bool(granularities & {"whole_audio", "whole_audio_reference"})
+        aligned = c1c_alignment.aligned_times(overlaps, start, end)
+        if aligned:
+            start_time, end_time = aligned
+            timestamp_granularity = "forced_alignment"
+        coarse = not aligned and bool(granularities & {"chunk", "whole_audio", "whole_audio_reference"})
         return {
             "start_time": start_time,
             "end_time": end_time,
@@ -1844,9 +1967,9 @@ class AudioTextApiBridgeExecutor:
             "mapping_precision": "coarse" if coarse else "segment",
             "timestamp_granularity": timestamp_granularity,
             "mapping_note": (
-                "ASR returned only whole-audio timestamps; character spans were linearly projected onto audio duration."
+                "Character spans were linearly projected within an ASR window. Not eligible for rendering."
                 if coarse
-                else "Mapped through transcript unit timestamps."
+                else "Mapped through forced-aligned words." if aligned else "Mapped through transcript unit timestamps."
             ),
         }
 
@@ -1936,14 +2059,15 @@ class AudioTextApiBridgeExecutor:
                 "audio_link_fields": ["start_time", "end_time", "time_label"],
                 "interaction_targets": ["asr_text_highlight", "evidence_card", "audio_player"],
             },
-            "conclusion": "passed",
-            "risk_level": "none",
-            "is_compliant": True,
-            "decision": "allow",
-            "overall_disposition": "P0",
-            "trust_level": "full",
-            "training_eligibility": "allow",
-            "annotation_eligibility": "allow",
+            "conclusion": "review",
+            "review_required": True,
+            "risk_level": "unknown",
+            "is_compliant": False,
+            "decision": "review",
+            "overall_disposition": "P3",
+            "trust_level": "degraded",
+            "training_eligibility": "restricted",
+            "annotation_eligibility": "review",
             "total_documents": 0,
             "total_findings": 0,
             "total_risk_records": 0,
@@ -1964,7 +2088,7 @@ class AudioTextApiBridgeExecutor:
             "audio_redaction_spans": [],
             "redacted_audio": [],
             "transcript_views": [],
-            "review_suggestions": [],
+            "review_suggestions": [explanation],
             "artifact_paths": {
                 "audio": {name: str(path) for name, path in self._local_artifact_paths().items()},
                 "text_api": {},

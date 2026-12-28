@@ -35,7 +35,7 @@ bash scripts/start_compliance_stack.sh plan --operation restart
 | `ocr-api` | OCR 流水线 API，8217 | 1 |
 | `sam3` | SAM3，8218 | 2 |
 | `picture` | 图片 API，19012 | 1 |
-| `asr` | ASR，19011 | 1 |
+| `asr` | Qwen3-ASR 和 Qwen3-ForcedAligner，19011 | 1 |
 
 例如，显式指定六个组件（将等号后的编号替换成目标物理卡）：
 
@@ -129,6 +129,7 @@ SAM3启动执行自身warmup，并要求/ready和/v1/sam3/box-detect能力；ASR
 - 源码和运行资源默认均为脚本所在项目。保留原.venv/.venvs、模型、.env、历史产物、数据库及共享许可目录，不复制模型、不安装依赖、不下载权重。
 - `COMPLIANCE_TASK_DB` 和 `COMPLIANCE_RESOURCE_DIR` 指向原运行目录。默认按 8200 网关单并发运行，四个模态共享 `COMPLIANCE_RESOURCE_QWEN_CONCURRENCY=1`。文本各阶段的实际线程数受该总上限和 `COMPLIANCE_LLM_MAX_CONCURRENCY` 共同限制。图片和视频还共享 `COMPLIANCE_RESOURCE_QWEN_MEDIA_CONCURRENCY=1`。调整总上限前先排空任务并统一重启调用方。
 - 文本与音频转写共用文本服务。启动脚本默认设置 `COMPLIANCE_LOCAL_PRIVACY_FRAGMENT_BATCH_SIZE=4`，在一次 Qwen 请求中最多裁决同一文档的 4 个强隐私标识符。未成年人信息、需单独判断的隐私、内容安全片段和自定义裁决提示词均逐条处理。响应缺项、重复或不合规则时逐条重试对应片段。设为 `1` 可恢复全部逐条裁决。
+- 全套、视频和音频入口通过 `QWEN3ASR_RISK_ALIGNER` 指定 `/nas/Users/kw/models/Qwen/Qwen3-ForcedAligner-0.6B`。启动前检查模型文件，ASR 的 `/ready` 在同一张 GPU 加载转写和对齐模型，返回 `risk_aligner` 和 `risk_aligner_loaded`。音频和视频的 `COMPLIANCE_AUDIO_RISK_ALIGNMENT_ENABLED=true` 使 `/align` 仅处理命中风险的时间窗。
 - Presidio 和 Qwen3Guard 可与文档上下文生成同时执行。独立的 ASR 服务按原有时间边界每批推理最多 4 段，设置 `QWEN3ASR_MAX_INFERENCE_BATCH_SIZE=1` 可恢复逐段推理。
 - 保留SAM3图像缓存/BF16配置，Guard显存0.08、现有max-num-seqs=8，ASR显存0.12及其token上限、图片384视觉token/768 OCR token、视频采样及并发预算。
 - 细框使用既有PP-OCRv5 mobile本地权重与校验包，CPU2线程；模型路径在JSON中保留现址。

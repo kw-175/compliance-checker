@@ -126,6 +126,15 @@ def specification(name, config, runtime, code):
     env = {**config['global_env'], **item['env'], 'CUDA_VISIBLE_DEVICES':item.get('gpu','')}
     if item.get('gpu') is not None:
         env['CUDA_DEVICE_ORDER'] = 'PCI_BUS_ID'
+    if name == 'asr':
+        aligner = env.get('QWEN3ASR_RISK_ALIGNER', '').strip()
+        if aligner:
+            # Use the effective NAS path (including operator overrides) for plan and check.
+            required = item.setdefault('required_paths', [])
+            required.extend(str(Path(aligner) / file) for file in (
+                'config.json', 'preprocessor_config.json', 'tokenizer_config.json',
+                'vocab.json', 'merges.txt', 'model.safetensors',
+            ))
     module = item.get('module')
     if module:
         command = [str(binary/'python'), '-m', 'uvicorn', '--app-dir', str(code), module]
@@ -238,6 +247,10 @@ def http_probe(item, path=None, *, timeout=3., method="GET"):
         if path in ('/ready','/api/v1/readiness'):
             payload=json.loads(body)
             if payload.get('status') != 'ready':return False,'not_ready'
+            if item.get('name') == 'asr':
+                aligner = item['environment'].get('QWEN3ASR_RISK_ALIGNER', '').strip()
+                if aligner and (payload.get('risk_aligner') != aligner or payload.get('risk_aligner_loaded') is not True):
+                    return False, 'risk_aligner_not_ready'
         return True,'http_ok'
     except (OSError,ValueError,http.client.HTTPException) as exc:
         return False,type(exc).__name__
