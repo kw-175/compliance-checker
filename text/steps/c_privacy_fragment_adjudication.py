@@ -1,10 +1,14 @@
 from __future__ import annotations
 
 import logging
+import re
 from collections import Counter
 from collections.abc import Iterator
+from pathlib import Path
 from threading import Event
 from typing import Any
+
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from text.api_clients import OpenAICompatibleComplianceClient, resolve_provider_config
 from text.config.settings import Settings, get_settings
@@ -17,7 +21,7 @@ from text.models.schemas import (
     PrivacyFragmentAdjudicationRecord,
 )
 from text.prompt_loader import load_prompt
-from text.steps.adjudication_payloads import compact_privacy_finding_payload, snippet_window
+from text.steps.adjudication_payloads import compact_document_context, compact_privacy_finding_payload, snippet_window
 from text.steps.fragment_batch import complete_privacy_batch, privacy_batch_size
 
 logger = logging.getLogger(__name__)
@@ -278,6 +282,132 @@ def _normalize_records(
     return normalized
 
 
+def compact_privacy_enabled(settings: Settings) -> bool:
+    return (
+        settings.local_compact_adjudication
+        and settings.local_privacy_fragment_prompt_path == Settings.model_fields["local_privacy_fragment_prompt_path"].default
+    )
+
+
+def _has_fixed_action(unit: IngestUnit, finding: DetectionFinding) -> bool:
+    span = finding.span
+    return finding.risk_type == "combined_identity" or (
+        finding.risk_type in STRONG_PRIVACY_TYPES
+        and finding.risk_type not in {"minor_info", "address", "medical_record", "health_record"}
+        and not finding.needs_adjudication
+        and span is not None and 0 <= span.start < span.end <= len(unit.text)
+        and span.text == unit.text[span.start:span.end]
+    )
+
+
+_FIELD_LABEL = re.compile(
+    r"(?:联系电话|手机(?:号码?)?|电话|联系方式|身份证(?:号码?)?|(?:系统|账户|账号)?(?:登录)?密码|口令"
+    r"|phone|tel(?:ephone)?|mobile|id(?:[ _-]?card)?|password|passwd|pwd|api[ _-]?key|access[ _-]?token)"
+    r"""["']?\s*(?:为|是|[:：=])?""", re.IGNORECASE,
+)
+
+
+def is_single_privacy_field(unit: IngestUnit, result: PrivacyDetectionResult) -> bool:
+    """Only a lone, unambiguous field can bypass model-based scene classification."""
+    if result.is_degraded or len(result.findings) != 1 or len(unit.text) > 120:
+        return False
+    if unit.metadata or unit.candidate_profiles or unit.source_type:
+        # Package-level information may identify a child, a public reference
+        # or an example even when the field itself has no context.
+        return False
+    finding = result.findings[0]
+    if finding.risk_type not in {"phone", "phone_number", "id_card", "secret", "password", "credential"}:
+        return False
+    if not _has_fixed_action(unit, finding):
+        return False
+    span = finding.span
+    if span is None:
+        return False
+    prefix = unit.text[:span.start].strip(" \t\n\r{\"'“")
+    suffix = unit.text[span.end:].strip(" \t\n\r}\"'”。.")
+    return not suffix and (not prefix or _FIELD_LABEL.fullmatch(prefix) is not None)
+
+
+def _fixed_privacy_decision(
+    unit: IngestUnit,
+    finding: DetectionFinding,
+    context: DocumentContextRecord | None,
+) -> PrivacyFragmentAdjudicationRecord | None:
+    """Use only actions already enforced unconditionally by the privacy floor."""
+    if not _has_fixed_action(unit, finding):
+        return None
+    action = _conservative_privacy_action(finding.risk_type)
+    record = PrivacyFragmentAdjudicationRecord(
+        run_id=unit.run_id, doc_id=unit.doc_id, finding_id=finding.finding_id,
+        risk_type=finding.risk_type,
+        governance_action=action,
+        fragment_truth="real_pii" if action != "manual_review" else "uncertain",
+        can_keep=False,
+        requires_manual_review=action == "manual_review",
+        confidence=finding.confidence,
+        explanation=f"{finding.risk_type} requires {action} under the conservative privacy policy.",
+        provider_name="privacy_policy_floor",
+        provider_version="builtin-2026.05",
+    )
+    return _apply_conservative_privacy_floor(record, finding, context)
+
+
+class _PrivacyReview(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, str_strip_whitespace=True)
+
+    requires_manual_review: bool
+    confidence: float = Field(ge=0, le=1)
+    explanation: str = Field(min_length=1)
+
+
+def _review_fixed_action(
+    client: OpenAICompatibleComplianceClient,
+    unit: IngestUnit,
+    finding: DetectionFinding,
+    context: DocumentContextRecord | None,
+) -> dict[str, Any] | None:
+    """For protected records, ask the model only what the policy leaves open."""
+    span = finding.span
+    if (
+        not context or context.is_degraded or context.document_type not in STRICT_EDUCATION_DOCUMENT_TYPES
+        or not _requires_privacy_floor(finding, context)
+        or not span or not 0 <= span.start < span.end <= len(unit.text)
+        or unit.text[span.start:span.end] != span.text
+    ):
+        return None
+
+    action = _conservative_privacy_action(finding.risk_type)
+    prompt = Path(__file__).resolve().parents[1] / "prompts" / "privacy_review_local_v1.md"
+    response = client.complete_json(
+        task_name="privacy_fragment_adjudication",
+        system_prompt=load_prompt(str(prompt)),
+        payload={
+            "language": unit.language,
+            "document_context": compact_document_context(context),
+            "text": snippet_window(unit.text, span.start, span.end),
+            "findings": [{
+                "finding_id": finding.finding_id,
+                "risk_type": finding.risk_type,
+                "text": span.text,
+                "policy_action": action,
+            }],
+        },
+    )
+    try:
+        review = _PrivacyReview.model_validate(response.get("review"))
+    except ValidationError:
+        return None
+    if review.confidence < 0.8:
+        return None
+    return {
+        "finding_id": finding.finding_id,
+        "governance_action": action,
+        "fragment_truth": "real_pii",
+        "can_keep": False,
+        **review.model_dump(),
+    }
+
+
 def _privacy_batches(
     unit: IngestUnit,
     findings: list[DetectionFinding],
@@ -341,6 +471,7 @@ def run(
 
     client = OpenAICompatibleComplianceClient(settings)
     system_prompt = load_prompt(str(settings.local_privacy_fragment_prompt_path))
+    compact = compact_privacy_enabled(settings)
 
     def _process_finding(
         unit: IngestUnit,
@@ -350,6 +481,8 @@ def run(
         result = privacy_by_doc.get(unit.doc_id)
         document_context = context_by_doc.get(unit.doc_id)
         try:
+            if row is None and compact and not result.is_degraded:
+                row = _review_fixed_action(client, unit, finding, document_context)
             if row is None:
                 payload = client.complete_json(
                     task_name="privacy_fragment_adjudication",
@@ -366,7 +499,28 @@ def run(
                 provider_version=provider.model,
                 document_context=document_context,
             )
-            if not records:
+            if not records and compact and row is None:
+                # A model may mistranscribe a long generated ID. Retry just
+                # this span with a request-local alias, never by list position.
+                request = _payload(unit, finding, document_context, provider.max_chars)
+                request["findings"][0]["finding_id"] = "f1"
+                retry = client.complete_json(
+                    task_name="privacy_fragment_adjudication", system_prompt=system_prompt, payload=request,
+                )
+                rows = retry.get("adjudications")
+                if (
+                    isinstance(rows, list) and len(rows) == 1 and isinstance(rows[0], dict)
+                    and rows[0].get("finding_id") == "f1"
+                    and rows[0].get("governance_action") in {"redact", "generalize", "manual_review", "exclude_from_training"}
+                    and rows[0].get("can_keep") is False
+                ):
+                    records = _normalize_records(
+                        unit, result.model_copy(update={"findings": [finding]}),
+                        {"adjudications": [{**rows[0], "finding_id": finding.finding_id}]},
+                        provider_name="local_privacy_fragment_adjudicator",
+                        provider_version=provider.model, document_context=document_context,
+                    )
+            if len(records) != 1:
                 records = [_degraded_review_record(unit, finding, document_context, "empty_local_adjudication")]
             return records
         except Exception as exc:
@@ -378,6 +532,10 @@ def run(
 
     def _process_batch(task: tuple[IngestUnit, list[DetectionFinding]]) -> list[PrivacyFragmentAdjudicationRecord]:
         unit, findings = task
+        if compact and not privacy_by_doc[unit.doc_id].is_degraded:
+            record = _fixed_privacy_decision(unit, findings[0], context_by_doc.get(unit.doc_id))
+            if record is not None:
+                return [record]
         rows = {}
         if len(findings) > 1 and not batch_disabled.is_set():
             rows = complete_privacy_batch(client, unit, findings, context_by_doc.get(unit.doc_id))
@@ -393,6 +551,7 @@ def run(
     for unit in ingest_units:
         result = privacy_by_doc.get(unit.doc_id)
         if result:
-            batches = _privacy_batches(unit, result.findings, batch_size, provider.max_chars)
+            size = 1 if compact and not result.is_degraded else batch_size
+            batches = _privacy_batches(unit, result.findings, size, provider.max_chars)
             tasks.extend((unit, batch) for batch in batches)
     return map_concurrently(_process_batch, tasks, step_name="privacy-frag", max_workers=settings.llm_max_concurrency)

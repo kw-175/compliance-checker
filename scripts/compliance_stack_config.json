@@ -108,6 +108,7 @@
         "PII_STANZA_ZH_MODEL": "zh",
         "PII_STANZA_DOWNLOAD_IF_MISSING": "false",
         "PII_ENABLE_REGEX_RULES": "true",
+        "PII_PRELOAD_MODELS": "true",
         "PII_ENABLE_PRESIDIO": "true",
         "PII_ENABLE_GLINER": "true",
         "PII_GLINER_MODEL": "${RUNTIME_ROOT}/models/compliance-pii/gliner-pii-large-v1.0",
@@ -161,6 +162,8 @@
       "host": "127.0.0.1",
       "env": {
         "COMPLIANCE_LOCAL_PRIVACY_FRAGMENT_BATCH_SIZE": "4",
+        "COMPLIANCE_LOCAL_COMPACT_ADJUDICATION": "true",
+        "COMPLIANCE_LOCAL_CONTEXT_ON_DEMAND": "true",
         "COMPLIANCE_QWEN3GUARD_TIMEOUT_SECONDS": "90",
         "COMPLIANCE_UPLOAD_DIR": "${RUNTIME_ROOT}/temp/text_uploads",
         "COMPLIANCE_API_SERVER_PORT": "19002",

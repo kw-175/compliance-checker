@@ -232,3 +232,224 @@ def test_api_override_obeys_batch_size_bounds(monkeypatch, settings):
     for invalid in (0, 5, "invalid"):
         with pytest.raises(ValueError):
             api_server._settings_with_overrides({"local_privacy_fragment_batch_size": invalid})
+
+
+def test_content_batch_ids_do_not_cross_windows_or_allow_weak_results(settings, monkeypatch):
+    import json
+
+    settings.local_compact_adjudication = True
+    unit, evidence = sample(count=5)
+    for index, item in enumerate(evidence.findings):
+        item.finding_type = "content_safety"
+        item.risk_type = "violence"
+        item.policy_tag = "content.violent"
+        item.attributes["content_safety"] = {"candidate_window_id": str(index // 4)}
+    safety = ContentSafetyResult(doc_id=unit.doc_id, text_hash=unit.text_hash, findings=evidence.findings)
+    context = DocumentContextRecord(doc_id=unit.doc_id, text_hash=unit.text_hash)
+    calls = []
+
+    def complete(self, *, task_name, system_prompt, payload):
+        json.dumps(payload)  # include serialization of the real context record
+        items = payload["findings"]
+        if len(items) == 1:
+            key = items[0]["finding_id"]
+            calls.append(key)
+            return {"adjudications": [{"finding_id": key, "recommended_action": "manual_review"}]}
+        calls.append([item["id"] for item in items])
+        row = {
+            "role": "actionable_guidance", "operationality": "high", "audience": "normal",
+            "protective": False, "action": "reject", "review": False, "confidence": .96, "reason": "unsafe",
+        }
+        return {"adjudications": [
+            dict(row, id="f3"), dict(row, id="f1"), dict(row, id="f1"),
+            dict(row, id="f2", action="keep"), dict(row, id="f4", review="false"), dict(row, id="other"),
+        ]}
+
+    monkeypatch.setattr(OpenAICompatibleComplianceClient, "complete_json", complete)
+    records = content.run([unit], [safety], [context], settings)
+    assert calls == [["f1", "f2", "f3", "f4"], "doc-0", "doc-1", "doc-3", "doc-4"]
+    assert [r.finding_id for r in records] == [f.finding_id for f in safety.findings]
+    assert [r.finding_id for r in records if r.recommended_action == "reject"] == ["doc-2"]
+    assert all(not r.is_degraded for r in records)
+
+
+def test_fixed_privacy_actions_leave_context_dependent_items_for_the_model(settings, monkeypatch):
+    settings.local_compact_adjudication = True
+    unit, evidence = sample(count=6)
+    for item, kind in zip(evidence.findings, ["phone", "minor_info", "address", "secret", "person_name", "combined_identity"]):
+        item.risk_type = kind
+    evidence.findings[3].needs_adjudication = True
+    calls = stub_model(monkeypatch, lambda ids: {})
+    records = privacy.run([unit], [evidence], [], settings)
+    assert [entry[0] for entry in calls] == [["doc-1"], ["doc-2"], ["doc-3"], ["doc-4"]]
+    assert records[0].governance_action == "redact" and not records[0].can_keep
+    assert records[-1].requires_manual_review and records[-1].governance_action == "manual_review"
+    assert records[0].provider_name == records[-1].provider_name == "privacy_policy_floor"
+    assert [item.finding_id for item in records] == [f.finding_id for f in evidence.findings]
+
+
+def test_ambiguous_or_unrelated_passages_are_never_batched(settings, monkeypatch):
+    settings.local_compact_adjudication = True
+    unit, result = sample(count=5)
+    unit.text = "a。bcd"
+    for i, item in enumerate(result.findings):
+        item.finding_type = "content_safety"
+        item.risk_type = ["violence", "self_harm", "self_harm", "violence", "hate_speech"][i]
+        item.span.text = unit.text[i:i + 1]
+        item.attributes["content_safety"] = {"candidate_window_id": "same"}
+    safety = ContentSafetyResult(doc_id=unit.doc_id, text_hash=unit.text_hash, findings=result.findings)
+    calls = stub_model(monkeypatch, lambda ids: {})
+    content.run([unit], [safety], [], settings)
+    assert [c[0] for c in calls] == [[f.finding_id] for f in result.findings]
+
+    for item in result.findings:
+        item.risk_type = "violence"
+    calls.clear()
+    ctx = DocumentContextRecord(doc_id=unit.doc_id, text_hash=unit.text_hash, document_type="safety_education")
+    content.run([unit], [safety], [ctx], settings)
+    assert [c[0] for c in calls] == [[f.finding_id] for f in result.findings]
+
+
+def test_protective_batch_rechecks_only_that_passage(settings, monkeypatch):
+    settings.local_compact_adjudication = True
+    unit, result = sample(count=4)
+    for i, item in enumerate(result.findings):
+        item.finding_type = "content_safety"
+        item.risk_type = "violence"
+        item.attributes["content_safety"] = {"candidate_window_id": str(i // 2)}
+    safety = ContentSafetyResult(doc_id=unit.doc_id, text_hash=unit.text_hash, findings=result.findings)
+    sizes = []
+
+    def complete(self, *, task_name, system_prompt, payload):
+        items = payload["findings"]
+        sizes.append(len(items))
+        if len(items) == 1:
+            return {"adjudications": [{"finding_id": items[0]["finding_id"], "recommended_action": "manual_review"}]}
+        protective = len(sizes) == 1
+        return {"adjudications": [{
+            "id": item["id"], "role": "warning" if protective else "encouraging_risk",
+            "operationality": "high", "audience": "normal", "protective": protective,
+            "action": "keep" if protective else "reject", "review": False, "confidence": .9, "reason": "context",
+        } for item in items]}
+
+    monkeypatch.setattr(OpenAICompatibleComplianceClient, "complete_json", complete)
+    records = content.run([unit], [safety], [], settings)
+    assert sizes == [2, 1, 1, 2]
+    assert [item.recommended_action for item in records] == ["manual_review", "manual_review", "reject", "reject"]
+
+
+def test_rule_event_covers_interleaved_hits_and_restores_source_ids(settings, monkeypatch):
+    settings.local_compact_adjudication = True
+    unit, evidence = sample(count=4)
+    for i, item in enumerate(evidence.findings):
+        item.finding_type = "content_safety"
+        item.risk_type = "violence" if i != 1 else "harassment"
+        item.policy_tag = "content." + item.risk_type
+        item.source_tool = "content_rule_localizer"
+        item.attributes["content_safety"] = {"candidate_window_id": "same"}
+    safety = ContentSafetyResult(doc_id=unit.doc_id, text_hash=unit.text_hash, findings=evidence.findings)
+    calls = []
+
+    def complete(self, *, task_name, system_prompt, payload):
+        items = payload["findings"]
+        calls.append(len(items))
+        if len(items) == 1:
+            return {"adjudications": [{"finding_id": items[0]["finding_id"], "recommended_action": "manual_review"}]}
+        assert payload["focus_sentence"] == unit.text
+        assert all(item["risk_type"] == "violence" for item in items)
+        return {"event": {
+            "ids": ["f2", "f3", "f1"], "role": "actionable_guidance", "operationality": "high",
+            "audience": "normal", "protective": False, "action": "reject", "review": True,
+            "confidence": .97, "reason": "Dangerous guidance.",
+        }}
+
+    monkeypatch.setattr(OpenAICompatibleComplianceClient, "complete_json", complete)
+    records = content.run([unit], [safety], [], settings)
+    assert calls == [3, 1]
+    assert [item.finding_id for item in records] == [f.finding_id for f in evidence.findings]
+    assert records[1].recommended_action == "manual_review"
+    for i in (0, 2, 3):
+        assert records[i].recommended_action == "reject" and not records[i].allow_downstream_annotation
+        assert records[i].metadata["event_finding_ids"] == ["doc-0", "doc-2", "doc-3"]
+
+
+@pytest.mark.parametrize("update", [
+    {"ids": ["f1", "f1"]}, {"ids": ["f1"]}, {"ids": ["f1", "foreign"]}, {"protective": True},
+    {"role": "quotation"}, {"action": "keep"}, {"confidence": .2}, {"review": "false"},
+])
+def test_unusable_event_cannot_replace_individual_rulings(settings, monkeypatch, update):
+    settings.local_compact_adjudication = True
+    unit, evidence = sample(count=2)
+    for f in evidence.findings:
+        f.finding_type = "content_safety"
+        f.risk_type, f.policy_tag = "violence", "content.violent"
+        f.source_tool = "content_rule_localizer"
+        f.attributes["content_safety"] = {"candidate_window_id": "same"}
+    result = ContentSafetyResult(doc_id=unit.doc_id, text_hash=unit.text_hash, findings=evidence.findings)
+    sizes = []
+
+    def complete(self, *, task_name, system_prompt, payload):
+        items = payload["findings"]
+        sizes.append(len(items))
+        if len(items) == 1:
+            return {"adjudications": [{"finding_id": items[0]["finding_id"], "recommended_action": "manual_review"}]}
+        return {"event": {
+            "ids": ["f1", "f2"], "role": "actionable_guidance", "operationality": "high",
+            "audience": "normal", "protective": False, "action": "reject", "review": True,
+            "confidence": .97, "reason": "Risk", **update,
+        }}
+
+    monkeypatch.setattr(OpenAICompatibleComplianceClient, "complete_json", complete)
+    records = content.run([unit], [result], [], settings)
+    assert sizes == [2, 1, 1]
+    assert all(item.recommended_action == "manual_review" and not item.is_degraded for item in records)
+
+
+@pytest.mark.parametrize("bad_review", [False, True])
+def test_fixed_education_record_keeps_review_and_policy_floor(settings, monkeypatch, bad_review):
+    settings.local_compact_adjudication = True
+    unit, evidence = sample(count=1)
+    finding = evidence.findings[0]
+    finding.risk_type, finding.needs_adjudication = "person_name", True
+    ctx = DocumentContextRecord(doc_id=unit.doc_id, text_hash=unit.text_hash, document_type="student_record")
+    calls = []
+
+    def complete(self, *, task_name, system_prompt, payload):
+        item = payload["findings"][0]
+        calls.append(item["finding_id"])
+        if item.get("policy_action"):
+            return {"review": {
+                "requires_manual_review": "false" if bad_review else True,
+                "explanation": "A real record needs review.", "confidence": .96,
+            }}
+        return {"adjudications": [{
+            "finding_id": item["finding_id"], "governance_action": "keep",
+            "can_keep": True, "requires_manual_review": True,
+        }]}
+
+    monkeypatch.setattr(OpenAICompatibleComplianceClient, "complete_json", complete)
+    [record] = privacy.run([unit], [evidence], [ctx], settings)
+    assert calls == ["doc-0"] * (2 if bad_review else 1)
+    assert record.requires_manual_review and not record.can_keep
+    assert record.governance_action == "redact" and record.metadata["conservative_privacy_floor"]
+    assert record.training_impact and record.annotation_impact
+
+
+@pytest.mark.parametrize("reply_id,action,valid", [("f1", "redact", True), ("f1", "keep", False), ("foreign", "redact", False)])
+def test_retry_uses_only_the_verified_local_alias(settings, monkeypatch, reply_id, action, valid):
+    settings.local_compact_adjudication = True
+    unit, result = sample(count=1)
+    result.findings[0].risk_type = "person_name"
+    calls = []
+
+    def complete(self, *, task_name, system_prompt, payload):
+        calls.append(payload["findings"][0]["finding_id"])
+        if len(calls) == 1:
+            return {"adjudications": []}
+        return {"adjudications": [{"finding_id": reply_id, "governance_action": action, "can_keep": False}]}
+
+    monkeypatch.setattr(OpenAICompatibleComplianceClient, "complete_json", complete)
+    [record] = privacy.run([unit], [result], [], settings)
+    assert calls == ["doc-0", "f1"] and record.finding_id == "doc-0"
+    assert record.is_degraded is not valid
+    assert record.governance_action == ("redact" if valid else "manual_review")

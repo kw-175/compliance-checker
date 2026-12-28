@@ -1,12 +1,35 @@
 from __future__ import annotations
 
+import logging
 from functools import lru_cache
 from pathlib import Path
+from typing import Any
 
 import yaml
 from pydantic import BaseModel, Field
 
 from text.config.settings import Settings
+
+
+logger = logging.getLogger(__name__)
+
+
+@lru_cache(maxsize=8)
+def load_label_catalog(path: str) -> dict[str, dict[str, Any]]:
+    catalog_path = Path(path)
+    if not catalog_path.exists():
+        logger.warning("Content safety label catalog not found: %s", catalog_path)
+        return {}
+    data = yaml.safe_load(catalog_path.read_text(encoding="utf-8")) or {}
+    raw_labels = data.get("labels", data)
+    if not isinstance(raw_labels, dict):
+        logger.warning("Content safety label catalog has invalid shape: %s", catalog_path)
+        return {}
+    labels: dict[str, dict[str, Any]] = {}
+    for label_id, spec in raw_labels.items():
+        if isinstance(spec, dict):
+            labels[str(label_id)] = spec
+    return labels
 
 
 class ContentSafetySubOperator(BaseModel):
@@ -73,3 +96,43 @@ def resolve_selected_sub_operators(
             return list(unique.values())
 
     return list(enabled.values())
+
+
+def local_content_labels(settings: Settings) -> tuple[str, ...]:
+    """Resolve selected operators and label aliases before rule and model recall."""
+    ids = {value.strip().upper() for value in settings.content_safety_operator_ids if value.strip()}
+    targets = {value.strip().lower() for value in settings.content_safety_target_labels if value.strip()}
+    if not ids and not targets:
+        return ()
+    registry = load_content_safety_sub_operators(str(settings.content_safety_operator_dir))
+    enabled = {key: op for key, op in registry.items() if op.enabled}
+    if ids - enabled.keys():
+        raise ValueError("Unknown or disabled content safety operator")
+    allowed = {label for key in ids for label in enabled[key].target_labels}
+    if not targets:
+        if ids == enabled.keys() and len(enabled) == len(registry):
+            return ()
+        return tuple(sorted(allowed))
+
+    catalog = load_label_catalog(str(settings.content_safety_labels_path))
+    aliases = {alias.lower(): key for key, spec in catalog.items() for alias in spec.get("aliases", [])}
+    # An operator alias can refer to multiple labels. A more specific target
+    # may narrow the selection, but cannot enable another operator.
+    labels = set()
+    for target in targets:
+        matches = {
+            label for op in enabled.values() for label in op.target_labels
+            if target in op.aliases or target == label
+        }
+        if not matches:
+            tag = aliases.get(target, target)
+            if tag in catalog:
+                matches.add(tag)
+        if not matches or any(not in_content_scope(tag, tuple(allowed)) for tag in matches):
+            raise ValueError("Unknown or out-of-scope content safety label: " + target)
+        labels.update(matches)
+    return tuple(sorted(labels))
+
+
+def in_content_scope(tag: str, labels: tuple[str, ...]) -> bool:
+    return not labels or any(tag == label or tag.startswith(label + ".") for label in labels)

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import uuid
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from enum import Enum
 from pathlib import Path
@@ -11,12 +12,15 @@ from common.enums import Modality, TrustLevel, UnifiedDecision
 from text.api_clients import resolve_provider_config
 from text.api_steps import api_hard_case_adjudication, api_privacy_detection, api_safety_moderation
 from text.config.settings import Settings, get_settings
+from text.engines.content_decision_engine import structured_action_governance
 from text.engines.privacy_decision_engine import aggregate_privacy_document, decide_privacy_finding
 from text.engines.privacy_policy_engine import load_privacy_policies, match_privacy_policy_hits
 from text.engines.privacy_rule_engine import load_privacy_entity_catalog, privacy_rule_hit
 from text.jsonl_utils import write_jsonl, write_single_jsonl
 from text.models.schemas import (
     ContentCandidateWindowRecord,
+    ContentFragmentAdjudicationRecord,
+    ContentSafetyResult,
     DispositionLevel,
     DocumentContextRecord,
     IngestUnit,
@@ -87,137 +91,20 @@ class APICompliancePipeline:
         )
         write_jsonl(document_contexts, artifact_paths["document_context"])
 
-        if active_profile == PipelineProfile.PRIVACY_ONLY:
-            privacy_results = api_privacy_detection.run(
-                ingest_units, self.settings, document_contexts=document_contexts, local_results=local_privacy,
-            )
-            write_jsonl(privacy_results, artifact_paths["privacy"])
-            privacy_fragment_adjudications = c_privacy_fragment_adjudication.run(
-                ingest_units,
-                privacy_results,
-                document_contexts,
-                self.settings,
-            )
-            write_jsonl(privacy_fragment_adjudications, artifact_paths["privacy_fragment_adjudications"])
-            privacy_document_assessments = d_privacy_document_assessment.run(
-                ingest_units,
-                privacy_results,
-                privacy_fragment_adjudications,
-                document_contexts,
-                self.settings,
-            )
-            write_jsonl(privacy_document_assessments, artifact_paths["privacy_document_assessments"])
-            redaction_plans = span_conflict_resolution.run(ingest_units, privacy_results)
-            write_jsonl(redaction_plans, artifact_paths["redaction_plan"])
-            self._write_privacy_governance_artifacts(
-                ingest_units,
-                privacy_results,
-                redaction_plans,
-                artifact_paths,
-                document_contexts=document_contexts,
-                privacy_fragment_adjudications=privacy_fragment_adjudications,
-                privacy_document_assessments=privacy_document_assessments,
-            )
-            adjudications = []
-            write_jsonl(adjudications, artifact_paths["hard_case"])
-            return self._finalize_governance_output(
-                profile=active_profile,
-                ingest_units=ingest_units,
-                artifact_paths=artifact_paths,
-                downstream_export_dir=downstream_export_dir,
-                provider_meta=provider_meta,
-                document_views=document_views,
-                safety_results=[],
-                privacy_results=privacy_results,
-                redaction_plans=redaction_plans,
-                adjudications=adjudications,
-                document_contexts=document_contexts,
-                content_candidate_windows=[],
-                content_localized_fragments=[],
-                privacy_fragment_adjudications=privacy_fragment_adjudications,
-                content_fragment_adjudications=[],
-                privacy_document_assessments=privacy_document_assessments,
-                content_document_assessments=[],
-            )
-
-        if active_profile == PipelineProfile.SAFETY_ONLY:
-            content_candidate_windows = local_windows
-            localized_fragments = []
-            if provider_meta["mode"] == "local_model":
-                write_jsonl(content_candidate_windows, artifact_paths["content_candidate_windows"])
-                localized_fragments, safety_results = b_content_fragment_localization.run(
-                    ingest_units,
-                    content_candidate_windows,
-                    document_contexts,
-                    self.settings,
-                )
-                write_jsonl(localized_fragments, artifact_paths["content_fragment_localization"])
-            else:
-                safety_results = api_safety_moderation.run(ingest_units, self.settings, document_contexts=document_contexts)
-            write_jsonl(safety_results, artifact_paths["content_safety"])
-            content_fragment_adjudications = c_content_fragment_adjudication.run(
-                ingest_units,
-                safety_results,
-                document_contexts,
-                self.settings,
-            )
-            write_jsonl(content_fragment_adjudications, artifact_paths["content_fragment_adjudications"])
-            content_document_assessments = d_content_document_assessment.run(
-                ingest_units,
-                safety_results,
-                content_fragment_adjudications,
-                document_contexts,
-                self.settings,
-            )
-            write_jsonl(content_document_assessments, artifact_paths["content_document_assessments"])
-            self._write_content_safety_governance_artifacts(
-                safety_results,
-                artifact_paths,
-                document_contexts=document_contexts,
-                content_candidate_windows=content_candidate_windows,
-                content_localized_fragments=localized_fragments,
-                content_fragment_adjudications=content_fragment_adjudications,
-                content_document_assessments=content_document_assessments,
-            )
-            redaction_plans = []
-            adjudications = []
-            write_jsonl(adjudications, artifact_paths["redaction_plan"])
-            write_jsonl(adjudications, artifact_paths["hard_case"])
-            return self._finalize_governance_output(
-                profile=active_profile,
-                ingest_units=ingest_units,
-                artifact_paths=artifact_paths,
-                downstream_export_dir=downstream_export_dir,
-                provider_meta=provider_meta,
-                document_views=document_views,
-                safety_results=safety_results,
-                privacy_results=[],
-                redaction_plans=redaction_plans,
-                adjudications=adjudications,
-                document_contexts=document_contexts,
-                content_candidate_windows=content_candidate_windows,
-                content_localized_fragments=localized_fragments,
-                privacy_fragment_adjudications=[],
-                content_fragment_adjudications=content_fragment_adjudications,
-                privacy_document_assessments=[],
-                content_document_assessments=content_document_assessments,
-            )
-
         def _run_content_chain():
             content_candidate_windows = local_windows
             localized_fragments = []
             if provider_meta["mode"] == "local_model":
-                write_jsonl(content_candidate_windows, artifact_paths["content_candidate_windows"])
                 localized_fragments, safety_results = b_content_fragment_localization.run(
                     ingest_units,
                     content_candidate_windows,
                     document_contexts,
                     self.settings,
                 )
+                write_jsonl(content_candidate_windows, artifact_paths["content_candidate_windows"])
                 write_jsonl(localized_fragments, artifact_paths["content_fragment_localization"])
             else:
                 safety_results = api_safety_moderation.run(ingest_units, self.settings, document_contexts=document_contexts)
-            write_jsonl(safety_results, artifact_paths["content_safety"])
             content_fragment_adjudications = c_content_fragment_adjudication.run(
                 ingest_units,
                 safety_results,
@@ -232,6 +119,9 @@ class APICompliancePipeline:
                 document_contexts,
                 self.settings,
             )
+            if provider_meta["mode"] == "local_model":
+                self._apply_local_content_decisions(safety_results, content_fragment_adjudications)
+            write_jsonl(safety_results, artifact_paths["content_safety"])
             write_jsonl(content_document_assessments, artifact_paths["content_document_assessments"])
             self._write_content_safety_governance_artifacts(
                 safety_results,
@@ -262,68 +152,67 @@ class APICompliancePipeline:
                 self.settings,
             )
             write_jsonl(privacy_fragment_adjudications, artifact_paths["privacy_fragment_adjudications"])
+            redaction_plans = span_conflict_resolution.run(ingest_units, privacy_results)
+            policy_by_finding = self._privacy_finding_decisions(privacy_results)
             privacy_document_assessments = d_privacy_document_assessment.run(
                 ingest_units,
                 privacy_results,
                 privacy_fragment_adjudications,
                 document_contexts,
                 self.settings,
+                policy_by_finding=policy_by_finding,
             )
             write_jsonl(privacy_document_assessments, artifact_paths["privacy_document_assessments"])
-            redaction_plans = span_conflict_resolution.run(ingest_units, privacy_results)
             write_jsonl(redaction_plans, artifact_paths["redaction_plan"])
             self._write_privacy_governance_artifacts(
                 ingest_units,
                 privacy_results,
                 redaction_plans,
                 artifact_paths,
+                policy_by_finding,
                 document_contexts=document_contexts,
                 privacy_fragment_adjudications=privacy_fragment_adjudications,
                 privacy_document_assessments=privacy_document_assessments,
             )
             return privacy_results, privacy_fragment_adjudications, privacy_document_assessments, redaction_plans
 
-        if self.settings.parallel_modality_chains:
-            with ThreadPoolExecutor(max_workers=2, thread_name_prefix="chain") as _chain_pool:
-                _content_future = _chain_pool.submit(_run_content_chain)
-                _privacy_future = _chain_pool.submit(_run_privacy_chain)
-            (
-                content_candidate_windows,
-                localized_fragments,
-                safety_results,
-                content_fragment_adjudications,
-                content_document_assessments,
-            ) = _content_future.result()
-            (
-                privacy_results,
-                privacy_fragment_adjudications,
-                privacy_document_assessments,
-                redaction_plans,
-            ) = _privacy_future.result()
+        # All three entry points use the same evidence and adjudication code.
+        content_chain = ([], [], [], [], [])
+        privacy_chain = ([], [], [], [])
+        if active_profile == PipelineProfile.FULL and self.settings.parallel_modality_chains:
+            with ThreadPoolExecutor(max_workers=2, thread_name_prefix="chain") as pool:
+                content_future = pool.submit(_run_content_chain)
+                privacy_future = pool.submit(_run_privacy_chain)
+                content_chain = content_future.result()
+                privacy_chain = privacy_future.result()
         else:
-            (
-                content_candidate_windows,
-                localized_fragments,
-                safety_results,
-                content_fragment_adjudications,
-                content_document_assessments,
-            ) = _run_content_chain()
-            (
-                privacy_results,
-                privacy_fragment_adjudications,
-                privacy_document_assessments,
-                redaction_plans,
-            ) = _run_privacy_chain()
+            if active_profile != PipelineProfile.PRIVACY_ONLY:
+                content_chain = _run_content_chain()
+            if active_profile != PipelineProfile.SAFETY_ONLY:
+                privacy_chain = _run_privacy_chain()
+            else:
+                write_jsonl([], artifact_paths["redaction_plan"])
 
-        adjudications = api_hard_case_adjudication.run(
-            ingest_units,
+        (
+            content_candidate_windows,
+            localized_fragments,
             safety_results,
-            privacy_results,
-            self.settings,
-            document_contexts=document_contexts,
-            content_document_assessments=content_document_assessments,
-            privacy_document_assessments=privacy_document_assessments,
-        )
+            content_fragment_adjudications,
+            content_document_assessments,
+        ) = content_chain
+        privacy_results, privacy_fragment_adjudications, privacy_document_assessments, redaction_plans = privacy_chain
+
+        adjudications = []
+        if active_profile == PipelineProfile.FULL:
+            adjudications = api_hard_case_adjudication.run(
+                ingest_units,
+                safety_results,
+                privacy_results,
+                self.settings,
+                document_contexts=document_contexts,
+                content_document_assessments=content_document_assessments,
+                privacy_document_assessments=privacy_document_assessments,
+            )
         write_jsonl(adjudications, artifact_paths["hard_case"])
 
         return self._finalize_governance_output(
@@ -386,6 +275,13 @@ class APICompliancePipeline:
         )
         write_jsonl(evidence_events, artifact_paths["evidence"])
 
+        degraded_recall: dict[str, list[str]] = {}
+        if provider_meta["mode"] == "local_model":
+            for result in privacy_results + safety_results:
+                if result.is_degraded:
+                    degraded_recall.setdefault(result.doc_id, []).extend(
+                        result.hard_case_reasons or ["incomplete_recall"]
+                    )
         decisions = i_policy_decision.run(
             ingest_units,
             evidence_events,
@@ -399,6 +295,7 @@ class APICompliancePipeline:
             content_localized_fragments=content_localized_fragments,
             privacy_document_assessments=privacy_document_assessments,
             content_document_assessments=content_document_assessments,
+            degraded_recall=degraded_recall,
         )
         write_jsonl(decisions, artifact_paths["policy"])
 
@@ -498,6 +395,24 @@ class APICompliancePipeline:
                 }
             )
         return views
+
+    @staticmethod
+    def _apply_local_content_decisions(
+        safety_results: list[ContentSafetyResult],
+        adjudications: list[ContentFragmentAdjudicationRecord],
+    ) -> None:
+        # The API provider already supplies these fields. The local path learns
+        # them only after localization and semantic adjudication.
+        by_finding = {(item.doc_id, item.finding_id): item for item in adjudications}
+        for result in safety_results:
+            for finding in result.findings:
+                record = by_finding.get((result.doc_id, finding.finding_id))
+                action = record.recommended_action if record else "manual_review"
+                level = i_policy_decision.content_disposition(action)
+                fields = structured_action_governance(level.value)
+                if record is None or record.requires_manual_review or record.is_degraded:
+                    fields["requires_manual_review"] = True
+                finding.attributes["content_safety"].update(fields)
 
     def _write_content_safety_governance_artifacts(
         self,
@@ -701,6 +616,33 @@ class APICompliancePipeline:
                     }
                 )
 
+            if getattr(result, "provider_name", "") == "local_content_candidate_recall":
+                if document_assessment and document_assessment.get("metadata", {}).get("can_raise_disposition", True):
+                    level = i_policy_decision.content_disposition(document_assessment["recommended_action"])
+                    decision = self._max_code(decision, level.value, self._decision_rank())
+                if result.is_degraded:
+                    decision = self._max_code(decision, "P3", self._decision_rank())
+                governance = structured_action_governance(decision)
+                risk_level = governance["risk_level_code"]
+                training = governance["training_eligibility"]
+                dataset_route = governance["dataset_route"]
+                allow_annotation = governance["allow_downstream_annotation"]
+                needs_manual_review = needs_manual_review or governance["requires_manual_review"]
+
+            trace = {}
+            if getattr(result, "provider_name", "") == "local_content_candidate_recall":
+                records = [fragment_adjudication_by_finding.get(f.finding_id, {}) for f in findings]
+                trace["detection_trace"] = {
+                    "recall_sources": dict(Counter(
+                        source for window in candidate_windows for source in window["recall_sources"]
+                    )),
+                    "unaligned_count": sum(w["metadata"].get("unaligned", 0) for w in candidate_windows),
+                    "fallback_count": sum(f["source_tool"] == "content_window_fallback" for f in localized_fragments),
+                    "routes": dict(Counter(r.get("metadata", {}).get("route", "unknown") for r in records)),
+                    "fragment_actions": dict(Counter(r.get("recommended_action", "missing") for r in records)),
+                    "document_action": document_assessment.get("recommended_action"),
+                    "decision": decision,
+                }
             decision_records.append(
                 {
                     "run_id": getattr(result, "run_id", self.run_id),
@@ -751,6 +693,7 @@ class APICompliancePipeline:
                         "is_degraded": getattr(result, "is_degraded", False),
                         "document_context": document_context,
                         "document_assessment": document_assessment,
+                        **trace,
                         "content_candidate_window_count": len(candidate_windows),
                         "content_localized_fragment_count": len(localized_fragments),
                         "candidate_windows": candidate_windows,
@@ -769,12 +712,42 @@ class APICompliancePipeline:
             )
         return decision_records, audit_records
 
+    def _privacy_finding_decisions(
+        self, results: list[PrivacyDetectionResult],
+    ) -> dict[tuple[str, str], dict]:
+        """Use the same policy snapshot for document actions, evidence and audit."""
+        catalog = load_privacy_entity_catalog(self.settings.privacy_entity_catalog_path)
+        policies = load_privacy_policies(self.settings.privacy_policies_path)
+        context = dict(self.settings.privacy_metadata or {})
+        training_context = dict(self.settings.privacy_training_context or {})
+        decisions = {}
+        for result in results:
+            for finding in result.findings:
+                rule_hit = privacy_rule_hit(finding, catalog, context)
+                policy_hits = match_privacy_policy_hits(
+                    str(rule_hit.get("entity_type") or finding.risk_type),
+                    policies,
+                    context,
+                    training_context,
+                )
+                decisions[(result.doc_id, finding.finding_id)] = decide_privacy_finding(
+                    finding=finding,
+                    rule_hit=rule_hit,
+                    policy_hits=policy_hits,
+                    context=context,
+                    training_context=training_context,
+                    custom_policy=str(self.settings.privacy_custom_policy or ""),
+                    custom_policy_config=self.settings.privacy_custom_policy_config,
+                )
+        return decisions
+
     def _write_privacy_governance_artifacts(
         self,
         ingest_units: list,
         privacy_results: list,
         redaction_plans: list,
         artifact_paths: dict[str, Path],
+        policy_by_finding: dict[tuple[str, str], dict],
         document_contexts: list | None = None,
         privacy_fragment_adjudications: list | None = None,
         privacy_document_assessments: list | None = None,
@@ -783,6 +756,7 @@ class APICompliancePipeline:
             ingest_units,
             privacy_results,
             redaction_plans,
+            policy_by_finding,
             document_contexts=document_contexts,
             privacy_fragment_adjudications=privacy_fragment_adjudications,
             privacy_document_assessments=privacy_document_assessments,
@@ -800,14 +774,11 @@ class APICompliancePipeline:
         ingest_units: list,
         privacy_results: list,
         redaction_plans: list,
+        policy_by_finding: dict[tuple[str, str], dict],
         document_contexts: list | None = None,
         privacy_fragment_adjudications: list | None = None,
         privacy_document_assessments: list | None = None,
     ) -> tuple[list[dict], list[dict], list[dict]]:
-        catalog = load_privacy_entity_catalog(self.settings.privacy_entity_catalog_path)
-        policies = load_privacy_policies(self.settings.privacy_policies_path)
-        context = dict(self.settings.privacy_metadata or {})
-        training_context = dict(self.settings.privacy_training_context or {})
         privacy_by_doc = {getattr(result, "doc_id", ""): result for result in privacy_results}
         redaction_by_finding = self._redaction_by_finding(redaction_plans)
         document_context_by_doc = {
@@ -835,26 +806,15 @@ class APICompliancePipeline:
                     finding for finding in findings
                     if getattr(finding, "span", None) is None
                     or getattr(finding, "finding_id", "") in redaction_by_finding
+                    # A winning mask may also cover a more sensitive entity
+                    # (e.g. a payment account sharing an email address).
+                    or policy_by_finding[(finding.doc_id, finding.finding_id)]["training_admissibility"] == "T3"
                 ]
             finding_decisions: list[dict] = []
             evidence: list[dict] = []
             for finding in findings:
-                rule_hit = privacy_rule_hit(finding, catalog, context)
-                policy_hits = match_privacy_policy_hits(
-                    str(rule_hit.get("entity_type") or finding.risk_type),
-                    policies,
-                    context,
-                    training_context,
-                )
-                governance = decide_privacy_finding(
-                    finding=finding,
-                    rule_hit=rule_hit,
-                    policy_hits=policy_hits,
-                    context=context,
-                    training_context=training_context,
-                    custom_policy=str(self.settings.privacy_custom_policy or ""),
-                    custom_policy_config=self.settings.privacy_custom_policy_config,
-                )
+                governance = policy_by_finding[(finding.doc_id, finding.finding_id)]
+                rule_hit = governance["rule_hits"][0]
                 finding_decisions.append(governance)
                 span = getattr(finding, "span", None)
                 redaction = redaction_by_finding.get(getattr(finding, "finding_id", ""))
@@ -1173,19 +1133,42 @@ class APICompliancePipeline:
         if provider_meta["mode"] != "local_model":
             return [], None, []
 
-        # Guard and Presidio use separate services. Both read the original text,
-        # while Qwen builds the context used later for filtering and localization.
-        privacy = None
-        windows = None
+        # Context can only change the interpretation of recalled evidence. Keep
+        # eager inference for custom prompts and callers using the original mode.
+        on_demand = (
+            self.settings.local_context_on_demand
+            and self.settings.local_document_context_prompt_path == Settings.model_fields["local_document_context_prompt_path"].default
+        )
+        privacy = windows = None
         with ThreadPoolExecutor(max_workers=2, thread_name_prefix="recall") as pool:
-            if profile != PipelineProfile.SAFETY_ONLY and self.settings.enable_presidio:
+            if profile != PipelineProfile.SAFETY_ONLY and (self.settings.enable_presidio or on_demand):
                 privacy = pool.submit(f_privacy_detection.run, ingest_units, self.settings)
             if profile != PipelineProfile.PRIVACY_ONLY:
                 windows = pool.submit(b_content_candidate_windows.recall, ingest_units, self.settings)
-            contexts = b_document_context.run(ingest_units, self.settings)
+            if not on_demand:
+                contexts = b_document_context.run(ingest_units, self.settings)
 
         local_privacy = privacy.result() if privacy is not None else None
         local_windows = windows.result() if windows is not None else []
+        if on_demand:
+            required = {window.doc_id for window in local_windows}
+            simple_fields = set()
+            if (
+                local_privacy and c_privacy_fragment_adjudication.compact_privacy_enabled(self.settings)
+                and not self.settings.privacy_metadata and not self.settings.privacy_custom_policy
+                and not self.settings.privacy_custom_policy_config
+                and self.settings.local_privacy_document_prompt_path == Settings.model_fields["local_privacy_document_prompt_path"].default
+            ):
+                units = {unit.doc_id: unit for unit in ingest_units}
+                simple_fields = {
+                    item.doc_id for item in local_privacy
+                    if item.doc_id not in required
+                    and c_privacy_fragment_adjudication.is_single_privacy_field(units[item.doc_id], item)
+                }
+            required.update(item.doc_id for item in local_privacy or [] if item.findings)
+            contexts = b_document_context.run(
+                ingest_units, self.settings, required_doc_ids=required, simple_fields=simple_fields,
+            )
         b_content_candidate_windows.attach_context(local_windows, contexts)
         return contexts, local_privacy, local_windows
 

@@ -236,7 +236,7 @@ def _custom_policy_intensification(finding: DetectionFinding, custom_policy: str
     }
 
 
-def _structured_action_governance(action: str) -> dict[str, Any]:
+def structured_action_governance(action: str) -> dict[str, Any]:
     action = str(action or "").upper()
     if action in {"P4", "P5"}:
         return {
@@ -316,7 +316,7 @@ def _structured_custom_policy_override(
                 best_label = str(label)
     if not best_action:
         return {}, ""
-    return _structured_action_governance(best_action), best_label
+    return structured_action_governance(best_action), best_label
 
 
 def decide_content_finding(

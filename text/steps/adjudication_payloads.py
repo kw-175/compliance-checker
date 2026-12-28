@@ -3,6 +3,16 @@ from __future__ import annotations
 from typing import Any
 
 
+def compact_document_context(context: Any) -> dict[str, Any]:
+    # Audit identifiers and the duplicated raw response can vary between
+    # otherwise identical runs and have no bearing on the semantics.
+    if context is None:
+        return {}
+    return context.model_dump(mode="json", exclude={
+        "run_id", "created_at", "doc_id", "text_hash", "attributes", "provider_name", "provider_version",
+    })
+
+
 def snippet_window(text: str, start: int, end: int, size: int = 240) -> str:
     left = max(0, start - size)
     right = min(len(text), end + size)

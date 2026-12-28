@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import json
 import logging
+from collections import Counter, defaultdict
 from typing import Any
 
 from text.api_clients import OpenAICompatibleComplianceClient, resolve_provider_config
@@ -122,12 +124,70 @@ def _clear_assessment(
     )
 
 
+def _document_events(findings, fragments, max_chars: int) -> dict[str, Any]:
+    """Count every risk and sample whole incidents, including late and conflicting evidence."""
+    by_id = {f.finding_id: f for f in findings}
+    events = defaultdict(list)
+    for record in fragments:
+        members = record.metadata.get("event_finding_ids") or [record.finding_id]
+        events[tuple(members)].append(record)
+
+    counts = defaultdict(Counter)
+    samples = []
+    for records in events.values():
+        group = [by_id[item.finding_id] for item in records if item.finding_id in by_id]
+        if not group:
+            continue
+        first = records[0]
+        labels = sorted({f.risk_type for f in group})
+        for label in labels:
+            counts[label][first.recommended_action] += 1
+        spans = [f.span for f in group if f.span]
+        start = min((s.start for s in spans), default=0)
+        detail = {
+            "start": start,
+            "labels": labels,
+            "count": len(group),
+            "evidence": [s.text[:48] for s in spans[:2]],
+            "role": first.semantic_role,
+            "protective": first.protective_context,
+            "action": first.recommended_action,
+            "reason": first.explanation[:90],
+        }
+        priority = max(({"critical": 3, "high": 2, "medium": 1}.get(f.severity.value, 0) for f in group))
+        samples.append((priority, detail))
+
+    # Reserve a representative for each distinct label/stance before repeats.
+    # Later evidence breaks priority ties; the model reads the selected items in source order.
+    representatives = []
+    remaining = []
+    seen = set()
+    for _, sample in sorted(samples, key=lambda pair: (pair[0], pair[1]["start"]), reverse=True):
+        roles = {(label, sample["action"], sample["protective"]) for label in sample["labels"]}
+        (remaining if roles <= seen else representatives).append(sample)
+        seen.update(roles)
+    budget = max_chars - len(json.dumps(counts, ensure_ascii=False))
+    chosen = []
+    for sample in representatives + remaining:
+        length = len(json.dumps(sample, ensure_ascii=False)) + 2
+        if length <= budget:
+            chosen.append(sample)
+            budget -= length
+    return {
+        "event_count": len(events),
+        "event_actions_by_risk": dict(counts),
+        "content_findings": sorted(chosen, key=lambda item: item["start"]),
+        "fragment_adjudications": [{"role": f["role"], "action": f["action"]} for f in chosen],
+    }
+
+
 def _payload(
     unit: IngestUnit,
     result: ContentSafetyResult | None,
     fragments: list[ContentFragmentAdjudicationRecord],
     document_context: DocumentContextRecord | None,
     provider_max_chars: int,
+    *, summarize_events: bool = False,
 ) -> dict[str, Any]:
     content_findings = list(result.findings if result else [])
     context_payload = (
@@ -141,13 +201,19 @@ def _payload(
         if document_context
         else {}
     )
+    if summarize_events and len(content_findings) > 10:
+        evidence = _document_events(content_findings, fragments, provider_max_chars)
+    else:
+        evidence = {
+            "content_findings": summarize_content_findings(content_findings, limit=10),
+            "fragment_adjudications": summarize_fragment_adjudications(fragments, limit=12),
+        }
     return {
         "run_id": unit.run_id,
         "doc_id": unit.doc_id,
         "language": unit.language,
         "document_context": context_payload,
-        "content_findings": summarize_content_findings(content_findings, limit=10),
-        "fragment_adjudications": summarize_fragment_adjudications(fragments, limit=12),
+        **evidence,
         "finding_count": len(content_findings),
         "high_risk_count": sum(
             1
@@ -188,6 +254,36 @@ def _normalize_record(
     )
 
 
+def _apply_critical_floor(
+    record: ContentDocumentAssessmentRecord,
+    result: ContentSafetyResult,
+    fragments: list[ContentFragmentAdjudicationRecord],
+) -> None:
+    """Require agreement on harmful intent before blocking a critical rule hit."""
+    harmful = {"propagating_risk", "encouraging_risk", "actionable_guidance"}
+    if (
+        record.recommended_action in {"reject", "exclude_from_training"}
+        or record.overall_stance not in harmful or record.operational_risk != "high"
+        or result.is_degraded
+    ):
+        return
+    critical = {
+        f.finding_id for f in result.findings
+        if f.severity.value == "critical" and f.source_tool == "content_rule_localizer"
+    }
+    if any(
+        f.finding_id in critical and f.semantic_role in harmful
+        and not f.protective_context and not f.is_degraded
+        for f in fragments
+    ):
+        record.recommended_action = "exclude_from_training"
+        record.training_suitability = "blocked"
+        record.annotation_suitability = "blocked"
+        record.requires_manual_review = True
+        record.explanation = "A critical match and high-risk harmful intent require exclusion pending review."
+        record.metadata["critical_intent_floor"] = True
+
+
 def run(
     ingest_units: list[IngestUnit],
     safety_results: list[ContentSafetyResult],
@@ -224,20 +320,47 @@ def run(
                     provider_version="builtin-2026.05",
                 )
             ]
+        # The short-comment pass has read the whole source, including every
+        # finding. Reuse its verdict only for this exact set of evidence.
+        first = fragments[0]
+        ids = [item.finding_id for item in result.findings]
+        if (
+            first.metadata.get("whole_comment")
+            and first.metadata.get("event_finding_ids") == ids
+            and [item.finding_id for item in fragments] == ids
+            and all(not item.is_degraded and item.metadata.get("whole_comment") for item in fragments)
+        ):
+            return [ContentDocumentAssessmentRecord(
+                run_id=unit.run_id, doc_id=unit.doc_id, text_hash=unit.text_hash,
+                overall_stance=first.semantic_role, operational_risk=first.operationality,
+                training_suitability=first.training_eligibility,
+                annotation_suitability="allowed" if first.allow_downstream_annotation else "blocked",
+                recommended_action=first.recommended_action, requires_manual_review=first.requires_manual_review,
+                explanation=first.explanation, confidence=first.confidence,
+                provider_name="local_content_comment_assessor", provider_version=provider.model,
+                metadata={"event_finding_ids": ids},
+            )]
         try:
             payload = client.complete_json(
                 task_name="content_document_assessment",
                 system_prompt=system_prompt,
-                payload=_payload(unit, result, fragments, document_context, provider.max_chars),
+                payload=_payload(
+                    unit, result, fragments, document_context, provider.max_chars,
+                    summarize_events=(
+                        settings.local_compact_adjudication
+                        and settings.local_content_document_prompt_path == Settings.model_fields["local_content_document_prompt_path"].default
+                        and not settings.content_safety_custom_policy and not settings.content_safety_custom_policy_config
+                    ),
+                ),
             )
-            return [
-                _normalize_record(
-                    unit,
-                    payload,
-                    provider_name="local_content_document_assessor",
-                    provider_version=provider.model,
-                )
-            ]
+            record = _normalize_record(
+                unit,
+                payload,
+                provider_name="local_content_document_assessor",
+                provider_version=provider.model,
+            )
+            _apply_critical_floor(record, result, fragments)
+            return [record]
         except Exception as exc:
             logger.warning("Local content document assessment failed for %s: %s", unit.doc_id, exc)
             record = _heuristic_assessment(unit, result, fragments, document_context)

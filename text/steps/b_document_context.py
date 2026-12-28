@@ -8,6 +8,8 @@ from text.config.settings import Settings, get_settings
 from text.models.schemas import DocumentContextRecord, IngestUnit
 from text.prompt_loader import load_prompt
 from text.llm_concurrency import map_concurrently
+from text.steps.a_source_intake import TEXT_FIELD_CANDIDATES
+from text.steps.text_structure import document_excerpt
 
 logger = logging.getLogger(__name__)
 
@@ -104,12 +106,21 @@ def _heuristic_context(unit: IngestUnit) -> DocumentContextRecord:
 
 
 def _payload(unit: IngestUnit, settings: Settings, provider_max_chars: int) -> dict[str, Any]:
+    limit = min(settings.max_text_chars_per_document, provider_max_chars)
+    metadata = unit.metadata
+    excerpt = unit.text[:limit]
+    if settings.local_document_context_prompt_path == Settings.model_fields["local_document_context_prompt_path"].default:
+        # A JSON package can carry a second copy of the entire source and
+        # evaluation labels in its metadata. Intake already flattens metadata.
+        omitted = {*TEXT_FIELD_CANDIDATES, "metadata", "expected_coverage", "expected", "ground_truth"}
+        metadata = {key: value for key, value in metadata.items() if key.lower() not in omitted}
+        excerpt = document_excerpt(unit.text, limit)
     return {
         "run_id": unit.run_id,
         "doc_id": unit.doc_id,
         "language": unit.language,
-        "text": unit.text[: min(settings.max_text_chars_per_document, provider_max_chars)],
-        "metadata": unit.metadata,
+        "text": excerpt,
+        "metadata": metadata,
         "source_type": unit.source_type,
         "candidate_profiles": unit.candidate_profiles,
     }
@@ -150,6 +161,9 @@ def _normalize_payload(
 def run(
     ingest_units: list[IngestUnit],
     settings: Settings | None = None,
+    *,
+    required_doc_ids: set[str] | None = None,
+    simple_fields: set[str] | None = None,
 ) -> list[DocumentContextRecord]:
     settings = settings or get_settings()
 
@@ -163,7 +177,17 @@ def run(
 
     client = OpenAICompatibleComplianceClient(settings)
     system_prompt = load_prompt(str(settings.local_document_context_prompt_path))
+
     def _process_unit(unit: IngestUnit):
+        if simple_fields and unit.doc_id in simple_fields:
+            context = _heuristic_context(unit)
+            if context.document_type == "other" and not context.contains_minor_context and not context.contains_education_context:
+                context.attributes["inference_skipped"] = "single_fixed_privacy_field"
+                return [context]
+        if required_doc_ids is not None and unit.doc_id not in required_doc_ids:
+            context = _heuristic_context(unit)
+            context.attributes["inference_skipped"] = "no_recalled_evidence"
+            return [context]
         try:
             payload = client.complete_json(
                 task_name="document_context",

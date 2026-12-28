@@ -181,3 +181,47 @@ def test_fragment_concurrency_respects_request_and_preserves_order(settings, mon
 
     [policy] = i_policy_decision.run([sample], [], [], settings, privacy_fragment_adjudications=rows)
     assert policy.trust_level == TrustLevel.DEGRADED
+
+
+@pytest.mark.parametrize("number", ["1234 56 78 90", "+44 20 7946 1234", "987-654-3210"])
+def test_grouped_contact_requires_phone_context(settings, number):
+    findings = detect(f"Send messages to {number}.", settings)
+    assert any(f.risk_type in {"phone", "phone_number"} and f.span.text == number for f in findings)
+    assert not any(f.risk_type == "phone_number" for f in detect("Section 1234 56 78 90.", settings))
+
+
+@pytest.mark.parametrize("lead,first", [
+    ("The address is ", "123 Example Street"),
+    ("Mail it to ", "P.O. Box 42 Test Office"),
+])
+def test_postal_block_preserves_offsets_and_stops_at_next_field(settings, lead, first):
+    address = first + "\r\n Apt. 204\r\n Springfield\r\n Illinois 62701"
+    source = lead + address + "\r\nPhone: 555-0100"
+    findings = detect(source, settings)
+    assert [f.span.text for f in findings if f.risk_type == "address"] == [address]
+    assert not any("Phone:" in f.span.text for f in findings if f.span)
+
+
+def test_address_does_not_consume_following_sentences(settings):
+    findings = detect("Address: 123 Example Street\nPlease contact me tomorrow.", settings)
+    assert [f.span.text for f in findings if f.risk_type == "address"] == ["123 Example Street"]
+
+
+def test_messaging_number_is_not_an_extra_social_identity(settings, monkeypatch):
+    text = "Send messages to 123 456 789"
+    start = text.index("123")
+    monkeypatch.setattr(f_privacy_detection, "_call_presidio_analyzer", lambda *args: ([
+        {"entity_type": "QQ_NUMBER", "start": start, "end": len(text), "score": .8},
+    ], ""))
+    assert [f.risk_type for f in detect(text, settings)] == ["phone_number"]
+
+
+@pytest.mark.parametrize("line", ["Springfield, IL 62701", "APO AE 09123", "New York, NY 10001-1234"])
+def test_postal_code_continuation_stops_before_trailing_prose(settings, monkeypatch, line):
+    street = "Example Road"
+    address = street + "\n" + line
+    source = address + " after the event."
+    monkeypatch.setattr(f_privacy_detection, "_call_presidio_analyzer", lambda *args: ([
+        {"entity_type": "LOCATION", "start": 0, "end": len(street), "score": .9},
+    ], ""))
+    assert [f.span.text for f in detect(source, settings) if f.risk_type == "address"] == [address]

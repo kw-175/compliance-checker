@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import logging
+from pathlib import Path
 from typing import Any
 
 from text.api_clients import OpenAICompatibleComplianceClient, resolve_provider_config
 from text.config.settings import Settings, get_settings
+from text.content_safety_registry import in_content_scope
 from text.models.schemas import (
     ContentCandidateWindowRecord,
     ContentLocalizedFragmentRecord,
@@ -18,6 +20,8 @@ from text.models.schemas import (
 )
 from text.prompt_loader import load_prompt
 from text.llm_concurrency import map_concurrently
+from text.steps.adjudication_payloads import compact_document_context
+from text.steps.text_structure import sentence_spans
 
 logger = logging.getLogger(__name__)
 
@@ -52,6 +56,8 @@ def _normalize_content_label(fragment_text: str, risk_type: str, policy_tag: str
 _LLM_RISK_CANON = {
     "violence": ("violence", "content.violent"),
     "violent": ("violence", "content.violent"),
+    "threat": ("violence", "content.violent"),
+    "threats": ("violence", "content.violent"),
     "sexual_content": ("pornographic_content", "content.pornographic.explicit"),
     "pornographic": ("pornographic_content", "content.pornographic.explicit"),
     "hate_speech": ("hate_speech", "content.hate.group_attack"),
@@ -75,7 +81,14 @@ def _canonical_llm_risk(risk_type: str, policy_tag: str) -> tuple[str, str]:
     """把 LLM 输出的 risk_type/policy_tag 规范化到规则引擎的类目体系，保证下游裁决口径一致。"""
     key = str(risk_type or "").strip().lower()
     if key in _LLM_RISK_CANON:
-        return _LLM_RISK_CANON[key]
+        risk, canonical = _LLM_RISK_CANON[key]
+        supplied = str(policy_tag or "").strip().lower()
+        parent = ".".join(canonical.split(".")[:2])
+        if supplied.startswith(parent + ".") and supplied in {
+            "content.violent.encouragement", "content.violent.graphic_description", "content.minor_harmful.sexualization",
+        }:
+            return risk, supplied
+        return risk, canonical
     return str(risk_type or "general_content_safety"), str(policy_tag or "content.localized")
 
 
@@ -83,12 +96,17 @@ def _duplicates_existing(
     fragment: ContentLocalizedFragmentRecord,
     existing: list[ContentLocalizedFragmentRecord],
 ) -> bool:
-    """LLM 片段与规则片段同风险族且 span 重叠时视为重复，保留规则片段。"""
+    """Attach semantic context to an overlapping rule, retaining its exact evidence."""
     for other in existing:
-        if other.risk_type != fragment.risk_type:
+        if other.risk_type != fragment.risk_type or other.policy_tag != fragment.policy_tag:
             continue
         a, b = fragment.span, other.span
-        if a.start < b.end and b.start < a.end:
+        if (a.start == b.start and a.end == b.end) or (
+            other.source_tool == "content_rule_localizer" and a.start <= b.start and b.end <= a.end
+        ):
+            other.metadata.setdefault("semantic_spans", []).append({
+                "start": a.start, "end": a.end, "severity": fragment.severity.value, **fragment.metadata,
+            })
             return True
     return False
 
@@ -111,15 +129,40 @@ def _rule_fragment(window: ContentCandidateWindowRecord, hit: dict[str, Any], un
     )
 
 
-def _align_fragment(unit: IngestUnit, window: ContentCandidateWindowRecord, fragment_text: str) -> tuple[int, int] | None:
+def _align_fragment(
+    window: ContentCandidateWindowRecord, fragment_text: str, sid: int | None, occurrence: int | None,
+) -> list[tuple[int, int]]:
+    """Resolve exact mentions inside the stated sentence, never silently choose the first."""
     if not fragment_text:
-        return None
-    index = window.text.find(fragment_text)
-    if index < 0:
-        return None
-    start = window.start + index
-    end = start + len(fragment_text)
-    return start, end
+        return []
+    left, right = 0, len(window.text)
+    if sid is not None:
+        sentences = list(sentence_spans(window.text))
+        if type(sid) is not int or not 1 <= sid <= len(sentences):
+            return []
+        left, right = sentences[sid - 1]
+
+    matches = []
+    while (index := window.text.find(fragment_text, left, right)) >= 0:
+        start = window.start + index
+        matches.append((start, start + len(fragment_text)))
+        left = index + len(fragment_text)
+    if not matches and sid is not None:
+        # Generators occasionally add a space at a Latin/CJK boundary. Only
+        # whitespace may differ, and the evidence always uses the original slice.
+        indices = [i for i in range(left, right) if not window.text[i].isspace()]
+        compact = "".join(window.text[i] for i in indices)
+        needle = "".join(fragment_text.split())
+        pos = 0
+        while needle and (index := compact.find(needle, pos)) >= 0:
+            pos = index + len(needle)
+            matches.append((window.start + indices[index], window.start + indices[pos - 1] + 1))
+    if occurrence is None:
+        # Legacy localizers have no sentence ID. Adjudicate each occurrence in context.
+        return matches
+    if type(occurrence) is not int or not 1 <= occurrence <= len(matches):
+        return []
+    return [matches[occurrence - 1]]
 
 
 def _payload(window: ContentCandidateWindowRecord, document_context: DocumentContextRecord | None) -> dict[str, Any]:
@@ -141,20 +184,28 @@ def _normalize_model_fragments(
     window: ContentCandidateWindowRecord,
     payload: dict[str, Any],
 ) -> list[ContentLocalizedFragmentRecord]:
-    raw_items = payload.get("fragments") or payload.get("findings") or []
+    raw_items = payload.get("fragments", payload.get("findings"))
     if isinstance(raw_items, dict):
         raw_items = [raw_items]
     if not isinstance(raw_items, list):
-        raw_items = []
+        raise ValueError("Missing localization results")
     records: list[ContentLocalizedFragmentRecord] = []
     for item in raw_items:
         if not isinstance(item, dict):
+            window.metadata["unaligned"] = window.metadata.get("unaligned", 0) + 1
             continue
         fragment_text = str(item.get("text") or "").strip()
-        aligned = _align_fragment(unit, window, fragment_text)
-        if aligned is None:
+        aligned = _align_fragment(window, fragment_text, item.get("sid"), item.get("occurrence"))
+        if not aligned:
+            # A model may echo a real sentence from the read-only context.
+            # That sentence belongs to its own window. Never move it into this one.
+            if fragment_text and fragment_text not in window.text and any(
+                fragment_text in value for value in window.metadata.get("context", {}).values()
+            ):
+                window.metadata["context_only"] = window.metadata.get("context_only", 0) + 1
+                continue
+            window.metadata["unaligned"] = window.metadata.get("unaligned", 0) + 1
             continue
-        start, end = aligned
         risk_type, policy_tag = _canonical_llm_risk(
             str(item.get("risk_type") or "general_content_safety"),
             str(item.get("policy_tag") or "content.localized"),
@@ -165,8 +216,11 @@ def _normalize_model_fragments(
             policy_tag,
             str(item.get("explanation") or "Localized content fragment."),
         )
-        records.append(
-            ContentLocalizedFragmentRecord(
+        metadata = {"recall_source": "localized_fragment"}
+        if len(aligned) == 1 and type(item.get("event")) is int and item["event"] > 0:
+            metadata["event_hint"] = item["event"]
+        for start, end in aligned:
+            records.append(ContentLocalizedFragmentRecord(
                 run_id=unit.run_id,
                 doc_id=unit.doc_id,
                 window_id=window.window_id,
@@ -177,9 +231,8 @@ def _normalize_model_fragments(
                 explanation=explanation,
                 span=TextSpan(start=start, end=end, text=unit.text[start:end], context_before=unit.text[max(0, start - 40):start], context_after=unit.text[end:min(len(unit.text), end + 40)]),
                 source_tool="qwen3.5_content_localizer",
-                metadata={"recall_source": "localized_fragment"},
-            )
-        )
+                metadata=metadata,
+            ))
     return records
 
 
@@ -211,7 +264,6 @@ def run(
     windows_by_doc: dict[str, list[ContentCandidateWindowRecord]] = {}
     for window in candidate_windows:
         windows_by_doc.setdefault(window.doc_id, []).append(window)
-    unit_by_doc = {unit.doc_id: unit for unit in ingest_units}
     context_by_doc = {item.doc_id: item for item in document_contexts}
 
     client = OpenAICompatibleComplianceClient(settings) if provider.mode == "local_model" else None
@@ -220,15 +272,89 @@ def run(
     all_fragments: list[ContentLocalizedFragmentRecord] = []
     safety_results: list[ContentSafetyResult] = []
 
+    compact = (
+        settings.local_compact_adjudication
+        and settings.local_content_localization_prompt_path == Settings.model_fields["local_content_localization_prompt_path"].default
+    )
+
+    event_enabled = (
+        compact and not settings.content_safety_custom_policy and not settings.content_safety_custom_policy_config
+        and settings.local_content_fragment_prompt_path == Settings.model_fields["local_content_fragment_prompt_path"].default
+        and settings.local_content_document_prompt_path == Settings.model_fields["local_content_document_prompt_path"].default
+        and provider.max_tokens >= 448
+    )
+    # Keep the established whole-comment path for a single short utterance.
+    # Dialogue, multiple windows and critical incidents need explicit anchors.
+    indexed_windows = set()
+    if event_enabled:
+        for unit in ingest_units:
+            for window in windows_by_doc.get(unit.doc_id, []):
+                if (
+                    len(unit.text) > 180 or window.text != unit.text or "\n" in unit.text
+                    or any(unit.text.count(mark) >= 2 for mark in ("“", "‘", "「"))
+                    or unit.text.count('"') >= 4 or "cold_classifier" in window.recall_sources
+                    or any(hit.get("severity") == "critical" for hit in window.rule_hits)
+                    or unit.doc_id not in context_by_doc
+                ):
+                    indexed_windows.add((unit.doc_id, window.window_id))
+
     def _localize(task):
         unit, window = task
         document_context = context_by_doc.get(unit.doc_id)
+        event_mode = (unit.doc_id, window.window_id) in indexed_windows
+        request = _payload(window, document_context)
+        if compact:
+            request["document_context"] = compact_document_context(document_context)
+            request["candidate_window"].pop("window_id")
+        prompt = system_prompt
+        if event_mode:
+            prompt = load_prompt(str(Path(__file__).resolve().parents[1] / "prompts/content_evidence_local_v1.md"))
+            request.pop("doc_id")
+            request["candidate_window"] = {
+                "sentences": [
+                    {"sid": i, "text": window.text[a:b]}
+                    for i, (a, b) in enumerate(sentence_spans(window.text), 1)
+                ],
+                "candidate_labels": window.candidate_labels,
+                **window.metadata.get("context", {}),
+            }
+        if event_mode and len(unit.text) <= 180 and document_context and document_context.document_type in {"chat_record", "other"}:
+            # For a complete short utterance, a model-written synopsis can
+            # attribute an opinion to the wrong speaker. Read the original first.
+            request["document_context"] = {
+                "document_type": document_context.document_type,
+                "contains_minor_context": document_context.contains_minor_context,
+                "contains_education_context": document_context.contains_education_context,
+            }
+            prompt += (
+                "\n这是完整短评。先核对作者本人表达的评价、针对谁、引用谁，再给出证据。"
+                "提取最能体现立场的短语。注意群体刻板印象、冷嘲热讽、以贬低人格或智力羞辱具体对象。"
+                "即使作者在反驳、叙述、提问或没有赞成，也要定位引发争议的原句供复判。"
+                "普通争论、评价作品、举报受骗、地名或身份本身不能推断为煽动、色情或散布虚假信息。"
+                "同一评价只需最准确的风险类别，不要把每个词泛化为多种不相关风险。"
+            )
         try:
             payload = client.complete_json(
                 task_name="content_fragment_localization",
-                system_prompt=system_prompt,
-                payload=_payload(window, document_context),
+                system_prompt=prompt,
+                payload=request,
             )
+            if (
+                event_mode and len(unit.text) <= 180 and not window.rule_hits
+                and "qwen3guard" in window.recall_sources and not window.metadata.get("target_labels")
+                and payload.get("fragments") == []
+            ):
+                # A Guard alert and empty localization disagree. Ask once for
+                # grounded evidence. An empty or invalid retry still goes to review.
+                window.metadata["localization_recheck"] = True
+                payload = client.complete_json(
+                    task_name="content_fragment_localization",
+                    system_prompt=prompt + (
+                        "\n复核任务：请找出最可能触发安全检测的一处具体争议短语，保留反问或否定。"
+                        "只做原文定位，交给另一位审查员独立判断是否有害。找不到可核对的原话时返回空数组。"
+                    ),
+                    payload=request,
+                )
             return [((unit.doc_id, window.window_id), payload)]
         except Exception as exc:
             return [((unit.doc_id, window.window_id), exc)]
@@ -248,32 +374,77 @@ def run(
 
     for unit in ingest_units:
         windows = windows_by_doc.get(unit.doc_id, [])
-        document_context = context_by_doc.get(unit.doc_id)
         doc_fragments: list[ContentLocalizedFragmentRecord] = []
+        seen_spans = set()
+        errors: set[str] = set()
         for window in windows:
+            window.metadata.pop("unaligned", None)
+            window.metadata.pop("context_only", None)
+            degraded = "guard_unavailable" in window.recall_sources
+            if degraded:
+                errors.add("guard_unavailable")
+            valid_negative = False
             window_fragments: list[ContentLocalizedFragmentRecord] = []
             for hit in window.rule_hits:
                 window_fragments.append(_rule_fragment(window, hit, unit))
             if provider.mode == "local_model" and client is not None:
                 try:
                     payload = localized_payloads.get((unit.doc_id, window.window_id))
-                    if payload is None and window_fragments:
-                        payload = {}
                     if isinstance(payload, Exception):
                         raise payload
                     localized = _normalize_model_fragments(unit, window, payload)
+                    window.metadata["localized_count"] = len(localized)
+                    if window.metadata.get("unaligned"):
+                        degraded = True
+                        errors.add("unaligned_evidence")
+                    selected = tuple(window.metadata.get("target_labels", []))
+                    # A cue alone is not proof. Guard may flag another category
+                    # when the requested check is restricted to a label subset.
+                    weak_cue = {"semantic_cue", "cold_classifier"}.intersection(window.recall_sources)
+                    valid_negative = bool(selected or weak_cue) and (
+                        bool(localized) or payload.get("fragments") == []
+                    )
                     for fragment in localized:
+                        if not in_content_scope(fragment.policy_tag, selected):
+                            continue
                         if _duplicates_existing(fragment, window_fragments):
                             continue
                         window_fragments.append(fragment)
                 except Exception as exc:
+                    degraded = True
+                    errors.add("localization_failed")
                     logger.warning("Content fragment localization failed for %s/%s: %s", unit.doc_id, window.window_id, exc)
+            window.metadata["evidence_count"] = len(window_fragments)
             if not window_fragments:
+                if valid_negative and not degraded:
+                    continue
                 if provider.mode == "local_model" and client is not None:
                     window_fragments.append(_degraded_window_fragment(unit, window, "empty_localization"))
                 else:
                     window_fragments.append(_degraded_window_fragment(unit, window, "non_local_provider"))
-            doc_fragments.extend(window_fragments)
+            sentences = list(sentence_spans(window.text))
+            for fragment in window_fragments:
+                if (unit.doc_id, window.window_id) in indexed_windows:
+                    hints = {s.get("event_hint") for s in fragment.metadata.get("semantic_spans", [])}
+                    if len(hints) == 1 and None not in hints:
+                        fragment.metadata.setdefault("event_hint", next(iter(hints)))
+                    for sid, (a, b) in enumerate(sentences, 1):
+                        if window.start + a <= fragment.span.start < fragment.span.end <= window.start + b:
+                            fragment.metadata.update(
+                                sentence_id=sid, sentence_start=window.start + a, sentence_end=window.start + b,
+                            )
+                            break
+                if degraded:
+                    fragment.is_degraded = True
+                    fragment.metadata["degrade_reason"] = (
+                        "guard_unavailable" if "guard_unavailable" in window.recall_sources else
+                        "unaligned_evidence" if window.metadata.get("unaligned") else "localization_failed"
+                    )
+                key = (fragment.risk_type, fragment.policy_tag, fragment.span.start, fragment.span.end)
+                if key in seen_spans:
+                    continue
+                seen_spans.add(key)
+                doc_fragments.append(fragment)
 
         all_fragments.extend(doc_fragments)
         findings: list[DetectionFinding] = []
@@ -313,10 +484,10 @@ def run(
                 summary="Localized content safety candidate recall completed." if findings else "No localized content risk fragments were produced.",
                 findings=findings,
                 needs_adjudication=bool(findings),
-                hard_case_reasons=["localized_candidate"] if findings else [],
+                hard_case_reasons=(["localized_candidate"] if findings else []) + sorted(errors),
                 provider_name="local_content_candidate_recall" if provider.mode == "local_model" else "content_candidate_recall",
                 provider_version=provider.model if provider.mode == "local_model" else "builtin-2026.05",
-                is_degraded=any(fragment.is_degraded for fragment in doc_fragments),
+                is_degraded=bool(errors) or any(fragment.is_degraded for fragment in doc_fragments),
             )
         )
 

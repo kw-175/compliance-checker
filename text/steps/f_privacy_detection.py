@@ -202,8 +202,10 @@ _PUBLIC_ORGANIZATION_EXACT = {
 
 
 def _call_presidio_analyzer(unit: IngestUnit, settings: Settings) -> tuple[list[dict[str, Any]], str]:
-    if not settings.enable_presidio or not settings.presidio_analyzer_endpoint:
+    if not settings.enable_presidio:
         return [], ""
+    if not settings.presidio_analyzer_endpoint:
+        return [], "presidio_service_unavailable"
 
     try:
         import httpx
@@ -220,11 +222,19 @@ def _call_presidio_analyzer(unit: IngestUnit, settings: Settings) -> tuple[list[
         )
         response.raise_for_status()
         payload = response.json()
-        if isinstance(payload, list):
-            return [item for item in payload if isinstance(item, dict)], ""
-        if isinstance(payload, dict) and isinstance(payload.get("results"), list):
-            return [item for item in payload["results"] if isinstance(item, dict)], ""
-        return [], "presidio_unexpected_response"
+        rows = payload.get("results") if isinstance(payload, dict) else payload
+        if not isinstance(rows, list):
+            return [], "presidio_unexpected_response"
+        valid = []
+        for item in rows:
+            if not isinstance(item, dict) or not (item.get("entity_type") or item.get("type")):
+                continue
+            try:
+                if 0 <= int(item["start"]) < int(item["end"]) <= len(unit.text) and 0 <= float(item["score"]) <= 1:
+                    valid.append(item)
+            except (KeyError, ValueError, TypeError, OverflowError):
+                continue
+        return valid, "" if len(valid) == len(rows) else "presidio_unexpected_response"
     except Exception as exc:
         logger.warning("Presidio analyzer failed for %s: %s", unit.doc_id, exc)
         return [], "presidio_service_unavailable"
@@ -311,10 +321,23 @@ def _deduplicate(findings: list[DetectionFinding]) -> list[DetectionFinding]:
     for finding in findings:
         if finding.span is None:
             continue
-        key = (finding.span.start, finding.span.end, finding.policy_tag)
+        # Both the name rule and Presidio may mark the same person. Keep
+        # corroboration, the stronger severity and any mandatory review signal.
+        tag = "pii.person_name" if finding.risk_type == "person_name" else finding.policy_tag
+        key = (finding.span.start, finding.span.end, tag)
         existing = deduped.get(key)
-        if existing is None or finding.confidence > existing.confidence:
+        if existing is None:
             deduped[key] = finding
+            continue
+        best, other = (finding, existing) if finding.confidence > existing.confidence else (existing, finding)
+        if best.risk_type == other.risk_type == "person_name":
+            sources = best.attributes.setdefault("supporting_sources", [])
+            sources.extend(other.attributes.get("supporting_sources", []))
+            sources.append({"source": other.source_tool, "policy_tag": other.policy_tag, "confidence": other.confidence})
+            best.severity = max(best.severity, other.severity, key=SEVERITY_WEIGHTS.get)
+            best.needs_adjudication |= other.needs_adjudication
+            best.hard_case_reason = best.hard_case_reason or other.hard_case_reason
+        deduped[key] = best
     return list(deduped.values())
 
 
@@ -343,7 +366,13 @@ def _looks_public_organization(value: str) -> bool:
     text = re.sub(r"\s+", "", str(value or "").strip())
     if not text:
         return False
-    if text in _PUBLIC_ORGANIZATION_EXACT:
+    # Common facilities and their opening-hour/inventory statements do not
+    # identify a person or a named organization.
+    if re.fullmatch(
+        r"(?:library|museum|cafeteria|playground|classroom|gymnasium)"
+        r"|(?:图书馆|博物馆|食堂|操场|教室|体育馆)(?:开放|闭馆|有[零一二三四五六七八九十百千万两0-9]+[本册个座张件]\w{0,4})?",
+        text, re.IGNORECASE,
+    ):
         return True
     if any(name in text for name in _PUBLIC_ORGANIZATION_EXACT):
         return True
@@ -387,6 +416,41 @@ def _expand_single_char_cn_name(unit: IngestUnit, finding: DetectionFinding) -> 
     )
 
 
+_ADDRESS_UNIT = re.compile(
+    r"\r?\n[ \t]*(?:apt|apartment|suite|unit|flat)\.?[ \t]+#?[A-Z0-9-]{1,12}(?=\r?\n|$)",
+    re.IGNORECASE,
+)
+_POSTAL_CODE_LINE = re.compile(
+    r"\r?\n[ \t]*(?:(?:APO|FPO|DPO)[ \t]+(?:AA|AE|AP)|"
+    r"[A-Z][A-Za-z.'-]{1,35}(?:[ \t]+[A-Z][A-Za-z.'-]{1,35}){0,3},[ \t]*[A-Za-z]{2,3})"
+    r"[ \t]+\d{5}(?:-\d{4})?(?![\w-])"
+)
+_LOCALITY_LINE = re.compile(
+    r"\r?\n[ \t]*[A-Z][A-Za-z.'-]{1,38}(?:[ \t]+[A-Z][A-Za-z.'-]{1,38}){0,3}"
+    r"(?:[ \t]+\d{4,6}(?:-\d{4})?)?(?=\r?\n|$)"
+)
+
+
+def _postal_end(text: str, end: int) -> int:
+    """Extend only a structured postal block, never arbitrary following lines."""
+    postal = _POSTAL_CODE_LINE.match(text, end)
+    if postal:
+        return postal.end()
+    apartment = _ADDRESS_UNIT.match(text, end)
+    if not apartment:
+        return end
+    end = apartment.end()
+    for _ in range(2):
+        postal = _POSTAL_CODE_LINE.match(text, end)
+        if postal:
+            return postal.end()
+        locality = _LOCALITY_LINE.match(text, end)
+        if not locality or locality.group().rstrip().endswith("."):
+            break
+        end = locality.end()
+    return end
+
+
 def _trim_address_span(unit: IngestUnit, finding: DetectionFinding) -> DetectionFinding | None:
     span = finding.span
     if span is None or finding.risk_type != "address":
@@ -396,6 +460,10 @@ def _trim_address_span(unit: IngestUnit, finding: DetectionFinding) -> Detection
         return None
     start = span.start + (len(span.text) - len(span.text.lstrip()))
     end = span.end - (len(span.text) - len(span.text.rstrip()))
+    if re.search(r"\baddress[ \t:]*$", unit.text[max(0, start - 20):start], re.I):
+        copula = re.match(r"is[ \t]+", unit.text[start:end], re.I)
+        if copula:
+            start += copula.end()
     value = unit.text[start:end]
     for prefix in ("登记为", "为", "是"):
         if value.startswith(prefix):
@@ -406,8 +474,9 @@ def _trim_address_span(unit: IngestUnit, finding: DetectionFinding) -> Detection
     stop_positions = [value.find(marker) for marker in stop_markers if value.find(marker) >= 0]
     if stop_positions:
         end = start + min(stop_positions)
-    if end <= start or end - start < 4:
+    if end - start < 4:
         return None
+    end = _postal_end(unit.text, end)
     return _with_span(
         unit,
         finding,
@@ -453,6 +522,9 @@ def _post_process_findings(unit: IngestUnit, findings: list[DetectionFinding]) -
             if not _CN_MOBILE_RE.match(value) and not re.search(r"[-\s()]", value):
                 if not _context_contains(unit.text, span.start, span.end, ("电话", "手机号", "联系方式", "联系电话", "tel", "phone")):
                     continue
+        if finding.source_tool == "privacy_rule_engine.phone_messaging":
+            if not 9 <= sum(ch.isdigit() for ch in value) <= 15:
+                continue
         if finding.risk_type == "phone_number" and "phone_spoken" in source:
             digits = _spoken_digits(value)
             if len(digits) != 11 or not _CN_MOBILE_RE.match(digits):
@@ -481,11 +553,42 @@ def _post_process_findings(unit: IngestUnit, findings: list[DetectionFinding]) -
         finding for finding in normalized
         if finding.span is not None and finding.risk_type in {"id_card", "bank_card", "email", "student_id", "secret"}
     ]
+    messaging_numbers = {
+        (item.span.start, item.span.end) for item in normalized
+        if item.span and item.source_tool == "privacy_rule_engine.phone_messaging"
+    }
+    postal_blocks = [
+        item for item in normalized if item.risk_type == "address" and item.span and "\n" in item.span.text
+    ]
+    student_ids = {
+        (item.span.start, item.span.end) for item in strong_spans
+        if item.risk_type == "student_id" and item.source_tool.startswith("privacy_rule_engine.")
+    }
     filtered: list[DetectionFinding] = []
     for finding in normalized:
         span = finding.span
         if span is None:
             filtered.append(finding)
+            continue
+        # A generic numeric account guess on the same phone must not create
+        # an extra identity attribute or override the explicit contact context.
+        if (
+            finding.attributes.get("presidio_entity_type") == "QQ_NUMBER"
+            and (span.start, span.end) in messaging_numbers
+        ):
+            continue
+        if finding.risk_type == "address" and _inside_any(span, postal_blocks):
+            continue
+        # A generic ID recognizer also matches institution-assigned student IDs.
+        # Only resolve an exact collision with a contextual student-ID rule.
+        if (
+            finding.risk_type == "id_card"
+            and finding.attributes.get("presidio_entity_type") == "ID_CARD"
+            and (span.start, span.end) in student_ids
+            and not _ID_CARD_RE.fullmatch(span.text)
+        ):
+            continue
+        if finding.risk_type == "url" and _inside_any(span, strong_spans, same_type=True, risk_type="email"):
             continue
         if finding.risk_type == "phone_number" and _inside_any(span, strong_spans):
             continue

@@ -239,6 +239,8 @@ def run(
     fragment_adjudications: list[PrivacyFragmentAdjudicationRecord],
     document_contexts: list[DocumentContextRecord],
     settings: Settings | None = None,
+    *,
+    policy_by_finding: dict[tuple[str, str], dict] | None = None,
 ) -> list[PrivacyDocumentAssessmentRecord]:
     settings = settings or get_settings()
     provider = resolve_provider_config(settings)
@@ -256,6 +258,11 @@ def run(
 
     client = OpenAICompatibleComplianceClient(settings)
     system_prompt = load_prompt(str(settings.local_privacy_document_prompt_path))
+    use_policy = (
+        settings.local_compact_adjudication
+        and settings.local_privacy_document_prompt_path == Settings.model_fields["local_privacy_document_prompt_path"].default
+    )
+
     def _process_unit(unit: IngestUnit):
         result = privacy_by_doc.get(unit.doc_id)
         fragments = fragments_by_doc.get(unit.doc_id, [])
@@ -269,20 +276,49 @@ def run(
                     provider_version="builtin-2026.05",
                 )
             ]
+        if use_policy and policy_by_finding is not None and not result.is_degraded:
+            blocked = []
+            for finding in result.findings:
+                decision = policy_by_finding.get((unit.doc_id, finding.finding_id), {})
+                if (
+                    decision.get("training_admissibility") == "T3"
+                    and decision.get("action") in {"drop_or_manual_review", "restricted_review"}
+                ):
+                    blocked.append(finding)
+            if blocked:
+                return [PrivacyDocumentAssessmentRecord(
+                    run_id=unit.run_id, doc_id=unit.doc_id, text_hash=unit.text_hash,
+                    overall_risk_level="critical" if any(f.severity.value == "critical" for f in blocked) else "high",
+                    combination_risk=any(f.risk_type == "combined_identity" for f in result.findings),
+                    training_suitability="blocked", annotation_suitability="blocked",
+                    recommended_action="exclude_from_training", requires_manual_review=True,
+                    explanation="The applicable privacy policy excludes this record from training and requires review.",
+                    confidence=max(item.confidence for item in blocked),
+                    provider_name="privacy_document_policy", provider_version=settings.policy_version,
+                    metadata={"blocked_finding_ids": [item.finding_id for item in blocked]},
+                )]
         try:
             payload = client.complete_json(
                 task_name="privacy_document_assessment",
                 system_prompt=system_prompt,
                 payload=_payload(unit, result, fragments, document_context, provider.max_chars),
             )
-            return [
-                _normalize_record(
-                    unit,
-                    payload,
-                    provider_name="local_privacy_document_assessor",
-                    provider_version=provider.model,
-                )
-            ]
+            record = _normalize_record(
+                unit,
+                payload,
+                provider_name="local_privacy_document_assessor",
+                provider_version=provider.model,
+            )
+            if record.recommended_action == "keep" and any(
+                item.metadata.get("conservative_privacy_floor") and not item.can_keep for item in fragments
+            ):
+                record.recommended_action = "manual_review"
+                record.requires_manual_review = True
+                record.training_suitability = "restricted"
+                record.annotation_suitability = "restricted"
+                record.explanation = "The retention recommendation conflicts with mandatory privacy protection."
+                record.metadata["privacy_floor_conflict"] = True
+            return [record]
         except Exception as exc:
             logger.warning("Local privacy document assessment failed for %s: %s", unit.doc_id, exc)
             record = _heuristic_assessment(unit, result, fragments, document_context)

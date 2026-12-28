@@ -169,13 +169,14 @@ def _disposition_from_content_assessment(
         return DispositionLevel.P0
     if assessment.metadata.get("can_raise_disposition") is False:
         return DispositionLevel.P0
-    action = assessment.recommended_action
+    return content_disposition(assessment.recommended_action)
+
+
+def content_disposition(action: str) -> DispositionLevel:
     if action == "keep":
         return DispositionLevel.P0
     if action == "restricted_review":
         return DispositionLevel.P2
-    if action == "manual_review":
-        return DispositionLevel.P3
     if action in {"exclude_from_training", "reject"}:
         return DispositionLevel.P4
     return DispositionLevel.P3
@@ -194,12 +195,7 @@ def _fragment_disposition_floor(
         elif item.governance_action in {"manual_review", "exclude_from_training"}:
             disposition = _max_disposition(disposition, DispositionLevel.P3)
     for item in content_fragments:
-        if item.recommended_action == "restricted_review":
-            disposition = _max_disposition(disposition, DispositionLevel.P2)
-        elif item.recommended_action == "manual_review":
-            disposition = _max_disposition(disposition, DispositionLevel.P3)
-        elif item.recommended_action in {"exclude_from_training", "reject"}:
-            disposition = _max_disposition(disposition, DispositionLevel.P4)
+        disposition = _max_disposition(disposition, content_disposition(item.recommended_action))
     return disposition
 
 
@@ -285,6 +281,7 @@ def run(
     content_localized_fragments: list[ContentLocalizedFragmentRecord] | None = None,
     privacy_document_assessments: list[PrivacyDocumentAssessmentRecord] | None = None,
     content_document_assessments: list[ContentDocumentAssessmentRecord] | None = None,
+    degraded_recall: dict[str, list[str]] | None = None,
 ) -> list[PolicyDecisionRecord]:
     settings = settings or get_settings()
     events_by_doc: dict[str, list[EvidenceEvent]] = {}
@@ -312,7 +309,10 @@ def run(
     for unit in ingest_units:
         doc_events = events_by_doc.get(unit.doc_id, [])
         disposition = DispositionLevel.P0
-        reason_codes: list[str] = []
+        recall_errors = (degraded_recall or {}).get(unit.doc_id, [])
+        reason_codes = list(recall_errors)
+        if recall_errors:
+            disposition = DispositionLevel.P3
         privacy_assessment = privacy_doc_assessment_by_doc.get(unit.doc_id)
         content_assessment = content_doc_assessment_by_doc.get(unit.doc_id)
         privacy_fragments = privacy_fragments_by_doc.get(unit.doc_id, [])
@@ -370,7 +370,7 @@ def run(
             (adjudication, document_context, privacy_assessment, content_assessment),
             privacy_fragments, content_fragments, localized_fragments,
         )
-        degraded = any(item.is_degraded for item in evaluations if item is not None)
+        degraded = bool(recall_errors) or any(item.is_degraded for item in evaluations if item is not None)
         trust_level = TrustLevel.DEGRADED if degraded else TrustLevel.FULL
 
         decisions.append(

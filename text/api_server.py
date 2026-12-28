@@ -211,6 +211,8 @@ def _settings_with_overrides(config_overrides: dict[str, Any]):
     for key, value in list(valid_overrides.items()):
         if key.endswith("_path") or key in {"work_dir", "upload_dir"}:
             valid_overrides[key] = Path(value)
+        elif key in {"local_context_on_demand", "local_compact_adjudication"}:
+            valid_overrides[key] = TypeAdapter(bool).validate_python(value)
         elif key == "local_privacy_fragment_batch_size":
             # model_copy does not validate overrides against the environment setting's bounds.
             valid_overrides[key] = TypeAdapter(PrivacyFragmentBatchSize).validate_python(value)

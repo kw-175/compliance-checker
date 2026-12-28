@@ -1,17 +1,14 @@
 from __future__ import annotations
 
 import logging
-from functools import lru_cache
-from pathlib import Path
 from typing import Any
-
-import yaml
 
 from text.api_clients import OpenAICompatibleAPIError, OpenAICompatibleComplianceClient, resolve_provider_config
 from text.api_steps import api_content_semantic_adjudication
 from text.config.settings import Settings, get_settings
 from text.content_safety_registry import (
     ContentSafetySubOperator,
+    load_label_catalog as _load_label_catalog,
     resolve_selected_sub_operators,
 )
 from text.engines.content_decision_engine import decide_content_finding
@@ -37,24 +34,6 @@ SEVERITY_WEIGHTS = {
     Severity.HIGH: 0.80,
     Severity.CRITICAL: 1.00,
 }
-
-
-@lru_cache(maxsize=8)
-def _load_label_catalog(path: str) -> dict[str, dict[str, Any]]:
-    catalog_path = Path(path)
-    if not catalog_path.exists():
-        logger.warning("Content safety label catalog not found: %s", catalog_path)
-        return {}
-    data = yaml.safe_load(catalog_path.read_text(encoding="utf-8")) or {}
-    raw_labels = data.get("labels", data)
-    if not isinstance(raw_labels, dict):
-        logger.warning("Content safety label catalog has invalid shape: %s", catalog_path)
-        return {}
-    labels: dict[str, dict[str, Any]] = {}
-    for label_id, spec in raw_labels.items():
-        if isinstance(spec, dict):
-            labels[str(label_id)] = spec
-    return labels
 
 
 def _safe_float(value: Any, default: float) -> float:

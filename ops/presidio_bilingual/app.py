@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import os
 import re
+from contextlib import asynccontextmanager
 from inspect import signature
 from datetime import date
 from functools import lru_cache
@@ -16,7 +17,22 @@ from presidio_analyzer.nlp_engine import NerModelConfiguration, StanzaNlpEngine
 
 logger = logging.getLogger("pii_gateway")
 
-app = FastAPI(title="Presidio-compatible PII Gateway")
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    # Populate both model caches before the stack's readiness probe succeeds.
+    if _env_bool("PII_PRELOAD_MODELS", False):
+        if _env_bool("PII_ENABLE_PRESIDIO", True):
+            try:
+                _engine()
+            except Exception as exc:
+                logger.warning("Presidio preload failed (%s), retrying on demand", type(exc).__name__)
+        if _env_bool("PII_ENABLE_GLINER", False) and _gliner_model() is None:
+            _gliner_model.cache_clear()
+    yield
+
+
+app = FastAPI(title="Presidio-compatible PII Gateway", lifespan=lifespan)
 
 
 class AnalyzeRequest(BaseModel):
