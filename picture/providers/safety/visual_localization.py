@@ -19,10 +19,19 @@ class Budget:
     deadline: float
     review_limit: int = 6
     reviews: int = 0
+    calls: int = 0
     lock: threading.Lock = field(default_factory=threading.Lock)
 
     def remaining(self) -> float:
         return max(0.,self.deadline-time.monotonic())
+
+    def begin_call(self) -> float:
+        with self.lock:
+            timeout = self.remaining()
+            if timeout <= 0:
+                raise TimeoutError("Visual review deadline exceeded")
+            self.calls += 1
+            return timeout
 
     def reserve_review(self) -> bool:
         with self.lock:
@@ -73,29 +82,81 @@ def _candidate(finding, target, source):
         **({'polygon':[list(point) for point in region.polygon.points]} if region.polygon else {})}
 
 
-def _review(sam_finding, target, source, image_path, qwen, budget, size, digest, audit, seen):
-    geometry=measure(sam_finding.region,*size)
-    valid_score = math.isfinite(sam_finding.score) and 0 <= sam_finding.score <= 1
-    row={'source':source,'score':sam_finding.score if valid_score else None,'bbox':sam_finding.region.bbox.model_dump(), **geometry}
-    audit.append(row)
-    if not geometry.get('valid') or not valid_score:
-        row['result']='invalid_geometry_or_score';return None
-    key=geometry['mask_digest']
-    if key in seen:
-        row['result']='duplicate_mask';return None
-    seen.add(key)
-    if not budget.reserve_review():
-        row['result']='review_budget_exhausted';return None
-    candidate_id=hashlib.sha256((digest+key+target['violation_id']).encode()).hexdigest()[:24]
-    try:
-        views=_views(image_path,sam_finding.region,target,geometry,digest)
-        result=qwen.verify_visual_candidate(views['context_path'],views['object_path'],target,candidate_id=candidate_id,
-            timeout_seconds=budget.remaining())
-    except Exception as exc:
-        row.update(result='review_error',error=type(exc).__name__);return None
-    row.update(candidate_id=candidate_id,review=deepcopy(result),views=views)
-    accepted=(result.get('candidate_id')==candidate_id and result.get('is_target') is True
-        and result.get('coverage')=='complete' and result.get('background') in {'none','minor'}
+def _review_group(candidates, target, source, image_path, qwen, budget, size, digest, audit, seen):
+    pending = []
+    for finding in candidates:
+        geometry = measure(finding.region, *size)
+        valid_score = math.isfinite(finding.score) and 0 <= finding.score <= 1
+        row = {"source": source, "score": finding.score if valid_score else None,
+               "bbox": finding.region.bbox.model_dump(), **geometry}
+        audit.append(row)
+        if not geometry.get("valid") or not valid_score:
+            row["result"] = "invalid_geometry_or_score"
+            continue
+        key = geometry["mask_digest"]
+        if key in seen:
+            row["result"] = "duplicate_mask"
+            continue
+        seen.add(key)
+        if not budget.reserve_review():
+            row["result"] = "review_budget_exhausted"
+            continue
+        candidate_id = hashlib.sha256((digest + key + target["violation_id"]).encode()).hexdigest()[:24]
+        try:
+            views = _views(image_path, finding.region, target, geometry, digest)
+        except Exception as exc:
+            row.update(result="review_error", error=type(exc).__name__)
+            continue
+        row.update(candidate_id=candidate_id, views=views)
+        pending.append((finding, geometry, row))
+
+    batch = getattr(qwen, "verify_visual_candidates", None)
+    # Six views in one request caused evidence to leak across candidates in
+    # real-model checks. Keep two pairs together and review a third independently.
+    batch_size = 2 if callable(batch) and len(pending) >= 2 else 0
+    responses = {}
+    if batch_size:
+        pairs = [{"candidate_id": row["candidate_id"], **row["views"]} for _, _, row in pending[:batch_size]]
+        try:
+            reviewed = batch(pairs, target, timeout_seconds=budget.begin_call())
+            if isinstance(reviewed, dict):
+                responses = reviewed
+        except Exception as exc:
+            audit.append({"source": source, "result": "batch_error", "error": type(exc).__name__})
+    accepted = []
+    for index, (finding, geometry, row) in enumerate(pending):
+        key = row["candidate_id"]
+        batched = index < batch_size
+        result = responses.get(key) if batched else None
+        row["batched"] = batched
+        if not isinstance(result, dict) or result.get("candidate_id") != key:
+            if batched and not budget.reserve_review():
+                row["result"] = "review_budget_exhausted"
+                continue
+            try:
+                views = row["views"]
+                result = qwen.verify_visual_candidate(
+                    views["context_path"], views["object_path"], target, candidate_id=key,
+                    timeout_seconds=budget.begin_call(),
+                )
+            except Exception as exc:
+                row.update(result="review_error", error=type(exc).__name__)
+                continue
+        if not isinstance(result, dict) or result.get("candidate_id") != key:
+            row["result"] = "review_error"
+            continue
+        evidence = _accept_review(finding, geometry, row, result, target, source, image_path, size, digest)
+        if evidence:
+            accepted.append(evidence)
+    return accepted
+
+
+def _accept_review(sam_finding, geometry, row, result, target, source, image_path, size, digest):
+    key = geometry["mask_digest"]
+    candidate_id = row["candidate_id"]
+    row["review"] = deepcopy(result)
+    accepted=(result.get('is_target') is True and not result.get("review_error")
+        and result.get('coverage')=='complete' and result.get('background') in ('none','minor')
         and isinstance(result.get('confidence'),(int,float)) and not isinstance(result.get('confidence'),bool)
         and math.isfinite(result['confidence']) and .5 <= result['confidence'] <= 1.)
     if accepted and (measure(sam_finding.region,*size).get('mask_digest') != key or image_digest(image_path) != digest):
@@ -183,9 +244,9 @@ def localize(sam3, qwen, image_path, metadata, *, workers=3):
         candidates=[item for item in findings if item.region is not None and item.category==target['category']
             and str(item.metadata.get('prompt') or '').lower() in target['sam_prompt_texts']]
         candidates, unexamined = _bounded_candidates(candidates, audit, 'text')
-        for item in candidates[:3]:
-            evidence=_review(item,target,'sam3_text',image_path,qwen,budget,size,digest,audit,seen)
-            if evidence:accepted.append(evidence)
+        accepted.extend(_review_group(
+            candidates, target, 'sam3_text', image_path, qwen, budget, size, digest, audit, seen,
+        ))
         if not accepted and target.get('rough_bbox') and budget.remaining()>0:
             box=target['rough_bbox']
             try:
@@ -195,9 +256,9 @@ def localize(sam3, qwen, image_path, metadata, *, workers=3):
                 geometric = [item for item in geometric if item.region is not None]
                 geometric, box_unexamined = _bounded_candidates(geometric, audit, 'box')
                 unexamined = unexamined or box_unexamined
-                for item in geometric[:3]:
-                    evidence=_review(item,target,'sam3_box',image_path,qwen,budget,size,digest,audit,seen)
-                    if evidence:accepted.append(evidence)
+                accepted.extend(_review_group(
+                    geometric, target, 'sam3_box', image_path, qwen, budget, size, digest, audit, seen,
+                ))
             except Exception as exc:
                 audit.append({'source':'box','result':'request_error','error':type(exc).__name__})
         elif not accepted:
@@ -225,7 +286,8 @@ def localize(sam3, qwen, image_path, metadata, *, workers=3):
             else:
                 selected.append(item);by_digest[key]=item
     metadata.update(evidence_regions=selected,localized_violations=summaries,visual_localization_audit=audits,
-        sam3_localized=bool(selected),sam3_localized_count=len(selected),visual_review_calls=budget.reviews,
+        sam3_localized=bool(selected),sam3_localized_count=len(selected),visual_review_calls=budget.calls,
+        visual_review_attempts=budget.reviews,
         visual_localization_budget_seconds=duration,
         review_required=bool(metadata.get('review_required')) or any(item['review_required'] for item in summaries))
     return metadata

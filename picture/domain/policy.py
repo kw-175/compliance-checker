@@ -95,6 +95,7 @@ class ConfigurablePolicyEngine(PolicyEngineBase):
         needs_redaction = False
         review_required = False
         reason_codes: list[str] = []
+        delivery_blockers: list[str] = []
 
         from picture.domain.visual_safety import CONTRACT as VISUAL_CONTRACT
         visual_metadata = dict(moderation.metadata or {}) if moderation else {}
@@ -158,6 +159,9 @@ class ConfigurablePolicyEngine(PolicyEngineBase):
                 if action == "block":
                     should_drop = True
                     reason_codes.append(finding.reason_code or "OCR_TEXT_BLOCK")
+                # Another applied operation cannot complete a pending text redaction.
+                if action == "redact" and not ocr.get("ocr_redaction_approved"):
+                    delivery_blockers.append("OCR_REDACTION_PENDING")
                 if ocr.get("ocr_redaction_approved"):
                     needs_redaction = True
                     reason_codes.append(finding.reason_code or "OCR_INSTANCE_REDACTION")
@@ -200,6 +204,27 @@ class ConfigurablePolicyEngine(PolicyEngineBase):
                     continue
                 if finding.category in safety_drop_categories and finding.score >= safety_drop_threshold:
                     should_drop = True
+
+        verification = context.get("redaction_verification") or {}
+        if verification.get("residual"):
+            delivery_blockers.append("REDACTION_RESIDUAL")
+        if verification.get("unverified"):
+            delivery_blockers.append("REDACTION_VERIFICATION_INCOMPLETE")
+        if context.get("unresolved_objects"):
+            delivery_blockers.append("VISION_CHECK_INCOMPLETE")
+        if any(item.metadata.get("localization_required") and item.region is None for item in findings):
+            delivery_blockers.append("VISION_LOCATION_INCOMPLETE")
+        if scoped_visual and (
+            visual_metadata.get("visual_contract_errors")
+            or any(row.get("status") == "not_evaluated" for row in visual_rows.values())
+            or any(target.get("review_required") for target in visual_metadata.get("localized_violations", []))
+        ):
+            delivery_blockers.append("VISUAL_AUDIT_INCOMPLETE")
+        if "OCR_LOCATION_INCOMPLETE" in reason_codes:
+            delivery_blockers.append("OCR_LOCATION_INCOMPLETE")
+        if delivery_blockers:
+            review_required = True
+            reason_codes.extend(delivery_blockers)
 
         unique_reason_codes: list[str] = []
         seen: set[str] = set()
@@ -273,7 +298,12 @@ class ConfigurablePolicyEngine(PolicyEngineBase):
             restricted_reason = "当前任务仅允许受控敏感数据集输出。"
             annotation_guidance = "原图不进入普通教育数据集，仅可进入受控敏感数据集。"
 
-        if review_required and decision == DecisionType.PASS_RAW:
+        if delivery_blockers and decision != DecisionType.DROP:
+            decision = DecisionType.REVIEW
+            dataset_action = "manual_review"
+            compliance_decision = "review"
+            annotation_guidance = "检查未完成或脱敏后仍有可读信息，需人工复核后决定投递。"
+        elif review_required and decision == DecisionType.PASS_RAW:
             # 需人工复核的对象（如未定位的视觉隐私目标）不得以原图直出，
             # 人为框选遮蔽/复核后方可放行。
             decision = DecisionType.REVIEW

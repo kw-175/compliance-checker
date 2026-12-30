@@ -33,7 +33,9 @@ from picture.application.services import (
     suppress_unlocalized_behind_text_region,
 )
 from picture.providers.text_compliance import run_text_pipeline_for_ocr
-from picture.domain.ocr_instances import CONTRACT as OCR_INSTANCE_CONTRACT, locked_region_matches
+from picture.providers import image_cache
+from picture.domain.visual_geometry import image_digest
+from picture.domain.ocr_instances import CONTRACT as OCR_INSTANCE_CONTRACT, instance_index, locked_region_matches
 from picture.application.result_projection import project_picture_result
 from picture.domain.enums import DecisionType, FindingType, JobStatus, RouteType, SafetyCategory
 from picture.domain.exceptions import UnsupportedMediaError
@@ -180,6 +182,8 @@ class PictureComplianceOrchestrator:
 
             job.route = RouteType.UNIFIED
             job.precheck = self._build_precheck(job, preprocessed_path)
+            if job.tenant_id:
+                job.precheck["image_sha256"] = image_digest(preprocessed_path)
             self._record_step_audit(job, "light_precheck", True, "", job.precheck)
             self._update_status(job, JobStatus.ROUTED)
             self._execute_unified_chain(job, preprocessed_path, work_dir)
@@ -208,6 +212,11 @@ class PictureComplianceOrchestrator:
             logger.exception("Job %s failed: %s", job.job_id, exc)
         return job
 
+    @staticmethod
+    def _image_key(job: PictureJob) -> tuple[str, str] | None:
+        digest = job.precheck.get("image_sha256")
+        return (job.tenant_id, digest) if job.tenant_id and digest else None
+
     def _execute_unified_chain(self, job: PictureJob, image_path: str, work_dir: Path) -> None:
         self._update_status(job, JobStatus.DETECTING)
 
@@ -227,15 +236,16 @@ class PictureComplianceOrchestrator:
             if ocr_required:
                 self._mark_current_step(job, "ocr", self._ocr.name)
                 start = time.monotonic()
-                ocr_result = run_ocr_layout(
-                    self._ocr,
-                    image_path,
-                    use_ocr_for_image_block=(
-                        bool(job.options.get("ocr_image_block"))
-                        if job.options.get("ocr_image_block") is not None
-                        else None
-                    ),
+                block_option = job.options.get("ocr_image_block")
+                block_option = bool(block_option) if block_option is not None else None
+                ocr_result, cache_hit = image_cache.infer(
+                    self._image_key(job) if getattr(self._ocr, "supports_image_cache", False) else None,
+                    self._ocr, ("ocr", block_option),
+                    lambda: run_ocr_layout(self._ocr, image_path, use_ocr_for_image_block=block_option),
+                    lambda result: bool(result.metadata.get("valid_text") and result.metadata.get("text_instances"))
+                    and not result.metadata.get("spotting_error"),
                 )
+                self._prepare_ocr_units(ocr_result)
                 ocr_result.metadata = {
                     **dict(ocr_result.metadata or {}),
                     "image_width": job.precheck.get("image_width", 0),
@@ -244,6 +254,8 @@ class PictureComplianceOrchestrator:
                 job.step_latencies["ocr_layout"] = (time.monotonic() - start) * 1000
                 job.provider_versions["ocr"] = self._ocr.name
                 ocr_signals = self._ocr_signals(ocr_result)
+                ocr_signals["ocr_image_cache_hit"] = cache_hit
+                ocr_signals["ocr_stage_timings"] = {} if cache_hit else ocr_result.metadata.get("stage_timings", {})
                 job.precheck.update(ocr_signals)
                 self._record_step_audit(job, "ocr", True, "", ocr_signals)
                 job.ocr_result = ocr_result
@@ -271,6 +283,7 @@ class PictureComplianceOrchestrator:
         safety_findings: list[PictureFinding] = []
         vision_findings: list[PictureFinding] = []
         ocr_quality_findings: list[PictureFinding] = []
+        unresolved_objects = []
         self._mark_current_step(job, "parallel_detection")
         with pool:
             if text_pipeline_enabled and text_gate_passed and ocr_result is not None and (
@@ -339,8 +352,18 @@ class PictureComplianceOrchestrator:
                 result = futures["vision_detect"].result()
                 self._apply_step_result(job, result)
                 vision_findings = result["findings"]
+                unresolved_objects = result.get("unresolved_objects", [])
 
+        followup_start = time.monotonic()
         vision_findings.extend(self._badge_textual_followup(job, image_path, vision_findings, ocr_result))
+        job.step_latencies["badge_followup"] = (time.monotonic() - followup_start) * 1000
+        localized = {finding.category for finding in vision_findings if finding.region}
+        unresolved_objects = sorted(set(unresolved_objects) - localized)
+        if unresolved_objects:
+            job.degrade_events.append({
+                "step": "visual_sensitive_object_detection", "reason": "incomplete_visual_check",
+                "categories": unresolved_objects, "fallback": "manual_review",
+            })
         ocr_quality_findings = self._ocr_quality_findings(job, ocr_result, moderation_result)
         if ocr_quality_findings:
             self._record_step_audit(
@@ -350,7 +373,7 @@ class PictureComplianceOrchestrator:
                 "",
                 {
                     "finding_count": len(ocr_quality_findings),
-                    "reason": "文档类图片 OCR 为空，禁止按无风险图片直接放行。",
+                    "reason": ocr_quality_findings[0].explanation,
                 },
             )
 
@@ -445,6 +468,7 @@ class PictureComplianceOrchestrator:
 
         output_path = str(work_dir / "compliant.png")
         overlay_path = str(work_dir / "overlay.png")
+        verification = {}
         if operations:
             self._update_status(job, JobStatus.REDACTING)
             start = time.monotonic()
@@ -456,6 +480,18 @@ class PictureComplianceOrchestrator:
                 overlay_path,
             )
             job.step_latencies["redaction"] = (time.monotonic() - start) * 1000
+            from picture.providers.redaction.verification import verify_render
+
+            verify_start = time.monotonic()
+            verification = verify_render(
+                compliant_path, all_findings, operations,
+                socket_path=getattr(self._settings, "ocr_finebox_socket", "") if finebox_enabled else "",
+                max_instances=getattr(self._settings, "ocr_finebox_max_instances", 8),
+                timeout=getattr(self._settings, "ocr_finebox_timeout_seconds", 5.0),
+            )
+            job.step_latencies["redaction_verification"] = (time.monotonic() - verify_start) * 1000
+            if verification["checked"] or verification["unverified"]:
+                self._record_step_audit(job, "redaction_verification", True, "", verification)
             job.compliant_image_uri = self._storage.save(compliant_path, f"{job.job_id}/compliant.png")
             if overlay_result:
                 job.overlay_image_uri = self._storage.save(overlay_result, f"{job.job_id}/overlay.png")
@@ -488,7 +524,8 @@ class PictureComplianceOrchestrator:
             "education_value_check",
             True,
             "",
-            {"education_value_preserved": education_value_preserved},
+            {"education_value_preserved": education_value_preserved,
+             "redacted_area_ratio": job.precheck.get("redacted_area_ratio")},
         )
 
         self._update_status(job, JobStatus.POLICY_EVALUATING)
@@ -498,6 +535,8 @@ class PictureComplianceOrchestrator:
             "restricted_use_case": str(job.options.get("restricted_use_case", "") or "").strip(),
             "authorized_sensitive_use": bool(job.options.get("authorized_sensitive_use", False)),
             "education_value_preserved": education_value_preserved,
+            "unresolved_objects": unresolved_objects,
+            "redaction_verification": verification,
             "ocr_executed": bool(ocr_result is not None),
             "executed_steps": [item["step"] for item in job.step_audits if item.get("executed")],
             "skipped_steps": [
@@ -549,6 +588,33 @@ class PictureComplianceOrchestrator:
             },
         }
 
+    @staticmethod
+    def _prepare_ocr_units(ocr_result: Any) -> None:
+        """Use actual spotting units even when layout returned no boxes or markdown."""
+        from picture.providers.ocr.paddleocr_vl import _validate_ocr_text
+
+        metadata = dict(ocr_result.metadata or {})
+        index = instance_index(ocr_result)
+        units = index["block_spans"]
+        if units and (not ocr_result.full_text.strip() or metadata.get("valid_text") is False):
+            valid, _ = _validate_ocr_text(index["text"])
+            if valid and metadata.get("text_instances"):
+                ocr_result.full_text = index["text"]
+                metadata.update(valid_text=True, invalid_reason="", effective_text_preview=index["text"][:300])
+        if not ocr_result.text_blocks and ocr_result.full_text.strip() and metadata.get("valid_text", True):
+            # Keep layout-only lines missed by spotting in the text package, without invented coordinates.
+            measured_text = "".join(index["text"].split())
+            extra = [
+                {"text": line, "source": "ocr_markdown_only"}
+                for line in ocr_result.full_text.splitlines()
+                if line.strip() and "".join(line.split()) not in measured_text
+            ]
+            if extra:
+                metadata["text_instances"] = [*(metadata.get("text_instances") or []), *extra]
+        metadata["spatially_mappable_text"] = any(unit.get("polygon") for unit in units)
+        metadata["ocr_has_units"] = bool(units or metadata.get("text_instances"))
+        ocr_result.metadata = metadata
+
     def _ocr_signals(self, ocr_result: Any) -> dict[str, Any]:
         blocks = list(ocr_result.text_blocks)
         text_length = len((ocr_result.full_text or "").strip())
@@ -566,6 +632,8 @@ class PictureComplianceOrchestrator:
             "ocr_block_count": block_count,
             "ocr_mean_confidence": round(mean_conf, 4),
             "ocr_valid_text": valid_text,
+            "ocr_has_units": bool(metadata.get("ocr_has_units", block_count)),
+            "spotting_error": bool(metadata.get("spotting_error")),
             "ocr_spatially_mappable_text": spatially_mappable_text,
             "ocr_invalid_reason": str(metadata.get("invalid_reason") or ""),
             "ocr_generation_passes": list(metadata.get("generation_passes") or []),
@@ -578,7 +646,7 @@ class PictureComplianceOrchestrator:
 
         signals = self._ocr_signals(ocr_result)
         signals.update({
-            "text_gate_policy": "run_text_compliance_when_ocr_text_is_valid_non_empty_and_spatially_mappable",
+            "text_gate_policy": "audit_valid_text_and_require_measured_geometry_for_masking",
         })
         if not (self._should_run_text_privacy(job) or self._should_run_text_content(job)):
             return False, "用户未选择任何文字类检测。", signals
@@ -587,8 +655,8 @@ class PictureComplianceOrchestrator:
             return False, f"OCR 未提取出有效文字，原因：{reason}，因此跳过文本合规检测。", signals
         if signals["ocr_text_length"] <= 0:
             return False, "OCR 未识别出文字，文本长度为 0，因此跳过文本合规检测。", signals
-        if not signals.get("ocr_spatially_mappable_text", signals.get("ocr_block_count", 0) > 0):
-            return False, "OCR 文本缺少可回贴到图片的空间索引，因此跳过自动文本合规检测。", signals
+        if not signals["ocr_has_units"]:
+            return False, "OCR 缺少可审核的文字实例。", signals
         return True, "", signals
 
     _BADGE_TEXT_PATTERNS = ("工号", "员工编号", "工牌", "胸牌", "校牌", "姓名牌", "EMP-")
@@ -616,7 +684,10 @@ class PictureComplianceOrchestrator:
         if not any(pattern in text for pattern in self._BADGE_TEXT_PATTERNS):
             return []
         try:
-            followup = run_vision_detection(self._vision, image_path, target_types=["badge"])
+            if callable(getattr(self._vision, "detect_badge", None)):
+                followup = self._vision.detect_badge(image_path)
+            else:
+                followup = run_vision_detection(self._vision, image_path, target_types=["badge"])
         except Exception as exc:
             logger.warning("Badge textual follow-up detection failed: %s", exc)
             return []
@@ -638,6 +709,16 @@ class PictureComplianceOrchestrator:
             return []
         signals = self._ocr_signals(ocr_result)
         if signals.get("ocr_text_length", 0) > 0 and signals.get("ocr_valid_text", True):
+            if (self._should_run_text_privacy(job) or self._should_run_text_content(job)) and (
+                not signals["ocr_spatially_mappable_text"] or signals["spotting_error"]
+            ):
+                return [PictureFinding(
+                    finding_type=FindingType.TEXT_CONTENT, category="ocr_location_incomplete",
+                    label="文字定位需复核", score=1.0, reason_code="OCR_LOCATION_INCOMPLETE",
+                    provider=self._ocr.name,
+                    explanation="OCR 文字缺少实测坐标或定位服务异常，请复核文字和脱敏覆盖范围。",
+                    metadata={"requires_manual_review": True, "source": "ocr_quality_guard"},
+                )]
             return []
         if not self._looks_like_text_document(job, moderation_result):
             return []
@@ -888,9 +969,15 @@ class PictureComplianceOrchestrator:
 
     def _run_visual_safety_step(self, job: PictureJob, image_path: str) -> dict[str, Any]:
         start = time.monotonic()
-        moderation_result = run_safety_moderation(self._safety, image_path,
-            target_labels=self._selected_list(job, "visual_safety_target_labels"),
-            operator_ids=self._selected_list(job, "visual_safety_operator_ids"))
+        labels = self._selected_list(job, "visual_safety_target_labels")
+        operators = self._selected_list(job, "visual_safety_operator_ids")
+        moderation_result, cache_hit = image_cache.infer(
+            self._image_key(job) if getattr(self._safety, "supports_image_cache", False) else None,
+            self._safety, ("visual_safety", tuple(labels), tuple(operators)),
+            lambda: run_safety_moderation(self._safety, image_path, target_labels=labels, operator_ids=operators),
+            lambda result: result.is_safe and bool(result.metadata.get("visual_checks"))
+            and not result.metadata.get("review_required") and not result.metadata.get("visual_targets"),
+        )
         moderation_result = self._filter_selected_moderation(job, moderation_result)
         return {
             "moderation_result": moderation_result,
@@ -902,6 +989,8 @@ class PictureComplianceOrchestrator:
                 "skip_reason": "",
                 "input_signals": {
                 "is_safe": moderation_result.is_safe,
+                "cache_hit": cache_hit,
+                "visual_review_calls": moderation_result.metadata.get("visual_review_calls", 0),
                 "reason_codes": moderation_result.reason_codes,
                 "visual_safety_operator_ids": self._selected_list(job, "visual_safety_operator_ids"),
                 "review_required": bool((moderation_result.metadata or {}).get("review_required", False)),
@@ -915,7 +1004,13 @@ class PictureComplianceOrchestrator:
     def _run_vision_detection_step(self, job: PictureJob, image_path: str) -> dict[str, Any]:
         start = time.monotonic()
         target_types = self._selected_list(job, "visual_sensitive_object_types") or self._default_visual_sensitive_object_types(job)
-        vision_findings = run_vision_detection(self._vision, image_path, target_types=target_types)
+        audit = {}
+        if callable(getattr(self._vision, "detect_with_audit", None)):
+            vision_findings = self._vision.detect_with_audit(
+                image_path, target_types, audit=audit, image_key=self._image_key(job),
+            )
+        else:
+            vision_findings = run_vision_detection(self._vision, image_path, target_types=target_types)
         vision_findings = self._filter_visual_findings_by_types(vision_findings, target_types)
         qwen_confirmed_count = sum(
             1 for finding in vision_findings
@@ -928,6 +1023,10 @@ class PictureComplianceOrchestrator:
         )
         return {
             "findings": vision_findings,
+            "unresolved_objects": [
+                category for category, state in audit.get("semantic_status", {}).items()
+                if state in {"uncertain", "not_evaluated"}
+            ],
             "latencies": {"vision_detect": (time.monotonic() - start) * 1000},
             "provider_versions": {"vision": self._vision.name},
             "audits": [{
@@ -935,6 +1034,7 @@ class PictureComplianceOrchestrator:
                 "executed": True,
                 "skip_reason": "",
                 "input_signals": {
+                    **audit,
                     "finding_count": len(vision_findings),
                     "qwen_sensitive_present_count": qwen_confirmed_count,
                     "sam3_localized_count": localized_count,
@@ -1538,11 +1638,15 @@ class PictureComplianceOrchestrator:
         if width <= 0 or height <= 0:
             return True
         total_area = width * height
-        redaction_area = 0.0
-        for operation in job.redaction_operations:
-            bbox = operation.region.bbox
-            redaction_area += max(0.0, bbox.w) * max(0.0, bbox.h)
-        ratio = redaction_area / total_area if total_area else 0.0
+        applied = [op for op in job.redaction_operations if op.applied]
+        if not applied:
+            return True
+        pixels = applied[0].metadata.get("image_redaction_union_pixels")
+        if pixels is None:
+            # Compatibility for external renderers which do not expose raster coverage.
+            pixels = sum(max(0.0, op.region.bbox.w) * max(0.0, op.region.bbox.h) for op in applied)
+        ratio = pixels / total_area
+        job.precheck["redacted_area_ratio"] = round(ratio, 6)
         max_ratio = float(job.options.get("max_redaction_area_ratio") or (getattr(self._settings, "max_redaction_area_ratio", 0.45) if self._settings else 0.45))
         if ratio > max_ratio:
             return False
@@ -1688,11 +1792,13 @@ class PictureComplianceOrchestrator:
         )
         trust_level = TrustEvaluator.evaluate(ctx)
         unified_decision = policy_result.decision
-        # The generic scorer does not know eleven visual check identities. It
-        # must not make a scoped picture REVIEW/DROP more permissive again.
-        scoped_findings = [finding for finding in job.findings
-            if (finding.metadata or {}).get("visual_safety_contract") == "visual_safety_checks_v1"]
-        if scoped_findings and job.policy_result is not None:
+        # Image-only delivery blockers (e.g. unreadable geometry or residual
+        # identifiers) do not necessarily have a generic evidence equivalent.
+        scoped_visual = any(
+            finding.metadata.get("visual_safety_contract") == "visual_safety_checks_v1"
+            for finding in job.findings
+        )
+        if job.policy_result and (scoped_visual or job.policy_result.decision in {DecisionType.REVIEW, DecisionType.DROP}):
             from common.enums import UnifiedDecision
             from common.policy import RuleTrace
             mapping = {DecisionType.PASS_RAW:UnifiedDecision.ALLOW,
@@ -1705,19 +1811,20 @@ class PictureComplianceOrchestrator:
             if rank[floor] > rank[unified_decision]:
                 unified_decision = floor
                 policy_result.decision = floor
-                policy_result.reasons.append("SCOPED_VISUAL_POLICY_" + floor.value.upper())
-                policy_result.metadata["scoped_visual_policy_floor"] = job.policy_result.decision.value
+                rule = "scoped_visual_policy" if scoped_visual else "picture_policy"
+                policy_result.reasons.append(rule.upper() + "_" + floor.value.upper())
+                policy_result.metadata[rule + "_floor"] = job.policy_result.decision.value
                 if policy_result.score_breakdown and floor in {UnifiedDecision.REVIEW,UnifiedDecision.REJECT}:
                     for dimension in policy_result.score_breakdown.dimensions:
                         if dimension.dimension_name == "safety":
                             dimension.score = min(dimension.score, 0. if floor == UnifiedDecision.REJECT else .5)
-                            dimension.rule_traces.append(RuleTrace(rule_name="scoped_visual_policy_floor",
-                                rule_description="保留图片11项审核和定位复核要求",matched=True,
+                            dimension.rule_traces.append(RuleTrace(rule_name=rule + "_floor",
+                                rule_description="保留图片审核、定位和脱敏复核要求",matched=True,
                                 metadata={"picture_decision":job.policy_result.decision.value}))
                     policy_result.score_breakdown.compute_min()
                     policy_result.score_breakdown.compute_weighted()
             if job.policy_result.review_required:
-                policy_result.review_suggestions.append("视觉审核或定位需人工复核，不得仅依据已生成区域认定完成。")
+                policy_result.review_suggestions.append("请复核图片审核结果、风险定位和实际脱敏覆盖范围。")
 
         content_uri = (
             job.compliant_image_uri

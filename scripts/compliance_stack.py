@@ -126,6 +126,13 @@ def specification(name, config, runtime, code):
     env = {**config['global_env'], **item['env'], 'CUDA_VISIBLE_DEVICES':item.get('gpu','')}
     if item.get('gpu') is not None:
         env['CUDA_DEVICE_ORDER'] = 'PCI_BUS_ID'
+    if name == 'picture' and env.get('PICTURE_VISION_PROVIDER') in {'qwen_sam3_api_fusion', 'qwen35_sam3_api_fusion'}:
+        # CPU MediaPipe probes EGL on first use. Avoid initializing the NVIDIA
+        # graphics context in this API worker when a local Mesa vendor exists.
+        mesa = Path('/usr/share/glvnd/egl_vendor.d/50_mesa.json')
+        egl_keys = ('__EGL_VENDOR_LIBRARY_FILENAMES', '__EGL_VENDOR_LIBRARY_DIRS')
+        if mesa.is_file() and not any(key in env or key in os.environ for key in egl_keys):
+            env['__EGL_VENDOR_LIBRARY_FILENAMES'] = str(mesa)
     if name == 'asr':
         aligner = env.get('QWEN3ASR_RISK_ALIGNER', '').strip()
         if aligner:

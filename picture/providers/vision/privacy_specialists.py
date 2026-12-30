@@ -27,14 +27,20 @@ class OpenCVQRCodeDetector:
     def name(self) -> str:
         return "OpenCVWeChatQRCode"
 
+    def decode(self, image: Any) -> tuple:
+        return self._get_detector().detectAndDecode(image)
+
+    def has_readable_code(self, image: Any) -> bool:
+        decoded, _ = self.decode(image)
+        return any(decoded)
+
     def detect(self, image_path: str) -> list[PictureFinding]:
         cv2 = _import_cv2()
         image = cv2.imread(image_path)
         if image is None:
             return []
-        detector = self._get_detector()
         try:
-            decoded, points = detector.detectAndDecode(image)
+            decoded, points = self.decode(image)
         except Exception:
             logger.exception("OpenCV WeChatQRCode failed: image_path=%s", image_path)
             return []
@@ -103,16 +109,22 @@ class OpenCVBarcodeDetector:
     def name(self) -> str:
         return "OpenCVBarcodeDetector"
 
+    def decode(self, image: Any) -> tuple:
+        detector = self._get_detector()
+        if hasattr(detector, "detectAndDecodeWithType"):
+            return detector.detectAndDecodeWithType(image)
+        return detector.detectAndDecode(image)
+
+    def has_readable_code(self, image: Any) -> bool:
+        return any(_barcode_decoded_texts(self.decode(image)))
+
     def detect(self, image_path: str) -> list[PictureFinding]:
         cv2 = _import_cv2()
         image = cv2.imread(image_path)
         if image is None:
             return []
-        detector = self._get_detector()
         try:
-            result = detector.detectAndDecodeWithType(image)
-        except AttributeError:
-            result = detector.detectAndDecode(image)
+            result = self.decode(image)
         except Exception:
             logger.exception("OpenCV BarcodeDetector failed: image_path=%s", image_path)
             return []
@@ -261,7 +273,13 @@ class SCRFDFaceDetector:
             raise RuntimeError(f"SCRFD model file missing: {self._model_path}")
         import onnxruntime as ort
 
-        self._session = ort.InferenceSession(str(self._model_path), providers=["CPUExecutionProvider"])
+        # The default ONNX pool spans every physical core and competes with OCR workers.
+        options = ort.SessionOptions()
+        options.intra_op_num_threads = 2
+        options.inter_op_num_threads = 1
+        self._session = ort.InferenceSession(
+            str(self._model_path), sess_options=options, providers=["CPUExecutionProvider"],
+        )
         return self._session
 
 

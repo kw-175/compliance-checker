@@ -324,3 +324,20 @@ def test_asr_profiles_preflight_and_verify_configured_aligner(tmp_path, monkeypa
     assert stack.http_probe(spec, "/ready")[0]
     payload["risk_aligner"] = str(model.parent / "stale")
     assert not stack.http_probe(spec, "/ready")[0]
+
+
+def test_picture_uses_available_mesa_for_cpu_faces_and_respects_egl_overrides(config, tmp_path, monkeypatch):
+    mesa = Path("/usr/share/glvnd/egl_vendor.d/50_mesa.json")
+    vendor = "__EGL_VENDOR_LIBRARY_FILENAMES"
+    monkeypatch.delenv(vendor, raising=False)
+    monkeypatch.delenv("__EGL_VENDOR_LIBRARY_DIRS", raising=False)
+    is_file = Path.is_file
+    monkeypatch.setattr(Path, "is_file", lambda path: path == mesa or is_file(path))
+    picture = stack.specification("picture", config, tmp_path, ROOT)["environment"]
+    assert picture[vendor] == str(mesa)
+    assert vendor not in stack.specification("sam3", config, tmp_path, ROOT)["environment"]
+    monkeypatch.setenv(vendor, "/custom/vendor.json")
+    assert vendor not in stack.specification("picture", config, tmp_path, ROOT)["environment"]
+    monkeypatch.delenv(vendor)
+    monkeypatch.setattr(Path, "is_file", lambda path: path != mesa and is_file(path))
+    assert vendor not in stack.specification("picture", config, tmp_path, ROOT)["environment"]

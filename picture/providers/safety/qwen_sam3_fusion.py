@@ -75,6 +75,8 @@ SAFETY_SAM3_PROMPTS: dict[str, tuple[str, ...]] = {
 class QwenSAM3SafetyFusionModerator(SafetyModerator):
     """Qwen3.5 semantic safety judgment plus SAM3 API localization."""
 
+    supports_image_cache = True
+
     def __init__(
         self,
         sam3_api_url: str = "http://127.0.0.1:8218",

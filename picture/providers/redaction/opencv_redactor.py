@@ -110,6 +110,7 @@ class OpenCVRedactor(Redactor):
             raise FileNotFoundError(f"Cannot read image: {image_path}")
 
         h, w = img.shape[:2]
+        covered = np.zeros((h, w), dtype=np.uint8)
         source_digest = image_digest(image_path) if any(op.metadata.get("visual_safety_contract") == VISUAL_CONTRACT for op in operations) else ""
 
         for op in operations:
@@ -150,6 +151,16 @@ class OpenCVRedactor(Redactor):
             # 中文说明：无效区域直接跳过，避免切片报错。
             if x2 <= x1 or y2 <= y1:
                 continue
+
+            solid = op.mode in {RedactionMode.BLACK_BOX, RedactionMode.SOLID_FILL}
+            if mask is None:
+                # OpenCV and Pillow filled rectangles include their bottom/right edge.
+                covered[y1:y2 + int(solid), x1:x2 + int(solid)] = 255
+            elif solid:
+                cv2.bitwise_or(covered, mask, dst=covered)
+            else:
+                roi = covered[y1:y2, x1:x2]
+                cv2.bitwise_or(roi, mask[y1:y2, x1:x2], dst=roi)
 
             if op.mode == RedactionMode.BLACK_BOX:
                 # 中文说明：黑框模式是最保守的遮挡策略。
@@ -205,15 +216,13 @@ class OpenCVRedactor(Redactor):
                     cv2.rectangle(img, (x1, y1), (x2, y2), color, -1)
 
         written = cv2.imwrite(output_path, img)
-        if not written and any(_audited(op) for op in operations):
+        if not written:
             for op in operations:
                 if _audited(op):
                     op.applied = False
                     op.metadata["execution_status"] = "failed"
             raise OSError("OCR redaction image could not be written")
-        for op in operations:
-            if _audited(op) and op.applied:
-                op.metadata["execution_status"] = "applied"
+        self._record_render(operations, int(cv2.countNonZero(covered)))
         logger.info("Redacted image saved to %s (%d operations)", output_path, len(operations))
         return output_path
 
@@ -228,6 +237,8 @@ class OpenCVRedactor(Redactor):
 
         img = Image.open(image_path).convert("RGB")
         draw = ImageDraw.Draw(img)
+        covered = Image.new("L", img.size)
+        coverage_draw = ImageDraw.Draw(covered)
         w, h = img.size
         source_digest = image_digest(image_path) if any(op.metadata.get("visual_safety_contract") == VISUAL_CONTRACT for op in operations) else ""
 
@@ -269,6 +280,14 @@ class OpenCVRedactor(Redactor):
                 x1,y1,x2,y2 = raster_bbox
             if x2 <= x1 or y2 <= y1:
                 continue
+
+            solid = op.mode in {RedactionMode.BLACK_BOX, RedactionMode.SOLID_FILL}
+            if mask is None:
+                coverage_draw.rectangle([x1, y1, x2 - int(not solid), y2 - int(not solid)], fill=255)
+            elif solid:
+                covered.paste(255, (0, 0, w, h), mask)
+            else:
+                covered.paste(255, (x1, y1, x2, y2), mask.crop((x1, y1, x2, y2)))
 
             if op.mode == RedactionMode.BLACK_BOX:
                 if mask is not None:
@@ -314,15 +333,21 @@ class OpenCVRedactor(Redactor):
                     draw.rectangle([x1, y1, x2, y2], fill=self._fill_color)
 
         img.save(output_path)
-        for op in operations:
-            if _audited(op) and op.applied:
-                op.metadata["execution_status"] = "applied"
+        self._record_render(operations, w * h - covered.histogram()[0])
         logger.info(
             "Redacted image (Pillow) saved to %s (%d operations)",
             output_path,
             len(operations),
         )
         return output_path
+
+    @staticmethod
+    def _record_render(operations: list[RedactionOperation], pixels: int) -> None:
+        for op in operations:
+            if op.applied:
+                op.metadata["image_redaction_union_pixels"] = pixels
+                if _audited(op):
+                    op.metadata["execution_status"] = "applied"
 
     def render_overlay(
         self,

@@ -62,61 +62,27 @@ class SAM3APIVisionDetector(VisionDetector):
         extra_prompts: dict[str, list[str] | tuple[str, ...]] | None = None,
         confidence_thresholds: dict[str, float] | None = None,
     ) -> list[PictureFinding]:
+        return self.detect_exact_prompts(
+            image_path, self.prompt_requests(target_types, extra_prompts, confidence_thresholds),
+        )
+
+    def prompt_requests(
+        self,
+        target_types: list[str] | set[str] | tuple[str, ...] | None,
+        extra_prompts: dict[str, list[str] | tuple[str, ...]] | None = None,
+        confidence_thresholds: dict[str, float] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Prepare per-category prompts for full or staged detection."""
         prompts = self._select_prompts(target_types)
         if extra_prompts:
             prompts = _merge_prompt_map(prompts, extra_prompts)
-        confidence_thresholds = confidence_thresholds or {}
-        prompt_payload = [
-            {
-                "category": category,
-                "text": prompt,
-                "threshold": float(confidence_thresholds.get(category, self._confidence_threshold)),
-            }
+        thresholds = confidence_thresholds or {}
+        return [
+            {"category": category, "text": prompt,
+             "threshold": float(thresholds.get(category, self._confidence_threshold))}
             for category, values in prompts.items()
             for prompt in values
         ]
-        if not prompt_payload:
-            return []
-        with model_permit("sam3", timeout=self._timeout_seconds) as permit:
-            response = httpx.post(
-                f"{self._base_url}/v1/sam3/detect",
-                json={"image_path": image_path, "prompts": prompt_payload, "return_masks": True, "return_polygons": True},
-                timeout=permit.remaining(),
-            )
-            permit.remaining()
-        response.raise_for_status()
-        findings: list[PictureFinding] = []
-        for item in response.json().get("detections", []):
-            bbox_data = item.get("bbox") or {}
-            bbox = BBox(
-                x=float(bbox_data.get("x", 0.0)),
-                y=float(bbox_data.get("y", 0.0)),
-                w=float(bbox_data.get("w", 0.0)),
-                h=float(bbox_data.get("h", 0.0)),
-            )
-            score = float(item.get("score") or 0.0)
-            category = str(item.get("category") or "object")
-            polygon = _polygon_from_api(item.get("polygon"))
-            findings.append(
-                PictureFinding(
-                    finding_type=FindingType.VISION_OBJECT,
-                    category=category,
-                    label=f"SAM3 detected {category}",
-                    score=score,
-                    region=RegionMask(
-                        bbox=bbox,
-                        polygon=polygon,
-                        mask_path=str(item.get("mask_path") or "") or None,
-                        confidence=score,
-                    ),
-                    reason_code=f"VISION_{category.upper()}",
-                    provider=self.name,
-                    threshold_used=float(item.get("threshold") or self._confidence_threshold),
-                    explanation="SAM3 API text-prompt sensitive object detection for education privacy governance.",
-                    metadata=_detection_metadata(item, self._base_url),
-                )
-            )
-        return _dedupe_findings(findings)
 
     def detect_exact_prompts(
         self,

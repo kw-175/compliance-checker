@@ -392,3 +392,67 @@ def test_semantic_uncertainty_alone_is_not_a_service_degradation():
     job = PictureJob()
     orchestrator._apply_step_result(job, {'moderation_result': moderation})
     assert not orchestrator.exec_ctx.degrade_events
+
+
+def test_same_target_batch_keeps_ids_and_rechecks_only_omitted_candidate(case):
+    entries = [case.finding((10, 10, 30, 20)), case.finding((75, 50, 35, 20))]
+    grouped = []
+
+    def batch(pairs, target, **kwargs):
+        grouped.extend(p["candidate_id"] for p in pairs)
+        return {grouped[0]: {"candidate_id": grouped[0], "is_target": True, "coverage": "complete",
+                             "background": "none", "confidence": .93}}
+
+    case.qwen.verify_visual_candidates = batch
+    sam, _ = case.sam(entries)
+    result = flow.localize(sam, case.qwen, case.image, case.metadata)
+    assert len(set(grouped)) == 2
+    assert result["visual_review_calls"] == 2
+    assert result["visual_review_attempts"] == 3
+    assert [call[3] for call in case.calls] == grouped[1:]
+    proofs = [item["candidate_region_verification"] for item in result["evidence_regions"]]
+    assert {item["candidate_id"] for item in proofs} == set(grouped)
+    assert len({item["mask_digest"] for item in proofs}) == 2
+
+
+@pytest.mark.parametrize("ids", [["C1", "C1"], ["foreign"], ["C1", "foreign"]])
+def test_unknown_or_duplicated_batch_ids_never_approve_any_mask(case, monkeypatch, ids):
+    provider = Qwen35VLSafetyModerator()
+    monkeypatch.setattr(provider, "_get_provider", lambda: SimpleNamespace(
+        base_url="http://unused/v1", api_key="", model="test", max_tokens=768))
+    reviews = [{"candidate_id": key, "is_target": True, "confidence": .9, "reason": "完整物体",
+                "coverage": "complete", "background": "none"} for key in ids]
+    monkeypatch.setattr(provider, "_request_content", lambda *a, **kw: json.dumps({"reviews": reviews}))
+    pairs = [{"candidate_id": key, "context_path": case.image, "object_path": case.image} for key in ["a", "b"]]
+    assert provider.verify_visual_candidates(pairs, case.metadata["visual_targets"][0], timeout_seconds=10) == {}
+
+
+def test_batch_reversed_results_map_to_correct_pixels_and_third_gets_own_review(case, monkeypatch):
+    provider = Qwen35VLSafetyModerator()
+    monkeypatch.setattr(provider, "_get_provider", lambda: SimpleNamespace(
+        base_url="http://unused/v1", api_key="", model="test", max_tokens=768))
+    recorded = []
+
+    def request(url, headers, payload, **kwargs):
+        content = payload["messages"][1]["content"]
+        recorded.append(content)
+        return json.dumps({"reviews": [
+            {"candidate_id": "C2", "is_target": False, "reason": "对象不同", "confidence": .9,
+             "coverage": "uncertain", "background": "none"},
+            {"candidate_id": "C1", "is_target": True, "reason": "完整物体", "confidence": .9,
+             "coverage": "complete", "background": "none"},
+        ]})
+
+    monkeypatch.setattr(provider, "_request_content", request)
+    case.qwen.verify_visual_candidates = provider.verify_visual_candidates
+    sam, _ = case.sam([case.finding([10, 10, 28, 24]), case.finding([80, 55, 32, 29]),
+                       case.finding([145, 92, 24, 25])])
+    result = flow.localize(sam, case.qwen, case.image, case.metadata)
+    assert len(recorded) == 1
+    assert sum(slot["type"] == "image_url" for slot in recorded[0]) == 4
+    assert result["visual_review_calls"] == 2 and result["visual_review_attempts"] == 3
+    rows = result["visual_localization_audit"]["object-1"]
+    assert [row["batched"] for row in rows] == [True, True, False]
+    assert [row["result"] for row in rows] == ["accepted", "rejected_or_uncertain", "accepted"]
+    assert [call[3] for call in case.calls] == [rows[2]["candidate_id"]]
+    assert {item["bbox"][0] for item in result["evidence_regions"]} == {10, 145}

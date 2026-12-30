@@ -12,7 +12,7 @@ from typing import Any
 
 import httpx
 
-from common.resource_budget import model_permit
+from common.resource_budget import model_capacity, model_permit
 from picture.domain.exceptions import ProviderNotAvailableError
 from picture.domain.models import BBox, LayoutRegion, OCRLayoutResult, OCRTextBlock, Polygon
 from picture.providers.base import OCRLayoutProvider
@@ -23,6 +23,8 @@ logger = logging.getLogger(__name__)
 
 class PaddleOCRVLAPIProvider(OCRLayoutProvider):
     """Call PaddleX Serving's PaddleOCR-VL ``/layout-parsing`` endpoint."""
+
+    supports_image_cache = True
 
     def __init__(
         self,
@@ -65,8 +67,9 @@ class PaddleOCRVLAPIProvider(OCRLayoutProvider):
         if not image_file.is_file():
             raise FileNotFoundError(f"Image does not exist: {image_path}")
 
+        source = image_file.read_bytes()
         payload = {
-            "file": base64.b64encode(image_file.read_bytes()).decode("ascii"),
+            "file": base64.b64encode(source).decode("ascii"),
             "fileType": self._file_type,
             "useLayoutDetection": self._use_layout_detection,
             "useChartRecognition": self._use_chart_recognition,
@@ -83,19 +86,37 @@ class PaddleOCRVLAPIProvider(OCRLayoutProvider):
             "layoutShapeMode": "quad",
         }
 
-        def _post_layout(request_payload: dict[str, Any]) -> dict[str, Any]:
+        timings = {}
+
+        def request(client, body, stage):
+            queued = time.monotonic()
             with model_permit("ocr", timeout=self._timeout_seconds) as permit:
-                with httpx.Client(timeout=permit.remaining()) as client:
-                    response = client.post(f"{self._base_url}/layout-parsing", json=request_payload)
+                sent = time.monotonic()
+                client.timeout = permit.remaining()
+                response = client.post(f"{self._base_url}/layout-parsing", json=body)
                 permit.remaining()
+            timings[stage] = {"wait_ms": round((sent - queued) * 1000, 2),
+                              "request_ms": round((time.monotonic() - sent) * 1000, 2)}
             response.raise_for_status()
             return response.json()
 
+        def spotting(client):
+            try:
+                return request(client, spotting_payload, "spotting")
+            except Exception as exc:
+                return {"errorCode": -1, "errorMsg": type(exc).__name__}
+
         try:
-            with ThreadPoolExecutor(max_workers=2, thread_name_prefix="ocr") as pool:
-                layout_future = pool.submit(_post_layout, payload)
-                spotting_future = pool.submit(_post_layout, spotting_payload)
-            data = layout_future.result()
+            with httpx.Client(timeout=self._timeout_seconds) as client:
+                if model_capacity("ocr") == 1:
+                    # One slot: reuse the connection, avoid a second worker waiting for the same permit.
+                    data = request(client, payload, "layout")
+                    spotting_data = spotting(client)
+                else:
+                    with httpx.Client(timeout=self._timeout_seconds) as second, ThreadPoolExecutor(max_workers=1) as pool:
+                        future = pool.submit(spotting, second)
+                        data = request(client, payload, "layout")
+                        spotting_data = future.result()
         except Exception as exc:
             raise ProviderNotAvailableError(f"PaddleOCR-VL API at {self._base_url}") from exc
 
@@ -108,7 +129,6 @@ class PaddleOCRVLAPIProvider(OCRLayoutProvider):
         spotting_instances: list[dict[str, Any]] = []
         spotting_error = ""
         try:
-            spotting_data = spotting_future.result()
             spotting_error_code = spotting_data.get("errorCode")
             if spotting_error_code not in (None, 0):
                 spotting_error = str(spotting_data.get("errorMsg") or spotting_data.get("message") or spotting_error_code)
@@ -124,7 +144,8 @@ class PaddleOCRVLAPIProvider(OCRLayoutProvider):
             image_width, image_height = image.size
         result.metadata = {
             **dict(result.metadata or {}),
-            "image_sha256": hashlib.sha256(image_file.read_bytes()).hexdigest(),
+            "image_sha256": hashlib.sha256(source).hexdigest(),
+            "stage_timings": timings,
             "image_width": image_width,
             "image_height": image_height,
             "ocr_instance_contract": "ocr_original_instances_v1",
