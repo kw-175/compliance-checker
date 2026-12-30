@@ -63,8 +63,16 @@ def _can_merge(left: VideoRiskAnnotation, right: VideoRiskAnnotation, gap_tolera
         return False
     if (left.text_span or "") != (right.text_span or ""):
         return False
-    if right.span.start_ms - left.span.end_ms > gap_tolerance_ms:
+    gap_ms = right.span.start_ms - left.span.end_ms
+    if gap_ms > gap_tolerance_ms:
         return False
+    if left.source_modality == "ocr_text" and (gap_ms > 0 or left.eligible_for_redaction != right.eligible_for_redaction):
+        return False
+    # Repeated slide with a different, independently checked frame in between.
+    if gap_ms > 0 and left.source_modality == "visual":
+        source_job = left.metadata.get("picture_job_id")
+        if source_job and source_job == right.metadata.get("picture_job_id"):
+            return False
     if _is_object_instance(left) != _is_object_instance(right):
         return False
     if left.source_modality in {"visual", "picture", "safety", "visual_safety", "video_clip"}:

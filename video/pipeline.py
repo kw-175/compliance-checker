@@ -92,7 +92,18 @@ class VideoCompliancePipeline:
         profile = profile or self.settings.default_profile
         context = task_context if isinstance(task_context, TaskContext) else TaskContext(**dict(task_context or {}))
         resolved_selection = resolve_operator_selection(operator_selection, options)
+        text_only = options.get("detection_profile") == "text_only"
         downstream_options = {**options, **resolved_selection.picture_options()}
+        downstream_options.setdefault("skip_duplicate_frames", self.settings.skip_duplicate_frames)
+        downstream_options.setdefault("frame_difference_threshold", self.settings.frame_difference_threshold)
+        if text_only:
+            downstream_options.update(
+                picture_mode="ocr_text", enable_visual_safety_detection=False,
+                enable_visual_sensitive_object_detection=False, visual_sensitive_object_types=[],
+                visual_sensitive_object_operator_ids=[], visual_safety_operator_ids=[],
+                visual_safety_target_labels=[],
+            )
+            options.update(enable_clip_moderation=False, sam3_video_tracking_enabled=False)
         self.output_dir.mkdir(parents=True, exist_ok=True)
 
         job = VideoJob(tenant_id=tenant_id, source_uri=input_path, profile=profile, options=options)
@@ -138,6 +149,7 @@ class VideoCompliancePipeline:
             job.asset.normalized_uri = prepared_source
             job.asset.metadata.update({
                 "source_kind": sequence.source_kind,
+                "detection_profile": "text_only" if text_only else "full",
                 "fps": sequence.fps,
                 "total_duration_ms": sequence.total_duration_ms,
                 "has_native_audio": sequence.has_native_audio,
@@ -159,7 +171,7 @@ class VideoCompliancePipeline:
                 min_scene_duration_ms=int(options.get("scene_min_duration_ms", self.settings.scene_min_duration_ms)),
                 change_scores=change_scores,
             ) if detect_scenes else []
-            clip_windows = build_clip_windows(
+            clip_windows = [] if text_only else build_clip_windows(
                 sequence.frames,
                 scene_windows,
                 max_window_ms=int(options.get("clip_window_ms", self.settings.clip_window_ms)),
@@ -174,6 +186,7 @@ class VideoCompliancePipeline:
                 max_gap_ms=int(options.get("analysis_max_gap_ms", self.settings.analysis_max_gap_ms)),
                 scene_keyframes=int(options.get("analysis_scene_keyframes", self.settings.analysis_scene_keyframes)),
                 change_threshold=float(options.get("analysis_change_threshold", self.settings.analysis_change_threshold)),
+                local_change_enabled=bool(options.get("analysis_local_change_enabled", self.settings.analysis_local_change_enabled)),
             )
             write_jsonl(scene_windows, self.output_dir / "scene_manifest.jsonl")
             write_jsonl(clip_windows, self.output_dir / "clip_windows.jsonl")
@@ -229,12 +242,19 @@ class VideoCompliancePipeline:
                     "frame_id": frame.frame_id,
                     "frame_index": frame.frame_index,
                     "pts_ms": frame.pts_ms,
+                    "pts": frame.metadata.get("pts"),
+                    "time_base": frame.metadata.get("time_base"),
+                    "timing_source": frame.metadata.get("timing_source", sequence.source_kind),
                     "duration_ms": frame.metadata.get("duration_ms", 0),
                     "route": frame_job.route.value if frame_job.route else None,
                     "decision": frame_job.policy_result.decision.value if frame_job.policy_result else None,
                     "reason_codes": frame_job.policy_result.reason_codes if frame_job.policy_result else [],
                     "findings": len(frame_job.findings),
                     "analysis_hash": frame.metadata.get("analysis_hash", ""),
+                    "frame_sha256": frame.metadata.get("frame_sha256", ""),
+                    "picture_job_id": frame_job.job_id,
+                    "evidence_frame_id": frame.metadata.get("evidence_frame_id", frame.frame_id),
+                    "picture_evidence_exact": frame.metadata.get("picture_evidence_exact"),
                     "analysis_selected": bool(frame.metadata.get("analysis_selected", False)),
                     "analysis_reasons": frame.metadata.get("analysis_reasons", []),
                     "picture_api_submitted": bool(frame.metadata.get("picture_api_submitted", False)),
@@ -362,6 +382,9 @@ class VideoCompliancePipeline:
                 operator_selection=resolved_selection.selection,
                 preserved_targets=job.preserved_training_targets,
                 incomplete_stages=incomplete_stages,
+                upstream_reviews=tuple(
+                    code for code in job.policy_result.reason_codes if code in {"PICTURE_REVIEW", "AUDIO_REVIEW"}
+                ),
             )
             job.action_plan = build_action_plan(job.risk_annotations, job.governance_result, context, options=options)
             review_queue = build_review_queue(job.risk_annotations, job.governance_result, job.action_plan)
@@ -378,6 +401,7 @@ class VideoCompliancePipeline:
                 media_observation=media_observation.snapshot(),
             )
             write_jsonl(review_queue, self.output_dir / "review_queue.jsonl")
+            quality_report["detection_profile"] = job.asset.metadata["detection_profile"]
             write_json(quality_report, self.output_dir / "quality_report.json")
             branch_status["policy"] = "completed"
             job.step_latencies["policy"] = (time.monotonic() - policy_start) * 1000
@@ -620,6 +644,10 @@ class VideoCompliancePipeline:
                 "_runtime_root_task_id": str(options.get("_runtime_root_task_id") or self.run_id),
                 "_runtime_parent_task_id": self.run_id,
             }
+            if isinstance(options.get("audio_redaction_enabled"), bool):
+                audio_overrides["audio_redaction_enabled"] = (
+                    options["audio_redaction_enabled"] and bool(options.get("render_redacted_asset", True))
+                )
             audio_decision, audio_output_dir, redacted_audio_path = run_audio_sidecar(
                 audio_path,
                 self.output_dir / "audio_work",
@@ -632,6 +660,10 @@ class VideoCompliancePipeline:
             if redacted_audio_path:
                 result.asset_metadata["redacted_audio_path"] = redacted_audio_path
             result.render_audio_path = _choose_audio_for_render(audio_path, redacted_audio_path, audio_decision)
+            if not result.render_audio_path:
+                result.asset_metadata["audio_render_source"] = "withheld"
+            else:
+                result.asset_metadata["audio_render_source"] = "redacted" if result.render_audio_path != audio_path else "original"
         except Exception as audio_exc:
             result.failure_reasons.append({
                 "code": "audio_sidecar_failed",
@@ -667,6 +699,7 @@ class VideoCompliancePipeline:
                 endpoint=str(options.get("clip_moderation_endpoint") or self.settings.clip_moderation_endpoint),
                 timeout_seconds=int(options.get("clip_moderation_timeout_seconds", self.settings.clip_moderation_timeout_seconds)),
                 max_frames=int(options.get("clip_moderation_max_frames", self.settings.clip_moderation_max_frames)),
+                static_reuse_enabled=bool(options.get("clip_static_reuse_enabled", self.settings.clip_static_reuse_enabled)),
                 max_workers=int(options.get("clip_moderation_max_workers", self.settings.clip_moderation_max_workers)),
                 confidence_threshold=float(options.get("clip_moderation_confidence_threshold", self.settings.clip_moderation_confidence_threshold)),
                 fail_on_error=bool(options.get("clip_moderation_fail_on_error", self.settings.clip_moderation_fail_on_error)),

@@ -717,6 +717,42 @@ def test_policy_opa_config_uses_local_privacy_safety_rules(settings: Settings) -
     assert decision.overall_decision.value == "allow"
 
 
+def test_silence_covers_exact_samples_between_audio_block_boundaries(settings: Settings, tmp_path: Path) -> None:
+    import wave
+
+    from audio.legacy_steps.k_audio_redaction import run
+    from audio.models.schemas import RedactionSpan, RenderStrategy
+
+    ffmpeg = shutil.which(settings.ffmpeg_bin) or shutil.which("ffmpeg")
+    if not ffmpeg:
+        pytest.skip("FFmpeg is required to check rendered audio")
+    rate = 16000
+    source = tmp_path / "stereo.wav"
+    frame = bytes([11, 9, 17, 5])
+    with wave.open(str(source), "wb") as output:
+        output.setparams((2, 2, rate, 0, "NONE", "not compressed"))
+        output.writeframes(frame * rate)
+    record = NormalizedAudioRecord(
+        source_id="sample", original_path=str(source), normalized_path=str(source),
+        sample_rate=rate, channels=2, duration_seconds=1.0,
+    )
+    spans = []
+    expected = bytearray(frame * rate)
+    for start, end in [(3200, 13440), (15001, 15017)]:
+        spans.append(RedactionSpan(
+            source_id=record.source_id, unit_id=str(start), start_time=start / rate, end_time=end / rate,
+            entity_type="PHONE", original_text="test", replacement="<PHONE>",
+        ))
+        expected[start * len(frame):end * len(frame)] = bytes((end - start) * len(frame))
+
+    config = settings.model_copy(update={"ffmpeg_bin": ffmpeg, "redaction_strategy": "silence"})
+    result, = run([record], spans, config, tmp_path)
+    assert result.render_strategy == RenderStrategy.SILENCE
+    with wave.open(result.redacted_audio_path, "rb") as rendered:
+        assert rendered.getparams()[:4] == (2, 2, rate, rate)
+        assert rendered.readframes(rate) == expected
+
+
 def test_legacy_audio_redaction_copy_strategy(settings: Settings, tmp_path: Path) -> None:
     from audio.legacy_steps.k_audio_redaction import run
     from audio.models.schemas import RedactionSpan, RenderStrategy

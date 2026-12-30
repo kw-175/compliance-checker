@@ -190,3 +190,21 @@ def test_analyze_frames_preserves_lineage_through_submission(setup, monkeypatch)
     assert all("platform_task_id" not in item for item in submitted)
     assert submitted[0]["idempotency_key"] == submitted[1]["idempotency_key"]
     assert submitted[0]["idempotency_key"] != submitted[2]["idempotency_key"]
+
+
+def test_translate_only_visual_safety_ids_before_admission(setup, monkeypatch):
+    from picture.domain.visual_safety import CHECKS
+    from video.domain.operators import CSA_LABELS
+
+    delivered = []
+
+    def send(request, timeout):
+        if request.method == "POST":
+            delivered.append(json.loads(request.data)["options"])
+        return result_for(request)
+
+    monkeypatch.setattr(api, "urlopen", send)
+    source = list(CSA_LABELS)
+    run(setup, visual_safety_operator_ids=source + ["VSA_001", "unknown"], content_safety_operator_ids=source)
+    assert delivered[0]["visual_safety_operator_ids"] == [c.id for c in CHECKS] + ["VSA_001", "unknown"]
+    assert delivered[0]["content_safety_operator_ids"] == list(CSA_LABELS)

@@ -59,6 +59,10 @@ def build_frame_risks(
                 if _risk_allowed(risk, operator_selection):
                     risks.append(risk)
         for finding in frame_job.findings:
+            if finding.reason_code == "OCR_LOCATION_INCOMPLETE" and finding.metadata.get("source") == "ocr_quality_guard":
+                # Kept in the frame manifest and picture review decision. It is
+                # a coverage problem, not an observation of harmful content.
+                continue
             risk = _risk_from_picture_finding(frame, frame_job, finding, asset_id)
             if _should_drop_frame_risk(risk):
                 continue
@@ -211,6 +215,7 @@ def _risk_from_picture_finding(
         span=_frame_span(frame),
         frame_ids=[frame.frame_id],
         regions=regions,
+        eligible_for_redaction=not metadata.get("ocr_contract") or metadata.get("ocr_redaction_approved") is True,
         text_span=finding.text_span,
         evidence_refs=[finding.finding_id, frame_job.job_id],
         provider=finding.provider,
@@ -453,6 +458,8 @@ def _regions_from_finding(frame: FrameReference, finding: PictureFinding) -> lis
         "bbox": region.bbox.model_dump(mode="json"),
         "confidence": region.confidence,
         "source": str(evidence.get("source") or metadata.get("source") or finding.provider or "picture_frame_detection"),
+        "picture_evidence_exact": frame.metadata.get("picture_evidence_exact"),
+        "evidence_frame_id": frame.metadata.get("evidence_frame_id", frame.frame_id),
         "localization_status": str(evidence.get("localization_status") or metadata.get("localization_status") or ""),
         "mask_quality_score": evidence.get("mask_quality_score", metadata.get("mask_quality_score")),
         "instance_label_zh": str(evidence.get("entity_label_zh") or metadata.get("entity_label_zh") or metadata.get("object_name_zh") or finding.label or ""),

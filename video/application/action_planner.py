@@ -87,12 +87,10 @@ def _operation_for_risk(risk: VideoRiskAnnotation, task_context: TaskContext) ->
     category = risk.category
     if category.startswith("content."):
         return ""
-    if category == "privacy.face":
-        return "gaussian_blur"
-    if category in {"privacy.qr_code", "privacy.barcode", "privacy.id_card", "privacy.phone", "privacy.address", "privacy.screen_sensitive"}:
-        return "black_box"
     if risk.source_modality == "audio" and category.startswith("privacy."):
         return "mute"
+    if category == "privacy.face":
+        return "gaussian_blur"
     if category.startswith("privacy."):
         return "black_box"
     return ""

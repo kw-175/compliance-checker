@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import re
 import shutil
 import wave
 from collections import Counter
@@ -16,6 +17,7 @@ from PIL import Image
 
 from audio.config.settings import get_settings as get_audio_settings
 from audio.models.schemas import Decision as AudioDecision
+from audio.models.schemas import RenderStrategy
 from audio.pipeline import AudioCompliancePipeline
 from audio.text_api_bridge import AudioTextApiBridgeExecutor
 from audio.steps import load_jsonl, run_command
@@ -26,6 +28,7 @@ from picture.domain.models import BBox, PictureFinding, PictureJob, RedactionOpe
 from picture.providers.redaction.opencv_redactor import OpenCVRedactor
 from video.application.media_observation import MediaObservation
 from video.application.picture_api_client import PictureApiConfig, PictureComplianceApiClient
+from video.application.scene_sampling import frame_digest, only_codec_noise
 from video.domain.enums import VideoDecisionType, VideoRouteType
 from video.domain.models import FrameReference, TimeSpan, VideoActionPlan, VideoFinding, VideoPolicyResult, VideoSegment
 
@@ -236,7 +239,7 @@ def _load_from_video_container(
             "-i",
             str(source),
             "-vf",
-            f"select=not(mod(n\\,{frame_stride}))",
+            f"select=not(mod(n\\,{frame_stride})),showinfo",
             "-vsync",
             "vfr",
             str(pattern),
@@ -268,17 +271,27 @@ def _load_from_video_container(
 
     frame_refs: list[FrameReference] = []
     durations: list[int] = []
-    pts_ms = 0
+    # Read presentation times from the same FFmpeg pass as the PNGs. A
+    # partial log cannot be zipped onto files: one dropped entry shifts all masks.
+    native = _decoded_timeline(getattr(result, "stderr", "") or "", len(extracted), total_duration_ms)
+    if native:
+        timestamps, ticks, time_base = native
+    else:
+        timestamps = [index * sampled_frame_duration_ms for index in range(len(extracted))]
+    end_ms = total_duration_ms or timestamps[-1] + sampled_frame_duration_ms
     for index, path in enumerate(extracted):
-        duration_ms = sampled_frame_duration_ms
-        frame_refs.append(FrameReference(frame_index=index, pts_ms=pts_ms, image_uri=str(path.resolve()), metadata={"source_index": index * frame_stride, "duration_ms": duration_ms, "source_path": str(source.resolve()), "sample_frame_stride": frame_stride, "sample_fps": sample_fps}))
+        pts_ms = timestamps[index]
+        next_ms = timestamps[index + 1] if index + 1 < len(timestamps) else end_ms
+        duration_ms = max(1, next_ms - pts_ms)
+        info = {
+            "source_index": index * frame_stride, "duration_ms": duration_ms,
+            "source_path": str(source.resolve()), "sample_frame_stride": frame_stride, "sample_fps": sample_fps,
+            "timing_source": "ffmpeg_pts" if native else "estimated_fps",
+        }
+        if native:
+            info.update(pts=ticks[index], time_base=time_base)
+        frame_refs.append(FrameReference(frame_index=index, pts_ms=pts_ms, image_uri=str(path.resolve()), metadata=info))
         durations.append(duration_ms)
-        pts_ms += duration_ms
-
-    if total_duration_ms > 0 and durations:
-        assigned = sum(durations[:-1])
-        durations[-1] = max(1, total_duration_ms - assigned) if len(durations) > 1 else max(1, total_duration_ms)
-        frame_refs[-1].metadata["duration_ms"] = durations[-1]
 
     return SequenceBundle(
         "video_container",
@@ -291,6 +304,21 @@ def _load_from_video_container(
         bool(metadata.get("has_audio", False)),
         media_info=metadata,
     )
+
+
+def _decoded_timeline(log: str, count: int, duration_ms: int) -> tuple[list[int], list[int], str] | None:
+    bases = re.findall(r"\[Parsed_showinfo_[^\]]+\]\s+config in time_base:\s*(\d+)/(\d+)", log)
+    rows = re.findall(r"\[Parsed_showinfo_[^\]]+\]\s+n:\s*(\d+)\s+pts:\s*(-?\d+)", log)
+    if len(bases) != 1 or len(rows) != count or not rows:
+        return None
+    numerator, denominator = map(int, bases[0])
+    if not numerator or not denominator or any(int(row[0]) != index for index, row in enumerate(rows)):
+        return None
+    ticks = [int(row[1]) for row in rows]
+    times = [round((tick - ticks[0]) * numerator * 1000 / denominator) for tick in ticks]
+    if any(a >= b for a, b in zip(times, times[1:])) or (duration_ms > 0 and times[-1] >= duration_ms):
+        return None
+    return times, ticks, f"{numerator}/{denominator}"
 
 
 def _parse_fraction(raw: str | None) -> float:
@@ -481,7 +509,8 @@ def analyze_frames(
         _attach_picture_api_observer(client, observer)
     client.check_health()
     skip_duplicates = bool(options.get("skip_duplicate_frames", True))
-    diff_threshold = float(options.get("frame_difference_threshold", 0.02) or 0.02)
+    threshold = options.get("frame_difference_threshold")
+    diff_threshold = 0.02 if threshold is None or threshold == "" else float(threshold)
     submission_frames = _select_submission_frames(candidate_frames, diff_threshold) if skip_duplicates else candidate_frames
     for frame in submission_frames:
         frame.metadata["picture_api_submitted"] = True
@@ -536,28 +565,31 @@ def _attach_picture_api_observer(client: object, observer: object) -> None:
 
 def _select_submission_frames(frames: list[FrameReference], difference_threshold: float) -> list[FrameReference]:
     selected: list[FrameReference] = []
-    first_frame_by_hash: dict[tuple[int, ...], str] = {}
+    first_by_digest: dict[str, FrameReference] = {}
     last_hash: tuple[int, ...] | None = None
     for frame in frames:
+        digest = frame.metadata.get("frame_sha256") or frame_digest(frame)
+        frame.metadata["frame_sha256"] = digest
+        if digest and digest in first_by_digest:
+            source = first_by_digest[digest]
+            frame.metadata.update(cached_from_frame_id=source.frame_id, cache_reason="exact_frame_hash",
+                                  analysis_hash=source.metadata.get("analysis_hash", ""))
+            continue
+
         current_hash = _average_hash(Path(frame.image_uri))
         if current_hash is not None:
             frame.metadata["analysis_hash"] = _hash_to_hex(current_hash)
-            cached_from = first_frame_by_hash.get(current_hash)
-            if cached_from:
-                frame.metadata["cached_from_frame_id"] = cached_from
-                frame.metadata["cache_reason"] = "exact_frame_hash"
-                continue
-        if last_hash is not None and current_hash is not None:
+        if difference_threshold > 0 and last_hash is not None and current_hash is not None:
             distance = _hash_distance(last_hash, current_hash)
-            if distance <= difference_threshold:
-                frame.metadata["cached_from_frame_id"] = selected[-1].frame_id if selected else ""
-                frame.metadata["cache_reason"] = "similar_previous_frame"
-                frame.metadata["cache_distance"] = distance
+            # A thumbnail collision can still hide a changed phone number or QR code.
+            if distance <= difference_threshold and only_codec_noise(selected[-1], frame):
+                frame.metadata.update(cached_from_frame_id=selected[-1].frame_id,
+                                      cache_reason="similar_previous_frame", cache_distance=distance)
                 continue
         selected.append(frame)
-        if current_hash is not None:
-            first_frame_by_hash.setdefault(current_hash, frame.frame_id)
-            last_hash = current_hash
+        last_hash = current_hash
+        if digest:
+            first_by_digest[digest] = frame
     return selected
 
 
@@ -596,26 +628,26 @@ def _expand_cached_frame_results(
     }
     frame_by_id = {frame.frame_id: frame for frame in all_frames}
 
-    def _resolve(frame: FrameReference) -> PictureJob | None:
-        current_id = frame.frame_id
+    def _resolve(frame: FrameReference) -> FrameReference:
+        current = frame
         visited: set[str] = set()
-        while current_id and current_id not in visited:
-            visited.add(current_id)
-            result = result_by_frame_id.get(current_id)
-            if result is not None:
-                return result
-            current = frame_by_id.get(current_id)
-            current_id = str(current.metadata.get("cached_from_frame_id") or "") if current else ""
-        return None
+        while current.frame_id not in result_by_frame_id:
+            source_id = current.metadata.get("cached_from_frame_id")
+            if source_id not in frame_by_id or source_id in visited:
+                raise RuntimeError(f"Missing picture evidence for sampled frame {frame.frame_index}")
+            visited.add(source_id)
+            current = frame_by_id[source_id]
+        return current
 
     expanded: list[PictureJob] = []
-    last_result: PictureJob | None = None
     for frame in all_frames:
-        result = _resolve(frame) or last_result
-        if result is None:
-            continue
-        expanded.append(result)
-        last_result = result
+        source = _resolve(frame)
+        frame.metadata["evidence_frame_id"] = source.frame_id
+        digest = frame.metadata.get("frame_sha256")
+        frame.metadata["picture_evidence_exact"] = (
+            source is frame or bool(digest and digest == source.metadata.get("frame_sha256"))
+        )
+        expanded.append(result_by_frame_id[source.frame_id])
     return expanded
 
 
@@ -724,13 +756,18 @@ def aggregate_policy(frame_jobs: list[PictureJob], profile: str, audio_decision:
         reason_codes.extend(frame_job.policy_result.reason_codes)
         if frame_job.policy_result.decision == PictureDecisionType.DROP:
             decision = VideoDecisionType.DROP
-        elif frame_job.policy_result.decision == PictureDecisionType.PASS_REDACTED and decision != VideoDecisionType.DROP:
+        elif frame_job.policy_result.decision == PictureDecisionType.REVIEW:
+            reason_codes.append("PICTURE_REVIEW")
+            if decision != VideoDecisionType.DROP:
+                decision = VideoDecisionType.REVIEW
+        elif frame_job.policy_result.decision == PictureDecisionType.PASS_REDACTED and decision == VideoDecisionType.PASS_RAW:
             decision = VideoDecisionType.PASS_REDACTED
     if audio_decision in {AudioDecision.REJECT, AudioDecision.QUARANTINE}:
         decision = VideoDecisionType.DROP
         reason_codes.append(f"AUDIO_{audio_decision.value.upper()}")
-    elif audio_decision == AudioDecision.REVIEW and decision != VideoDecisionType.DROP:
-        decision = VideoDecisionType.PASS_REDACTED
+    elif audio_decision == AudioDecision.REVIEW:
+        if decision != VideoDecisionType.DROP:
+            decision = VideoDecisionType.REVIEW
         reason_codes.append("AUDIO_REVIEW")
     deduped: list[str] = []
     seen: set[str] = set()
@@ -760,19 +797,38 @@ def render_sequence_outputs(
         preview_dir.mkdir(parents=True, exist_ok=True)
     compliant_paths: list[str] = []
     preview_paths: list[str] = []
+    rendered: dict[tuple, str] = {}
     for frame, frame_job in zip(sequence.frames, frame_jobs):
         frame_path = Path(frame.image_uri)
-        compliant_target = compliant_dir / frame_path.name
-        preview_target = preview_dir / frame_path.name
-        compliant_source = _resolve_artifact_path(frame_job.compliant_image_uri) if frame_job.compliant_image_uri else frame.image_uri
-        shutil.copy2(compliant_source, compliant_target)
-        _apply_track_redactions(compliant_target, frame, action_plan)
-        compliant_paths.append(str(compliant_target))
+        operations = []
+        if action_plan and action_plan.operations:
+            operations = _frame_redaction_operations(frame_path, frame, action_plan)
+        source = preview = frame.image_uri
+        applied = [op for op in frame_job.redaction_operations if op.applied]
+        if frame.metadata.get("picture_evidence_exact", True):
+            if frame_job.compliant_image_uri:
+                source = _resolve_artifact_path(frame_job.compliant_image_uri)
+            if frame_job.overlay_image_uri:
+                preview = _resolve_artifact_path(frame_job.overlay_image_uri)
+        elif applied:
+            # A propagated face box can be blurred on the current pixels. An
+            # audited OCR polygon or mask belongs only to its measured image.
+            if all(op.metadata.get("source_category") == "face" and not op.region.mask_path for op in applied):
+                operations = [op.model_copy(deep=True) for op in applied] + operations
+            elif frame_job.compliant_image_uri:
+                source = preview = _resolve_artifact_path(frame_job.compliant_image_uri)
+
+        compliant_ops = operations
+        text_actions = [op for op in frame_job.redaction_operations if op.metadata.get("ocr_contract")]
+        if source != frame.image_uri and text_actions and all(
+            op.applied and op.metadata.get("execution_status") == "applied" for op in text_actions
+        ):
+            # Picture has already applied the exact text polygon. Do not widen
+            # it to a padded tracking rectangle a second time.
+            compliant_ops = [op for op in operations if op.metadata.get("modality") != "ocr_text"]
+        compliant_paths.append(_render_frame(source, compliant_dir / frame_path.name, compliant_ops, rendered))
         if render_preview:
-            preview_source = _resolve_artifact_path(frame_job.overlay_image_uri) if frame_job.overlay_image_uri else frame.image_uri
-            shutil.copy2(preview_source, preview_target)
-            _apply_track_redactions(preview_target, frame, action_plan)
-            preview_paths.append(str(preview_target))
+            preview_paths.append(_render_frame(preview, preview_dir / frame_path.name, operations, rendered))
     if sequence.source_kind == "video_container":
         compliant_video = output_dir / "compliant_video.mp4"
         if compose_video_container(compliant_paths, sequence.frame_durations_ms, compliant_video, ffmpeg_bin, audio_path):
@@ -794,7 +850,7 @@ def render_sequence_outputs(
 
 
 def compose_video_container(frame_paths: list[str], durations_ms: list[int], output_path: Path, ffmpeg_bin: str = "ffmpeg", audio_path: str | None = None) -> bool:
-    if not frame_paths:
+    if not frame_paths or len(frame_paths) != len(durations_ms):
         return False
     concat_path = output_path.parent / (output_path.stem + "_concat.txt")
     concat_path.parent.mkdir(parents=True, exist_ok=True)
@@ -802,16 +858,22 @@ def compose_video_container(frame_paths: list[str], durations_ms: list[int], out
     for frame_path, duration_ms in zip(frame_paths, durations_ms):
         escaped = str(Path(frame_path).resolve()).replace("'", "'\\''")
         lines.append(f"file '{escaped}'")
+        lines.append("option framerate 1000")
         lines.append(f"duration {max(1, duration_ms) / 1000.0:.6f}")
-    last_path = str(Path(frame_paths[-1]).resolve()).replace("'", "'\\''")
-    lines.append(f"file '{last_path}'")
     concat_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     command = [ffmpeg_bin, "-y", "-f", "concat", "-safe", "0", "-i", str(concat_path)]
     if audio_path and Path(audio_path).exists():
         command.extend(["-i", audio_path])
-    command.extend(["-c:v", "libx264", "-pix_fmt", "yuv420p", "-movflags", "+faststart"])
+    # PNG input normally quantizes times to 1/25s. Keep millisecond PTS and
+    # assign the final packet's duration explicitly instead of appending a frame.
+    last_duration = max(1, durations_ms[-1])
+    command.extend([
+        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-movflags", "+faststart",
+        "-fps_mode", "vfr", "-enc_time_base:v", "1:1000", "-video_track_timescale", "1000", "-bf", "0",
+        "-bsf:v", f"setts=duration='if(eq(N,{len(frame_paths)-1}),{last_duration},DURATION)'",
+    ])
     if audio_path and Path(audio_path).exists():
-        command.extend(["-c:a", "aac", "-shortest"])
+        command.extend(["-c:a", "aac", "-t", f"{sum(durations_ms) / 1000.0:.6f}"])
     else:
         command.append("-an")
     command.append(str(output_path))
@@ -823,13 +885,14 @@ def _resolve_artifact_path(uri: str) -> str:
     return uri.replace("local://", "") if uri.startswith("local://") else uri
 
 
-def _apply_track_redactions(image_path: Path, frame: FrameReference, action_plan: VideoActionPlan | None) -> None:
-    if action_plan is None or not action_plan.operations:
-        return
-    operations = _frame_redaction_operations(image_path, frame, action_plan)
+def _render_frame(source: str, target: Path, operations: list[RedactionOperation], rendered: dict[tuple, str]) -> str:
     if not operations:
-        return
-    OpenCVRedactor().redact(str(image_path), operations, str(image_path))
+        return source
+    # Rendering only depends on input pixels, ordered regions and their modes.
+    key = (source, tuple((op.mode, op.region.model_dump_json()) for op in operations))
+    if key not in rendered:
+        rendered[key] = OpenCVRedactor().redact(source, operations, str(target))
+    return rendered[key]
 
 
 def _frame_redaction_operations(image_path: Path, frame: FrameReference, action_plan: VideoActionPlan) -> list[RedactionOperation]:
@@ -857,6 +920,7 @@ def _frame_redaction_operations(image_path: Path, frame: FrameReference, action_
                     mode=mode,
                     metadata={
                         "video_operation_id": plan_op.operation_id,
+                        "modality": plan_op.modality,
                         "track_id": plan_op.track_id or "",
                         "pts_ms": int(point.get("pts_ms", frame.pts_ms) or frame.pts_ms),
                         "source": str(point.get("source") or "track_redaction"),
@@ -879,7 +943,8 @@ def _frame_redaction_operations(image_path: Path, frame: FrameReference, action_
                             mask_path=str(region.get("mask_path") or ""),
                         ),
                         mode=mode,
-                        metadata={"video_operation_id": plan_op.operation_id, "track_id": plan_op.track_id or "", "source": "operation_region"},
+                        metadata={"video_operation_id": plan_op.operation_id, "modality": plan_op.modality,
+                                  "track_id": plan_op.track_id or "", "source": "operation_region"},
                     )
                 )
     return operations
@@ -1047,6 +1112,7 @@ def run_audio_sidecar(audio_path: str, work_dir: Path, config_overrides: dict[st
         manifest_path = pipeline_output_dir / "31_redacted_audio_manifest.jsonl"
     if manifest_path.exists():
         records = load_jsonl(manifest_path)
-        if records:
+        # The local renderer records a copy fallback when FFmpeg fails.
+        if records and records[0].get("render_strategy") != RenderStrategy.COPY.value:
             redacted_audio_path = records[0].get("redacted_audio_path")
     return decision, pipeline_output_dir, redacted_audio_path

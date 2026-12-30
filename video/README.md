@@ -84,8 +84,8 @@
 视频级策略会把音轨结果折叠到最终决策中：
 
 - `ALLOW` 不升级风险
-- `REVIEW` 会把视频整体提升到 `pass_redacted`
-- `REJECT / QUARANTINE` 会把视频整体提升到 `drop`
+- `REVIEW` 会把视频整体提升到 `review`，即使局部脱敏成功也保留人工复核
+- `REJECT / QUARANTINE` 会把视频整体提升到 `drop`。音频 API 桥接层将报告中的 `quarantine` 映射为 `REVIEW`
 
 ## 5. 模块结构
 
@@ -143,7 +143,7 @@ video/
 - 正式视频容器：
   - 用 `ffprobe` 获取 fps、duration、codec、是否有音轨
   - 用 `ffmpeg` 结合 `select=not(mod(n,stride))` 做抽帧
-  - 为采样帧构造时间戳和持续时长
+  - 在同一次解码中用 `showinfo` 读取采样帧 PTS，按相邻时间差计算持续时长，末帧对齐容器时长
 
 当设置 `max_frames` 时，系统会自动增大 stride，在整个视频时段上均匀取样；不会再只截取开头的前 N 帧。
 
@@ -155,7 +155,7 @@ video/
 
 - 1 FPS 基线覆盖，最大分析间隔 1000 ms
 - 每个场景均匀选择最多 3 个关键帧
-- 相邻缩略图差异超过阈值时追加变化帧
+- 相邻缩略图差异超过阈值或原图出现局部高对比度变化时追加检测帧
 - 首帧和尾帧始终进入分析计划
 
 `analyze_frames()` 只对这些计划帧调用图片合规 API，而不是在视频进程内直接加载 `picture` pipeline。未选择的帧通过 `cached_from_frame_id` 复用之前的检测结果，仍保持与完整采样时间轴一一对齐。视频服务要求图片合规 API 可访问，默认地址为 `http://127.0.0.1:19012`。
@@ -211,9 +211,9 @@ video/
 `aggregate_policy()` 采用保守策略：
 
 - 任何帧被 `picture` 判成 `drop`，视频整体 `drop`
-- 任意帧需要脱敏，则视频整体 `pass_redacted`
-- sidecar/native 音轨若为 `reject/quarantine`，视频整体 `drop`
-- sidecar/native 音轨若为 `review`，视频整体 `pass_redacted`
+- 音频分支返回 `REJECT` 或 `QUARANTINE` 时视频整体 `drop`
+- 图片或音频分支要求复核时视频整体 `review`，优先保留已有的 `drop`
+- 其余情况下，任意帧需要脱敏时视频整体 `pass_redacted`
 
 实际执行中出现音频、图片、片段审核或 SAM3 跟踪分支不完整时，交付快照记录 `partial`，统一报告给出可信等级和原因，治理决策至少要求人工复核。原有 `drop` 和 `reject` 保持优先。开启 `fail_on_audio_error` 时，音轨提取或分析失败会终止任务。
 
@@ -263,6 +263,8 @@ video/
 - `VIDEO_ANALYSIS_MAX_GAP_MS`
 - `VIDEO_ANALYSIS_SCENE_KEYFRAMES`
 - `VIDEO_ANALYSIS_CHANGE_THRESHOLD`
+- `VIDEO_ANALYSIS_LOCAL_CHANGE_ENABLED`
+- `VIDEO_CLIP_STATIC_REUSE_ENABLED`
 - `VIDEO_SCENE_DETECTION_ENABLED`
 - `VIDEO_SCENE_CHANGE_THRESHOLD`
 - `VIDEO_CLIP_WINDOW_MS`
@@ -303,6 +305,16 @@ video/
 - `enable_audio_sidecar`: 是否尝试处理 sidecar 音轨
 - `extract_native_audio`: 是否对视频容器抽取内嵌音轨
 - `ffmpeg_bin / ffprobe_bin`: FFmpeg 工具路径
+
+### 检测范围与帧复用
+
+任务默认使用 `options.detection_profile="full"`。仅审核画面文字和音轨时可传 `"text_only"`，保留 OCR、音轨转写及其文本审核，跳过画面物体、视觉安全、片段行为和 SAM3 跟踪。顶层 `profile` 选择治理策略。
+
+- `audio_redaction_enabled` 可随视频任务传入。设为 `true` 时，渲染衍生视频会使用音频模块按审核时间段生成的脱敏音轨。未指定时沿用音频服务配置。音轨需复核且缺少可用脱敏音频时，输出视频会移除该音轨，任务保留复核状态。
+- `analysis_local_change_enabled` 默认开启，在采样时间线上补查局部明显变化，例如短时字幕和号码变化。覆盖范围受 `sample_fps` 和 `max_frames` 限制。
+- `skip_duplicate_frames` 控制图片任务复用。整帧 SHA-256 相同时可跨时段复用。相似帧还需通过原分辨率像素差检查，设置 `frame_difference_threshold=0` 可仅复用完全相同的候选帧。
+- `clip_static_reuse_enabled` 默认开启。全窗口采样图像完全相同时只传一张图。无风险结果可在本次任务内相同静态窗口复用，审计记录包含 `reused_from_window_id`。风险或失败窗口独立审核。
+- `frame_manifest.jsonl` 可通过 `picture_job_id` 回查图片结论，通过 `pts`、`time_base` 和 `timing_source` 检查时间来源。解码时间序列缺失或异常时按帧率估算，并标记 `estimated_fps`。
 
 ## 9. 运行方式
 

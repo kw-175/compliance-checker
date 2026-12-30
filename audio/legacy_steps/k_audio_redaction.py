@@ -27,8 +27,10 @@ def _select_strategy(settings: Settings) -> RenderStrategy:
 
 
 def _render_silence(record: NormalizedAudioRecord, spans: list[RedactionSpan], target_path: Path, settings: Settings) -> bool:
-    # 通过 ffmpeg volume filter 在敏感区间静音。
-    filters = [f"volume=enable='between(t,{span.start_time},{span.end_time})':volume=0" for span in spans]
+    # volume 的时间条件按音频块生效，可能漏掉敏感片段的开头。按采样点处理 [start, end)。
+    masked = "+".join(
+        f"between(n,round({span.start_time}*s),round({span.end_time}*s)-1)" for span in spans
+    )
     result = run_command(
         [
             settings.ffmpeg_bin,
@@ -36,7 +38,7 @@ def _render_silence(record: NormalizedAudioRecord, spans: list[RedactionSpan], t
             "-i",
             record.normalized_path,
             "-af",
-            ",".join(filters),
+            f"aeval='if({masked},0,val(ch))':c=same",
             str(target_path),
         ],
         timeout=600,

@@ -38,13 +38,36 @@ def enrich_with_sam3_video_tracking(
     external capability. If the endpoint is unavailable, the caller can keep
     the existing sampled-frame/Iou interpolation path.
     """
-    candidates = _tracking_candidates(risks)
+    # OCR boxes describe a specific text occurrence. Tracking them past the
+    # next subtitle change can create masks where that text is already gone.
+    fully_observed = all(frame.metadata.get("picture_evidence_exact") for frame in frames)
+    frame_by_id = {frame.frame_id: frame for frame in frames}
+    candidates = []
+    covered = 0
+    for risk in _tracking_candidates(risks):
+        if risk.source_modality == "ocr_text":
+            risk.metadata["tracking_backend"] = "ocr_frame_regions"
+            covered += 1
+            continue
+        # A stationary object on a repeated slide already has a measured
+        # position on every occurrence. Do not propagate it into other slides.
+        if fully_observed and risk.source_modality == "visual" and risk.category.startswith("privacy."):
+            ids = {region.get("frame_id") for region in risk.regions if region.get("bbox")}
+            digests = {frame_by_id[key].metadata.get("frame_sha256") for key in ids if key in frame_by_id}
+            if len(digests) != 1 or not all(digests) or ids != set(risk.frame_ids):
+                candidates.append(risk)
+                continue
+            risk.metadata["tracking_backend"] = "identical_frame_regions"
+            covered += 1
+            continue
+        candidates.append(risk)
     report: dict[str, Any] = {
         "enabled": True,
         "applied": False,
         "backend": "sam3_video_tracker",
         "endpoint": _join_url(config.base_url, config.endpoint),
         "candidate_count": len(candidates),
+        "covered_without_tracking": covered,
         "updated_risk_count": 0,
         "point_count": 0,
     }

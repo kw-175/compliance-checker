@@ -17,14 +17,20 @@ def enrich_risk_tracks(
     frame_by_id = {frame.frame_id: frame for frame in frames}
     for risk in risks:
         bbox_series = _bbox_series(risk, frame_by_id)
-        interpolated = _interpolate_bbox_series(bbox_series, frames, risk.span.start_ms, risk.span.end_ms, gap_tolerance_ms)
+        if risk.source_modality == "visual" and risk.category.startswith("privacy."):
+            bbox_series = _corroborated_points(bbox_series, frame_by_id)
+        tracking_backend = str(risk.metadata.get("tracking_backend") or "sam3_image_iou_interpolation")
+        interpolated = []
+        if risk.source_modality != "ocr_text" and tracking_backend != "identical_frame_regions":
+            interpolated = _interpolate_bbox_series(
+                bbox_series, frames, risk.span.start_ms, risk.span.end_ms, gap_tolerance_ms,
+            )
         display_span = _display_span(risk, bbox_series, frame_by_id)
         temporal_precision = _temporal_precision(risk, bbox_series, frame_by_id)
         spatial_precision = _spatial_precision(risk, bbox_series)
         evidence_points = _evidence_points(risk, bbox_series, frame_by_id)
         redaction_series = _redaction_series(bbox_series, interpolated)
         mask_keyframes = _mask_keyframes(risk, frame_by_id)
-        tracking_backend = str(risk.metadata.get("tracking_backend") or "sam3_image_iou_interpolation")
         redaction_scope = _redaction_scope(risk, bbox_series, interpolated, mask_keyframes, tracking_backend)
         quality_flags = _track_quality_flags(risk, bbox_series, interpolated, redaction_scope, tracking_backend)
         if _has_blocking_quality_flags(quality_flags):
@@ -416,6 +422,29 @@ def _bbox_series(risk: VideoRiskAnnotation, frame_by_id: dict[str, FrameReferenc
     return series
 
 
+def _corroborated_points(series: list[dict[str, Any]], frames: dict[str, FrameReference]) -> list[dict[str, Any]]:
+    """Keep raw regions intact. One agreeing tracker box can support a measured box."""
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for point in series:
+        grouped.setdefault(point["frame_id"], []).append(point)
+    points = []
+    for frame_id, group in grouped.items():
+        tracked = [point for point in group if point["source"] == "sam3_video_tracker"]
+        if len(group) != 2 or len(tracked) != 1 or frame_id not in frames:
+            points.extend(group)
+            continue
+        primary = next(point for point in group if point is not tracked[0])
+        overlap = _bbox_iou(primary["bbox"], tracked[0]["bbox"])
+        if overlap < 0.75:
+            # Keep disagreements visible to the duplicate-point review guard.
+            points.extend(group)
+            continue
+        measured = frames[frame_id].metadata.get("picture_evidence_exact")
+        chosen = primary if measured else tracked[0]
+        points.append({**chosen, "corroborating_iou": round(overlap, 4)})
+    return points
+
+
 def _interpolate_bbox_series(
     bbox_series: list[dict[str, Any]],
     frames: list[FrameReference],
@@ -426,6 +455,8 @@ def _interpolate_bbox_series(
     if len(bbox_series) < 2:
         return []
     existing_frame_ids = {str(item.get("frame_id") or "") for item in bbox_series}
+    if all(frame.frame_id in existing_frame_ids for frame in frames):
+        return []
     interpolated: list[dict[str, Any]] = []
     for left, right in zip(bbox_series, bbox_series[1:]):
         left_time = int(left.get("pts_ms", 0) or 0)

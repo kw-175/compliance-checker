@@ -2,13 +2,62 @@
 
 from __future__ import annotations
 
+import hashlib
 from collections import Counter
 from pathlib import Path
 from typing import Any
 
-from PIL import Image
+from PIL import Image, ImageChops
 
 from video.domain.models import FrameReference
+
+_MIN_CHANGED_PIXELS = 4
+
+
+def frame_digest(frame: FrameReference) -> str:
+    """Identify the materialized sample. Never use a reduced thumbnail as proof of equality."""
+    try:
+        return hashlib.sha256(Path(frame.image_uri).read_bytes()).hexdigest()
+    except OSError:
+        return ""
+
+
+def _pixel_change(left: FrameReference, right: FrameReference) -> Image.Image | None:
+    try:
+        with Image.open(left.image_uri) as a, Image.open(right.image_uri) as b:
+            if a.size != b.size:
+                return None
+            difference = ImageChops.difference(a.convert("RGB"), b.convert("RGB"))
+    except OSError:
+        return None
+    red, green, blue = difference.split()
+    return ImageChops.lighter(ImageChops.lighter(red, green), blue)
+
+
+def only_codec_noise(left: FrameReference, right: FrameReference) -> bool:
+    """Guard thumbnail similarity against a changed glyph or small code."""
+    peak = _pixel_change(left, right)
+    return peak is not None and sum(peak.histogram()[25:]) < _MIN_CHANGED_PIXELS
+
+
+def _local_change(left: FrameReference, right: FrameReference) -> bool:
+    """Find localized edits on mostly stationary frames that a global mean dilutes."""
+    if not left.metadata["frame_sha256"] or not right.metadata["frame_sha256"]:
+        return True
+    if left.metadata["frame_sha256"] == right.metadata["frame_sha256"]:
+        return False
+    peak = _pixel_change(left, right)
+    if peak is None:
+        return True
+    # Ignore isolated codec speckles. Large moving regions remain on the
+    # regular visual-change and periodic sampling paths.
+    strong = peak.point([0] * 40 + [255] * 216)
+    bounds = strong.getbbox()
+    if not bounds:
+        return False
+    x1, y1, x2, y2 = bounds
+    return ((x2 - x1) * (y2 - y1) <= peak.width * peak.height * 0.55
+            and strong.histogram()[255] >= _MIN_CHANGED_PIXELS)
 
 
 def frame_change_scores(frames: list[FrameReference]) -> list[float]:
@@ -130,6 +179,7 @@ def build_adaptive_analysis_plan(
     max_gap_ms: int = 1000,
     scene_keyframes: int = 3,
     change_threshold: float = 0.12,
+    local_change_enabled: bool = True,
     change_scores: list[float] | None = None,
 ) -> tuple[list[FrameReference], dict[str, Any]]:
     """Select frames for heavyweight picture analysis while retaining timeline coverage.
@@ -142,6 +192,7 @@ def build_adaptive_analysis_plan(
         return [], _analysis_plan_report([], [], enabled, target_fps, max_gap_ms, {})
 
     for frame in frames:
+        frame.metadata["frame_sha256"] = frame_digest(frame)
         for key in (
             "analysis_selected",
             "analysis_reasons",
@@ -180,7 +231,12 @@ def build_adaptive_analysis_plan(
         interval_ms = min(interval_ms, max_gap_ms) if interval_ms else max_gap_ms
     if interval_ms > 0:
         last_pts = frames[0].pts_ms
-        for frame in frames[1:]:
+        for previous, frame in zip(frames, frames[1:]):
+            # On a variable-rate timeline the next sample may overshoot the
+            # maximum allowed gap. Take the preceding sample while still in range.
+            if max_gap_ms > 0 and frame.pts_ms - last_pts > max_gap_ms and previous.pts_ms > last_pts:
+                _select(previous, "gap_coverage")
+                last_pts = previous.pts_ms
             if frame.pts_ms - last_pts >= interval_ms:
                 _select(frame, "periodic_coverage")
                 last_pts = frame.pts_ms
@@ -200,6 +256,11 @@ def build_adaptive_analysis_plan(
         for index in range(1, len(frames)):
             if scores[index] >= change_threshold:
                 _select(frames[index], "visual_change")
+
+    if local_change_enabled:
+        for left, right in zip(frames, frames[1:]):
+            if right.frame_id not in reasons and _local_change(left, right):
+                _select(right, "local_change")
 
     selected = [frame for frame in frames if frame.frame_id in reasons]
     selected_ids = {frame.frame_id for frame in selected}

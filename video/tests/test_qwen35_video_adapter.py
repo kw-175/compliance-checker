@@ -71,3 +71,14 @@ def test_action_recognition_returns_events(monkeypatch: pytest.MonkeyPatch) -> N
 def test_build_chat_payload_requires_an_image() -> None:
     with pytest.raises(ValueError, match="At least one frame"):
         adapter.build_chat_payload({"frames": [], "task": "video"})
+
+
+def test_missing_events_is_not_cached_as_a_negative_verdict(monkeypatch):
+    async def malformed(*args, **kwargs):
+        return httpx.Response(200, request=httpx.Request("POST", "http://unused"),
+                              json={"choices": [{"message": {"content": "{}"}}]})
+
+    monkeypatch.setattr(adapter, "_post_chat", malformed)
+    with pytest.raises(adapter.HTTPException) as exc:
+        asyncio.run(adapter.action_recognition(_request_payload()))
+    assert exc.value.status_code == 502
