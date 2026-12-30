@@ -341,13 +341,14 @@ class OpenCVRedactor(Redactor):
         )
         return output_path
 
-    @staticmethod
-    def _record_render(operations: list[RedactionOperation], pixels: int) -> None:
+    def _record_render(self, operations: list[RedactionOperation], pixels: int) -> None:
         for op in operations:
             if op.applied:
                 op.metadata["image_redaction_union_pixels"] = pixels
                 if _audited(op):
                     op.metadata["execution_status"] = "applied"
+                    if op.mode == RedactionMode.SOLID_FILL:
+                        op.metadata["render_fill_rgb"] = list(self._fill_color)
 
     def render_overlay(
         self,

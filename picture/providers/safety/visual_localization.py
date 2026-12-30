@@ -10,7 +10,7 @@ import threading
 import time
 from PIL import Image, ImageChops, ImageFilter
 
-from picture.domain.visual_geometry import image_digest, measure
+from picture.domain.visual_geometry import image_digest, measure, prepare_candidate_mask
 from picture.domain.visual_safety import CONTRACT
 
 
@@ -85,7 +85,15 @@ def _candidate(finding, target, source):
 def _review_group(candidates, target, source, image_path, qwen, budget, size, digest, audit, seen):
     pending = []
     for finding in candidates:
-        geometry = measure(finding.region, *size)
+        try:
+            region, geometry = prepare_candidate_mask(
+                finding.region, size, target["check_ids"], Path(image_path).parent / "visual_candidate_masks",
+            )
+        except (ImportError, OSError, ValueError) as exc:
+            audit.append({"source": source, "result": "review_error", "error": type(exc).__name__})
+            continue
+        if region is not finding.region:
+            finding = finding.model_copy(update={"region": region})
         valid_score = math.isfinite(finding.score) and 0 <= finding.score <= 1
         row = {"source": source, "score": finding.score if valid_score else None,
                "bbox": finding.region.bbox.model_dump(), **geometry}
@@ -110,6 +118,16 @@ def _review_group(candidates, target, source, image_path, qwen, budget, size, di
         row.update(candidate_id=candidate_id, views=views)
         pending.append((finding, geometry, row))
 
+    def review_target(rows):
+        # A context crop boundary may lie inside the original image.
+        # Use the edge-specific prompt for a batch only when every mask
+        # in that batch touches the actual source boundary.
+        for _, info, _ in rows:
+            x, y, w, h = info["bbox"]
+            if x > 0 and y > 0 and x + w < size[0] and y + h < size[1]:
+                return target
+        return {**target, "touches_image_edge": True}
+
     batch = getattr(qwen, "verify_visual_candidates", None)
     # Six views in one request caused evidence to leak across candidates in
     # real-model checks. Keep two pairs together and review a third independently.
@@ -118,7 +136,7 @@ def _review_group(candidates, target, source, image_path, qwen, budget, size, di
     if batch_size:
         pairs = [{"candidate_id": row["candidate_id"], **row["views"]} for _, _, row in pending[:batch_size]]
         try:
-            reviewed = batch(pairs, target, timeout_seconds=budget.begin_call())
+            reviewed = batch(pairs, review_target(pending[:batch_size]), timeout_seconds=budget.begin_call())
             if isinstance(reviewed, dict):
                 responses = reviewed
         except Exception as exc:
@@ -136,7 +154,7 @@ def _review_group(candidates, target, source, image_path, qwen, budget, size, di
             try:
                 views = row["views"]
                 result = qwen.verify_visual_candidate(
-                    views["context_path"], views["object_path"], target, candidate_id=key,
+                    views["context_path"], views["object_path"], review_target([pending[index]]), candidate_id=key,
                     timeout_seconds=budget.begin_call(),
                 )
             except Exception as exc:
@@ -266,6 +284,7 @@ def localize(sam3, qwen, image_path, metadata, *, workers=3):
         accepted=_complete_candidates(accepted,audit)
         unexamined = unexamined or any(
             row.get('result') in {'review_budget_exhausted', 'review_error', 'candidate_changed_during_review'}
+            or (row.get('result') == 'accepted' and row.get('requires_hole_review'))
             or bool((row.get('review') or {}).get('review_error')) for row in audit)
         summary={'violation_id':target['violation_id'],'check_ids':target['check_ids'],
                  'review_required':not bool(accepted) or unexamined,'localization_status':'localized_by_sam3_mask' if accepted else 'unlocalized'}

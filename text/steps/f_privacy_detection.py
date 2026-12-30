@@ -712,7 +712,10 @@ def run(
                 )
                 distinct_types.add(risk_type)
 
-        findings = _post_process_findings(unit, _deduplicate(findings))
+        # Validate candidates before the final span deduplication. A spoken
+        # mobile candidate can share a span with a valid landline and then
+        # fail its mobile-only validation.
+        findings = _post_process_findings(unit, findings)
 
         combined_rule = combination_rules.get("combined_identity")
         if combined_rule:

@@ -1,10 +1,13 @@
-"""Check rendered pixels for residual machine-readable identifiers, without logging values."""
+"""Verify saved visual masks and machine-readable identifiers without logging values."""
 
 from __future__ import annotations
 
 import time
 from typing import Any
 
+from picture.domain.enums import RedactionMode
+from picture.domain.visual_geometry import measured_mask
+from picture.domain.visual_safety import CONTRACT as VISUAL_CONTRACT
 from picture.providers.ocr.finebox import MODEL_REVISION, _crop, rpc_recognize
 
 
@@ -12,10 +15,47 @@ def _canonical(value: str) -> str:
     return "".join(ch.casefold() for ch in value if ch.isalnum())
 
 
+def _verify_visual_masks(path: str, operations: list, result: dict[str, Any]) -> None:
+    """Check the actual saved pixels against the exact pre-approved mask."""
+    from PIL import Image, ImageChops
+
+    visual = [op for op in operations if op.metadata.get("visual_safety_contract") == VISUAL_CONTRACT]
+    if not visual:
+        return
+    try:
+        with Image.open(path) as source:
+            image = source.convert("RGB")
+    except (OSError, ValueError):
+        result["unverified"].extend(op.finding_id for op in visual)
+        return
+    for op in visual:
+        mask, geometry = measured_mask(op.region, *image.size)
+        review = op.metadata.get("visual_region_review") or {}
+        color = None
+        if op.mode == RedactionMode.BLACK_BOX:
+            color = (0, 0, 0)
+        elif op.mode == RedactionMode.SOLID_FILL:
+            color = op.metadata.get("render_fill_rgb")
+        if (mask is None or not op.applied or not color or not review.get("accepted")
+                or op.metadata.get("execution_status") != "applied"
+                or geometry["mask_digest"] != review.get("mask_digest")
+                or geometry["mask_digest"] != op.metadata.get("visual_mask_digest")):
+            result["unverified"].append(op.finding_id)
+            continue
+        bounds = mask.getbbox()
+        actual = image.crop(bounds)
+        expected = Image.new("RGB", actual.size, tuple(color))
+        actual.paste(expected, mask=ImageChops.invert(mask.crop(bounds)))
+        if ImageChops.difference(actual, expected).getbbox():
+            result["residual"].append(op.finding_id)
+        result["checked"] += 1
+
+
 def verify_render(
     path: str, findings: list, operations: list, *, socket_path: str, max_instances: int, timeout: float,
 ) -> dict[str, Any]:
     result = {"checked": 0, "residual": [], "unverified": []}
+    _verify_visual_masks(path, operations, result)
     codes = set()
     instances = {}
     applied = set()

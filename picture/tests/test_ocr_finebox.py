@@ -143,3 +143,87 @@ def test_image_budget_exhaustion_does_not_queue_inference(tmp_path):
     result=run(create_image(tmp_path),items,lambda *a:pytest.fail('budget expired'),timeout_seconds=1e-9)
     assert result['fallback_instances']==1
     assert items[0].metadata['ocr_finebox_status']=='fallback'
+
+
+def test_phone_box_cutting_a_digit_falls_back_to_original_ocr_instance(tmp_path):
+    from PIL import ImageDraw
+
+    image = create_image(tmp_path)
+    data = ocr(polygon=[[0, 0], [300, 0], [300, 40], [0, 40]])
+    items = bind_findings([finding()], data)
+    canvas = Image.open(image).copy()
+    ImageDraw.Draw(canvas).rectangle((128, 6, 148, 34), fill="black")
+    canvas.save(image)
+
+    def clipped(socket, png, timeout):
+        reply = response(socket, png, timeout)
+        assert 128 < reply['words'][-1]['polygon'][0][0] < 148
+        return reply
+
+    summary = run(image, items, clipped)
+    assert summary['fallback_instances'] == 1
+    assert 'phone_glyph_clipped' in items[0].metadata['ocr_finebox_reason']
+    assert build_redaction_operations(items, {})[0].region == items[0].region
+
+
+@pytest.mark.parametrize("reply_text,score,accept", [
+    ("64327985", .99, True), ("64327986", .99, False), ("64327985", .5, False),
+])
+def test_phone_separator_requires_exact_recrop(tmp_path, reply_text, score, accept):
+    import io
+    from PIL import ImageDraw
+
+    label, digits = "服务电话", "64327985"
+    raw = label + ": " + digits
+    line = [[0, 0], [300, 0], [300, 40], [0, 40]]
+    items = bind_findings([finding(digits, 6, 14)], ocr(raw, line))
+    image = create_image(tmp_path)
+    canvas = Image.open(image).copy()
+    draw = ImageDraw.Draw(canvas)
+    draw.rectangle((16, 6, 124, 34), fill="black")
+    draw.rectangle((141, 6, 287, 34), fill="black")
+    canvas.save(image)
+    calls = []
+
+    def recognize(socket, png, timeout):
+        w, h = Image.open(io.BytesIO(png)).size
+        calls.append(w)
+        if len(calls) == 1:
+            words = [{"text": label + "：", "polygon": [[0, 0], [125, 0], [125, 39], [0, 39]]},
+                     {"text": digits, "polygon": [[145, 0], [268, 0], [268, 39], [145, 39]]}]
+            return dict(text=label + "：" + digits, words=words, model_revision=MODEL_REVISION,
+                        score=.99, crop_width=w, crop_height=h)
+        return dict(text=reply_text, score=score, model_revision=MODEL_REVISION, crop_width=w, crop_height=h)
+
+    run(image, items, recognize)
+    assert len(calls) == 2 and calls[1] < calls[0]
+    op, = build_redaction_operations(items, {})
+    assert execution_region_matches(op.region, op.metadata, 400, 300)
+    if accept:
+        assert op.metadata["ocr_finebox_refinement"] == "verified_phone_suffix"
+        assert 124 < op.region.bbox.x < 141
+        assert op.region.bbox.x + op.region.bbox.w == 300
+    else:
+        assert op.region == items[0].region
+
+
+def test_nested_phone_must_be_contained_unique_and_verified(tmp_path):
+    import cv2
+    import io
+
+    digits = "64327985"
+    original = [[0, 0], [300, 0], [300, 100], [0, 100]]
+    inner = [[20, 54], [240, 57], [240, 94], [20, 93]]
+    row, = bind_findings([finding(digits, 0, 8)], ocr(digits, inner))
+    image = cv2.imread(str(create_image(tmp_path)))
+    def recognize(png):
+        w, h = Image.open(io.BytesIO(png)).size
+        return dict(model_revision=MODEL_REVISION, text=digits, score=.96, crop_width=w, crop_height=h)
+    assert finebox._nested_phone(digits, original, {"a": [row]}, image, recognize) == inner
+    assert finebox._nested_phone(digits, original, {"a": [row]}, image,
+                                 lambda png: dict(recognize(png), text="wrong")) is None
+    second, = bind_findings([finding(digits, 0, 8)], ocr(digits, [[10, 8], [220, 8], [220, 39], [10, 39]]))
+    assert finebox._nested_phone(digits, original, {"a": [row], "b": [second]}, image, recognize) is None
+    assert finebox._nested_phone(digits, inner, {"b": [second]}, image, recognize) is None
+    row.metadata["ocr_redaction_approved"] = False
+    assert finebox._nested_phone(digits, original, {"a": [row]}, image, recognize) is None

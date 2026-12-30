@@ -24,7 +24,7 @@ from video.application.operator_selection import resolve_operator_selection
 from video.application.redaction import render_redacted_derivative
 from video.application.risk_builder import build_audio_risks, build_frame_risks
 from video.application.picture_api_client import PictureApiConfig, PictureApiObservation
-from video.application.quality import build_quality_report, build_review_queue
+from video.application.quality import build_quality_report, build_review_queue, face_localization_reviews
 from video.application.scene_sampling import build_adaptive_analysis_plan, build_clip_windows, detect_scene_windows, frame_change_scores
 from video.application.sam3_video_tracker import Sam3VideoTrackerConfig, enrich_with_sam3_video_tracking
 from video.application.services import (
@@ -375,6 +375,11 @@ class VideoCompliancePipeline:
             if incomplete_stages and job.policy_result.decision != VideoDecisionType.DROP:
                 job.policy_result.decision = VideoDecisionType.REVIEW
                 job.policy_result.reason_codes.extend(f"INCOMPLETE_{stage.upper()}" for stage in incomplete_stages)
+            face_reviews = face_localization_reviews(job.findings, resolved_selection)
+            upstream_reviews = [code for code in job.policy_result.reason_codes
+                                if code in {"PICTURE_REVIEW", "AUDIO_REVIEW"}]
+            if face_reviews:
+                upstream_reviews.append("VISION_UNLOCALIZED_FACE")
             job.governance_result = evaluate_policy(
                 job.risk_annotations,
                 context,
@@ -382,10 +387,10 @@ class VideoCompliancePipeline:
                 operator_selection=resolved_selection.selection,
                 preserved_targets=job.preserved_training_targets,
                 incomplete_stages=incomplete_stages,
-                upstream_reviews=tuple(
-                    code for code in job.policy_result.reason_codes if code in {"PICTURE_REVIEW", "AUDIO_REVIEW"}
-                ),
+                upstream_reviews=tuple(upstream_reviews),
             )
+            if face_reviews:
+                job.governance_result.metadata["localization_reviews"] = face_reviews
             job.action_plan = build_action_plan(job.risk_annotations, job.governance_result, context, options=options)
             review_queue = build_review_queue(job.risk_annotations, job.governance_result, job.action_plan)
             quality_report = build_quality_report(
@@ -445,6 +450,12 @@ class VideoCompliancePipeline:
                 clip_moderation_audits,
                 incomplete_stages=incomplete_stages,
             )
+            if face_reviews:
+                if trust_level == TrustLevel.FULL:
+                    trust_level = TrustLevel.DEGRADED
+                degrade_summary += face_reviews[0]["reason"]
+                if len(face_reviews) > 1:
+                    degrade_summary += f"另有 {len(face_reviews) - 1} 个时间段需复核。"
             job.asset.metadata.update(trust_level=trust_level.value, degrade_summary=degrade_summary)
             compliance_output = export_governance_artifacts(
                 self.output_dir,

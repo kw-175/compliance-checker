@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import inspect
 import logging
+import math
 import re
 import time
 from typing import Any
@@ -371,8 +372,8 @@ def _plan_minimal_redaction(
         # 中文说明：人脸保留头部轮廓和姿态，只破坏眼鼻等身份识别核心区域。
         return [
             item(
-                "face_identity_core_blur",
-                _scale_region(finding.region, 0.18, 0.22, 0.64, 0.38),
+                "small_face_full_blur" if finding.metadata.get("small_face_confirmed") else "face_identity_core_blur",
+                _face_redaction_region(finding),
                 RedactionMode.GAUSSIAN_BLUR,
             )
         ]
@@ -450,6 +451,73 @@ def _plan_minimal_redaction(
             semantic_preserved=False,
         )
     ]
+
+
+def _face_landmarks(finding: PictureFinding, *, for_blur: bool = False) -> list[tuple[float, float]]:
+    # SCRFD returns two eyes, a nose and two mouth corners. MediaPipe uses
+    # one mouth center followed by two ears, which are not identity anchors.
+    points = finding.metadata.get("face_keypoints")
+    if not isinstance(points, (list, tuple)) or len(points) < 3:
+        return []
+    box = finding.region.bbox
+    result = []
+    # A profile nose may protrude slightly beyond a detector box. Use
+    # nearby evidence to protect pixels, never to relax identity matching.
+    pad_x, pad_y = (.10 * box.w, .10 * box.h) if for_blur else (0., 0.)
+    count = 4 if len(points) == 6 else 5
+    for point in points[:count]:
+        if not isinstance(point, (list, tuple)) or len(point) < 2:
+            return []
+        try:
+            x, y = float(point[0]), float(point[1])
+        except (TypeError, ValueError):
+            return []
+        if not (box.x - pad_x <= x <= box.x + box.w + pad_x
+                and box.y - pad_y <= y <= box.y + box.h + pad_y):
+            if for_blur:
+                continue
+            return []
+        result.append((x, y))
+    return result
+
+
+def _face_match(left: PictureFinding, right: PictureFinding) -> bool | None:
+    """Use corresponding features only when both detectors provided them."""
+    a, b = _face_landmarks(left), _face_landmarks(right)
+    if not a or not b:
+        return None
+    scale = min(left.region.bbox.w, left.region.bbox.h, right.region.bbox.w, right.region.bbox.h)
+
+    def center(points):
+        return tuple(sum(values) / len(values) for values in zip(*points))
+
+    # A profile can have two nearly coincident eye estimates. Compare the
+    # eye midpoint instead of assuming a common left/right convention.
+    return (math.dist(a[2], b[2]) <= .15 * scale
+            and math.dist(center(a[:2]), center(b[:2])) <= .20 * scale
+            and (min(len(a), len(b)) < 4 or math.dist(center(a[3:]), center(b[3:])) <= .20 * scale))
+
+
+def _face_redaction_region(finding: PictureFinding) -> RegionMask:
+    if finding.metadata.get("small_face_confirmed"):
+        return _scale_region(finding.region, 0, 0, 1, 1)
+    core = _scale_region(finding.region, .18, .22, .64, .38)
+    points = _face_landmarks(finding, for_blur=True)
+    if len(points) < 3:
+        return core
+    def span(start, stop, core_start, core_stop, coordinates, margin):
+        # Keep the minimum core and limit margins to the box. A protruding
+        # landmark itself must still fit in the renderer's half-open interval.
+        low, high = min(coordinates), max(coordinates)
+        left = max(start, min(core_start, low - margin))
+        right = min(stop, max(core_stop, high + margin))
+        return max(0, math.floor(min(left, low))), max(math.ceil(right), math.floor(high) + 1)
+
+    box, inner = finding.region.bbox, core.bbox
+    xs, ys = zip(*points)
+    x1, x2 = span(box.x, box.x + box.w, inner.x, inner.x + inner.w, xs, .10 * box.w)
+    y1, y2 = span(box.y, box.y + box.h, inner.y, inner.y + inner.h, ys, .09 * box.h)
+    return core.model_copy(update={"bbox": BBox(x=x1, y=y1, w=x2 - x1, h=y2 - y1)})
 
 
 def _scale_region(
@@ -581,7 +649,7 @@ def merge_findings(
     result: list[PictureFinding] = []
     for finding in all_findings:
         is_dup = False
-        for existing in result:
+        for index, existing in enumerate(result):
             if (finding.metadata or {}).get("visual_safety_contract") == "visual_safety_checks_v1" or (existing.metadata or {}).get("visual_safety_contract") == "visual_safety_checks_v1":
                 if finding.finding_id == existing.finding_id:
                     is_dup = True
@@ -596,6 +664,21 @@ def merge_findings(
                 continue
             if finding.region and existing.region:
                 iou = _compute_iou(finding.region.bbox, existing.region.bbox)
+                if (finding.finding_type == FindingType.VISION_OBJECT and finding.category == "face"
+                        and iou >= .40):
+                    same = _face_match(finding, existing)
+                    if same is False:
+                        continue
+                    if same:
+                        best = finding if finding.score > existing.score else existing
+                        detectors = dict.fromkeys(
+                            name for item in (existing, finding) for name in item.metadata.get("source_detectors", [])
+                        )
+                        result[index] = best.model_copy(update={
+                            "metadata": {**best.metadata, "source_detectors": list(detectors)},
+                        })
+                        is_dup = True
+                        break
                 if iou > dedup_iou_threshold:
                     # 中文说明：同一位置如果重复命中，保留 score 更高的那个结果。
                     if finding.score > existing.score:

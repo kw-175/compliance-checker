@@ -7,7 +7,7 @@ import picture.providers.ocr.paddleocr_vl as paddleocr_vl
 import picture.providers.safety.qwen35_vl as qwen35_vl
 from picture.application.services import build_redaction_operations, merge_findings, run_text_content_detection, suppress_code_adjacent_text_findings, suppress_textual_visual_findings
 from picture.application.orchestrator import PictureComplianceOrchestrator
-from picture.domain.enums import FindingType, RedactionMode, SafetyCategory
+from picture.domain.enums import DecisionType, FindingType, RedactionMode, SafetyCategory
 from picture.domain.models import BBox, OCRLayoutResult, OCRTextBlock, PictureFinding, PictureJob, PictureModerationResult, Polygon, RedactionOperation, RegionMask
 from picture.providers.text_compliance import _build_ocr_block_spans, _extract_findings, _isolated_ocr_name_findings, _map_text_to_region, run_text_pipeline_for_ocr
 from picture.providers.safety.qwen_sam3_fusion import QwenSAM3SafetyFusionModerator
@@ -2452,3 +2452,94 @@ def test_qwen_sam3_safety_fusion_allows_new_short_noun_prompts(monkeypatch, tmp_
     assert "crossbow" in prompts
     assert "person holding weapon" not in prompts
     assert "dangerous object" not in prompts
+
+
+def test_cross_detector_profile_face_dedup_and_landmark_coverage():
+    # Two detectors agree on eyes/nose/mouth, despite different profile boxes.
+    def face(bbox, score, detector, points):
+        return PictureFinding(
+            finding_type=FindingType.VISION_OBJECT, category="face", score=score,
+            region=RegionMask(bbox=bbox), reason_code="VISION_FACE",
+            metadata={"source_detectors": [detector], "face_keypoints": points},
+        )
+
+    front = face(BBox(x=20, y=0, w=100, h=140), .85, "scrfd",
+                 [[37, 54], [45, 58], [26, 88], [55, 106], [60, 108]])
+    profile = face(BBox(x=10, y=32, w=90, h=90), .68, "mediapipe_full_range",
+                   [[45, 62], [64, 61], [35, 87], [51, 101], [67, 60], [145, 59]])
+    for pair in ([front, profile], [profile, front]):
+        findings = merge_findings(pair)
+        assert len(findings) == 1
+        assert set(findings[0].metadata["source_detectors"]) == {"scrfd", "mediapipe_full_range"}
+        assert findings[0].score == front.score
+        box = build_redaction_operations(findings, {})[0].region.bbox
+        assert box.x <= 26 and box.y <= 54 and box.y + box.h > 108
+        assert box.x >= 20 and box.x + box.w <= 120
+    assert front.metadata["source_detectors"] == ["scrfd"]
+
+
+def test_overlapping_faces_with_different_landmarks_are_not_collapsed():
+    people = [
+        PictureFinding(finding_type=FindingType.VISION_OBJECT, category="face", score=.91,
+                       region=RegionMask(bbox=BBox(x=x, y=15, w=100, h=100)), reason_code="VISION_FACE",
+                       metadata={"face_keypoints": [[x + 25, 45], [x + 65, 45], [x + 45, 68]]})
+        for x in [0, 30]
+    ]
+    assert len(merge_findings(people)) == 2
+
+
+def test_malformed_face_landmarks_do_not_expand_or_crash():
+    face = PictureFinding(finding_type=FindingType.VISION_OBJECT, category="face", score=.9,
+                          region=RegionMask(bbox=BBox(x=0, y=0, w=100, h=100)),
+                          metadata={"face_keypoints": [[float('nan'), 3], [], None, [160, 320]]})
+    assert build_redaction_operations([face], {})[0].region.bbox == BBox(x=18, y=22, w=64, h=38)
+
+
+def test_profile_landmarks_near_fractional_box_edges_are_inside_rendered_pixels():
+    for nose in (16.0, 20.3, 71.1, 74.0):
+        points = [[27.2, 36], [45.0, 36], [nose, 48.9], [29, 62.1], [46, 62.9]]
+        face = PictureFinding(finding_type=FindingType.VISION_OBJECT, category="face", score=.91,
+                              region=RegionMask(bbox=BBox(x=20.1, y=15.5, w=51.4, h=60.2)),
+                              metadata={"face_keypoints": points})
+        box = build_redaction_operations([face], {})[0].region.bbox
+        for x, y in points:
+            assert int(box.x) <= x < int(box.x + box.w)
+            assert int(box.y) <= y < int(box.y + box.h)
+        assert box.w <= 61 and box.h <= 61
+
+
+def test_small_face_needs_a_second_scale_and_goes_to_review(tmp_path, monkeypatch):
+    from pathlib import Path
+    from PIL import Image
+    from picture.domain.policy import ConfigurablePolicyEngine
+
+    image = tmp_path / "small.png"
+    Image.new("RGB", (400, 300)).save(image)
+    detector = privacy_specialists.SCRFDFaceDetector()
+
+    def candidate(dx):
+        bbox = BBox(x=50 + dx, y=30, w=16, h=21)
+        points = [[x + dx, y] for x, y in [(54, 37), (62, 37), (58, 40), (55, 45), (61, 45)]]
+        meta = _face_identifiability(bbox, points, .8, 400, 300)
+        assert not meta["is_identifiable_face"] and meta["face_needs_confirmation"]
+        return PictureFinding(finding_type=FindingType.VISION_OBJECT, category="face", score=.8,
+                              region=RegionMask(bbox=bbox), metadata={**meta, "face_keypoints": points})
+
+    second = []
+    monkeypatch.setattr(detector, "_detect_at_input_size",
+                        lambda image, w, h, size: [candidate(0)] if size == 640 else second)
+    assert not detector.detect(str(image))
+    second[:] = [candidate(14)]
+    assert not detector.detect(str(image))
+    second[:] = [candidate(1)]
+    second[0].metadata["face_keypoints"][2][1] += 8
+    assert not detector.detect(str(image))
+    second[:] = [candidate(1)]
+    faces = detector.detect(str(image))
+    assert len(faces) == 1 and faces[0].metadata["review_required"]
+    assert build_redaction_operations(faces, {})[0].region.bbox == faces[0].region.bbox
+    engine = ConfigurablePolicyEngine(Path(__file__).resolve().parents[1] / "configs")
+    decision = engine.evaluate(faces, None)
+    assert decision.decision == DecisionType.REVIEW
+    assert "VISION_SMALL_FACE_REVIEW" in decision.reason_codes
+    assert not _face_identifiability(BBox(x=50, y=30, w=8, h=9), [], .98, 400, 300)["face_needs_confirmation"]

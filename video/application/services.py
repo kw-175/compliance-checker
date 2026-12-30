@@ -720,6 +720,10 @@ def _same_finding_signature(left: VideoFinding, right: VideoFinding) -> bool:
         return False
     if left.picture_finding.category != right.picture_finding.category:
         return False
+    if left.picture_finding.category == "face":
+        # An unlocalized review interval cannot inherit a neighbor's box.
+        if (left.picture_finding.region is None) != (right.picture_finding.region is None):
+            return False
     return (left.picture_finding.text_span or "") == (right.picture_finding.text_span or "")
 
 

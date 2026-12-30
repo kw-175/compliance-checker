@@ -220,6 +220,9 @@ def _review_suggestions(risks: list[VideoRiskAnnotation], policy: VideoGovernanc
     ]
     if policy.requires_review:
         suggestions.insert(0, f"Policy requires review: {', '.join(policy.reason_codes)}")
+    reviews = policy.metadata.get("localization_reviews", [])
+    if reviews:
+        suggestions.insert(0, reviews[0]["reason"])
     return suggestions[:20]
 
 

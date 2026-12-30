@@ -337,3 +337,79 @@ def test_silence_check_rejects_empty_truncated_and_unreadable_wav(tmp_path):
         stream.writeframes(bytes(256))
     path.write_bytes(path.read_bytes()[:-2])
     assert not is_silent_native_audio(str(path))
+
+
+def test_unlocalized_faces_have_timed_reviews_without_spurious_boxes(tmp_path, monkeypatch):
+    from picture.domain.enums import DecisionType, FindingType
+    from picture.domain.models import PictureFinding
+
+    def missing_faces(frames, *args, **kwargs):
+        jobs = []
+        for frame in frames:
+            job = _frame_job()
+            job.policy_result.decision = DecisionType.REVIEW
+            job.policy_result.reason_codes = ["VISION_UNLOCALIZED_FACE", "VISION_LOCATION_INCOMPLETE"]
+            job.findings = [PictureFinding(
+                finding_type=FindingType.VISION_OBJECT, category="face", score=.95,
+                reason_code="VISION_UNLOCALIZED_FACE", metadata={"localization_required": True},
+            )]
+            jobs.append(job)
+        return jobs
+
+    _install_fakes(monkeypatch, frame_waits_for=[])
+    monkeypatch.setattr(video_pipeline, "analyze_frames", missing_faces)
+    monkeypatch.setattr(video_pipeline, "moderate_clip_windows", lambda frames, windows, *a, **kw:
+                        ([], [{"status": "completed"} for window in windows]))
+    base = _case_dir(tmp_path)
+    pipeline = VideoCompliancePipeline(_settings(base))
+    job = pipeline.execute(str(base / "sequence"))
+    assert job.error is None
+    assert job.governance_result.requires_review and not job.governance_result.allow_original_for_annotation
+    assert not job.risk_annotations and not job.action_plan.operations and not job.risk_tracks
+    assert "VISION_UNLOCALIZED_FACE" in job.governance_result.reason_codes
+    assert "人脸" in job.asset.metadata["degrade_summary"]
+    assert job.asset.metadata["trust_level"] == "degraded"
+    queue = [json.loads(line) for line in (pipeline.output_dir / "review_queue.jsonl").read_text().splitlines()]
+    reviews = [entry for entry in queue if entry["review_type"] == "unlocalized_face"]
+    assert reviews == job.governance_result.metadata["localization_reviews"]
+    assert reviews and reviews[0]["span"]["start_ms"] == job.frames[0].pts_ms
+    assert reviews[-1]["span"]["end_ms"] >= job.frames[-1].pts_ms
+    assert not any(entry.get("regions") for entry in reviews)
+    output = json.loads((pipeline.output_dir / "compliance_output.json").read_text())
+    assert output["degrade_summary"] == job.asset.metadata["degrade_summary"]
+    assert any("人脸" in msg for msg in output["review_suggestions"])
+
+
+def test_unlocalized_face_cannot_merge_into_neighbor_with_a_box():
+    from picture.domain.enums import FindingType
+    from picture.domain.models import BBox, PictureFinding, RegionMask
+    from video.application.services import build_video_findings
+    from video.domain.models import FrameReference
+
+    frames = [FrameReference(frame_index=i, pts_ms=i * 200, metadata={"duration_ms": 200}) for i in range(2)]
+    jobs = [_frame_job(), _frame_job()]
+    jobs[0].findings = [PictureFinding(finding_type=FindingType.VISION_OBJECT, category="face",
+        reason_code="VISION_FACE", region=RegionMask(bbox=BBox(x=10, y=10, w=40, h=40)))]
+    jobs[1].findings = [PictureFinding(finding_type=FindingType.VISION_OBJECT, category="face",
+        reason_code="VISION_UNLOCALIZED_FACE", metadata={"localization_required": True})]
+    findings = build_video_findings(frames, jobs)
+    assert [entry.reason_code for entry in findings] == ["VISION_FACE", "VISION_UNLOCALIZED_FACE"]
+    assert findings[1].span.start_ms == 200
+
+
+def test_unlocalized_face_review_respects_selected_checks():
+    from picture.domain.enums import FindingType
+    from picture.domain.models import PictureFinding
+    from video.application.operator_selection import resolve_operator_selection
+    from video.application.quality import face_localization_reviews
+    from video.domain.models import VideoFinding
+
+    face = PictureFinding(finding_type=FindingType.VISION_OBJECT, category="face",
+                          reason_code="VISION_UNLOCALIZED_FACE")
+    evidence = VideoFinding(span=TimeSpan(start_ms=120, end_ms=3120),
+                            reason_code=face.reason_code, picture_finding=face)
+    for scope in ({"disabled_target_types": ["face"]}, {"visual_safety_operator_ids": ["VSA_003"]}):
+        assert not face_localization_reviews([evidence], resolve_operator_selection(scope))
+    reviews = face_localization_reviews([evidence], resolve_operator_selection(None))
+    assert reviews[0]["span"] == {"start_ms": 120, "end_ms": 3120}
+    assert not reviews[0]["redaction_ready"]

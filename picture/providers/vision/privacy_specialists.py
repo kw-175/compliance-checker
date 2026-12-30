@@ -205,14 +205,31 @@ class SCRFDFaceDetector:
         if image is None:
             return []
         height, width = image.shape[:2]
-        findings = self._detect_at_input_size(image, width, height, self._input_size)
-        # 大图二遍推理：基础 640 letterbox 会把 max side > 640 的图缩小，远景脸进一步失采样。
-        # 二遍用更大输入恢复 30~80px 可识别脸的得分；_face_identifiability 的尺寸/得分闸在
-        # 原图坐标系生效，极小远景脸仍会被正确过滤。
-        if self._second_pass_size > self._input_size and max(width, height) > self._input_size:
-            second = self._detect_at_input_size(image, width, height, self._second_pass_size)
-            findings = _dedupe_by_iou([*findings, *second])
-        return findings
+        first = self._detect_at_input_size(image, width, height, self._input_size)
+        small = [f for f in first if f.metadata.get("face_needs_confirmation")]
+        findings = [f for f in first if not f.metadata.get("face_needs_confirmation")]
+        # Large images already take two passes. On smaller images only pay
+        # for a second pass when the first found plausible small faces.
+        if self._second_pass_size <= self._input_size or (max(width, height) <= self._input_size and not small):
+            return findings
+        second = self._detect_at_input_size(image, width, height, self._second_pass_size)
+        findings.extend(f for f in second if not f.metadata.get("face_needs_confirmation"))
+        for candidate in small:
+            if any(_bbox_iou(candidate.region.bbox, f.region.bbox) > self._nms_threshold for f in findings):
+                continue
+            match = next((f for f in second if _same_small_face(candidate, f)), None)
+            if match is None:
+                continue
+            best = max((candidate, match), key=lambda f: f.score)
+            details = dict(best.metadata)
+            details.pop("face_needs_confirmation", None)
+            details.update(small_face_confirmed=True, review_required=True,
+                           face_filter_decision="review", face_scale_scores=[candidate.score, match.score],
+                           face_filter_reason="两个尺度的人脸框与五官位置一致，需人工核对低清画面。")
+            findings.append(best.model_copy(update={
+                "metadata": details, "explanation": "疑似远处人脸，需遮挡该区域并复核画面。",
+            }))
+        return _dedupe_by_iou(findings)
 
     def _detect_at_input_size(
         self,
@@ -240,7 +257,7 @@ class SCRFDFaceDetector:
             kp = _map_letterbox_keypoints(keypoints[index], scale, pad_left, pad_top, width, height)
             score = float(scores[index])
             identifiability = _face_identifiability(mapped, kp, score, width, height)
-            if not identifiability["is_identifiable_face"]:
+            if not identifiability["is_identifiable_face"] and not identifiability.get("face_needs_confirmation"):
                 logger.info("Drop non-identifiable SCRFD face candidate: %s", identifiability)
                 continue
             findings.append(
@@ -542,8 +559,6 @@ def _face_identifiability(
     visible_points = _valid_face_keypoints(keypoints, bbox)
     visible_features = _visible_face_features(len(visible_points))
     reasons: list[str] = []
-    if short_side < 24.0:
-        reasons.append("人脸区域过小，无法稳定识别具体个人")
     if area_ratio < 0.0003:
         reasons.append("人脸面积占比过低，隐私可识别性不足")
     if aspect_ratio < 0.55 or aspect_ratio > 1.8:
@@ -556,10 +571,17 @@ def _face_identifiability(
         reasons.append("可见五官关键点不足，可能是后脑、遮挡脸或极少侧脸")
     if float(score) < 0.45:
         reasons.append("人脸检测置信度不足")
+    # Only a size rejection can be reconsidered. Neither pass in isolation
+    # qualifies a small, low-resolution face for automated delivery.
+    needs_confirmation = (not reasons and 12 <= short_side < 24 and score >= .5
+                          and len(keypoints) == len(visible_points) == 5)
+    if short_side < 24.0:
+        reasons.append("人脸区域过小，无法稳定识别具体个人")
     identifiable = not reasons
     confidence = min(0.99, max(0.0, float(score)) * (1.0 if identifiable else 0.45))
     return {
         "is_identifiable_face": identifiable,
+        "face_needs_confirmation": needs_confirmation,
         "identifiability_score": round(confidence, 4),
         "visible_face_features": visible_features,
         "face_filter_decision": "keep" if identifiable else "drop",
@@ -569,6 +591,23 @@ def _face_identifiability(
         "face_area_ratio": round(area_ratio, 6),
         "face_visible_keypoint_count": len(visible_points),
     }
+
+
+def _same_small_face(first: PictureFinding, second: PictureFinding) -> bool:
+    if not second.metadata.get("face_needs_confirmation"):
+        return False
+    a, b = first.region.bbox, second.region.bbox
+    if _bbox_iou(a, b) < .65:
+        return False
+    left = np.asarray(first.metadata["face_keypoints"], dtype=float)
+    right = np.asarray(second.metadata["face_keypoints"], dtype=float)
+    if left.shape != (5, 2) or right.shape != (5, 2):
+        return False
+    # Corresponding features must be consistent and arranged as a face.
+    for points in (left, right):
+        if not (points[:2, 1].mean() < points[2, 1] < points[3:, 1].mean()):
+            return False
+    return bool(np.max(np.linalg.norm(left - right, axis=1)) <= .20 * min(a.w, a.h, b.w, b.h))
 
 
 def _face_bbox_too_clipped(bbox: BBox, image_width: int, image_height: int) -> bool:

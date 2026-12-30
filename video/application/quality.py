@@ -6,8 +6,36 @@ from collections import Counter
 from typing import Any
 
 from picture.domain.models import PictureJob
+from video.application.operator_selection import ResolvedOperatorSelection
 from video.application.services import SequenceBundle
-from video.domain.models import VideoActionPlan, VideoGovernancePolicyResult, VideoRiskAnnotation
+from video.domain.models import VideoActionPlan, VideoFinding, VideoGovernancePolicyResult, VideoRiskAnnotation
+
+
+def face_localization_reviews(
+    findings: list[VideoFinding], selection: ResolvedOperatorSelection,
+) -> list[dict[str, Any]]:
+    """Retain time evidence even when there is no box suitable for tracking."""
+    if "face" not in selection.visual_sensitive_object_types:
+        return []
+    reviews = []
+    for item in findings:
+        face = item.picture_finding
+        if (face is None or face.category != "face" or face.region is not None
+                or item.reason_code != "VISION_UNLOCALIZED_FACE"):
+            continue
+        start, end = item.span.start_ms / 1000, item.span.end_ms / 1000
+        when = f"{start:g} 至 {end:g} 秒" if end > start else f"{start:g} 秒附近"
+        reviews.append({
+            "review_id": f"review_{item.finding_id}",
+            "priority": "high",
+            "review_type": "unlocalized_face",
+            "reason": f"画面中疑似有人脸，未能定位，请人工复核 {when}。",
+            "reason_codes": [item.reason_code],
+            "span": item.span.model_dump(mode="json"),
+            "operator_id": "VVIS_VPI_001",
+            "redaction_ready": False,
+        })
+    return reviews
 
 
 def build_review_queue(
@@ -26,6 +54,7 @@ def build_review_queue(
             "reason_codes": policy.reason_codes,
             "span": {"start_ms": 0, "end_ms": 0},
         })
+    queue.extend(policy.metadata.get("localization_reviews", []))
     for risk in risks:
         tracking = risk.metadata.get("tracking") if isinstance(risk.metadata.get("tracking"), dict) else {}
         priority = _priority(risk, tracking)

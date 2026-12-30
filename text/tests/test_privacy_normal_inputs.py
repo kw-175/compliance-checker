@@ -240,3 +240,54 @@ def test_spoken_name_boundary_and_student_id(settings, monkeypatch):
 def test_class_does_not_absorb_the_teacher_name(settings):
     items = detect("初二三班班主任张小明。", settings)
     assert [f.span.text for f in items if f.risk_type == "minor_info"] == ["初二三班"]
+
+
+@pytest.mark.parametrize("label,number", [
+    ("订餐电话", "8674321"),
+    ("门店电话：", "86743210"),
+    ("服务热线 ", "8674321"),
+    ("座机：", "86743210"),
+    ("固定电话\n", "8674321"),
+    ("联系电话：", "010-86743210"),
+    ("订餐电话", "0312-8674321"),
+    ("电话", "01086743210"),
+    ("电话：", "13900001234"),
+    ("手机号：", "幺三九零零零零幺二三四"),
+])
+@pytest.mark.parametrize("suffix", ["", "\n19\n19"])
+def test_phone_span_survives_other_rules(settings, label, number, suffix):
+    text = f"示例店\n{label}{number}{suffix}"
+    phones = [f for f in detect(text, settings) if f.risk_type == "phone_number"]
+    assert [f.span.text for f in phones] == [number]
+    assert phones[0].redaction_suggestion == "<PHONE>"
+
+
+@pytest.mark.parametrize("text", [
+    "订单号：8674321", "学号86743210", "验证码8674321", "20261229", "8674321",
+    "电话咨询，订单号86743210", "电话：867432", "电话：8674321X", "电话：86743210A",
+])
+def test_local_phone_needs_direct_contact_label_and_whole_number(settings, text):
+    assert not any(f.risk_type == "phone_number" for f in detect(text, settings))
+
+
+def test_local_phone_respects_operator_selection(settings):
+    text = "订餐电话：8674321"
+    assert not detect(text, settings.model_copy(update={"privacy_operator_ids": ["PII_001"]}))
+    selected = detect(text, settings.model_copy(update={"privacy_operator_ids": ["PII_002"]}))
+    assert [f.span.text for f in selected] == ["8674321"]
+
+
+@pytest.mark.parametrize("label,value", [
+    ("客服热线", "6938124"), ("总机", "32458102"), ("服务专线", "5836-9001"),
+    ("Tel.", "256 9012"), ("PHONE", "43215678"), ("电 话", "2873061"),
+])
+def test_contact_labels_are_independent_of_merchant_or_layout(settings, label, value):
+    text = f"临时公告\n{label}：\n{value}\n批号 93826419"
+    hits = [f.span.text for f in detect(text, settings) if f.risk_type == "phone_number"]
+    assert hits == [value]
+
+
+@pytest.mark.parametrize("line", ["hotel 7654321", "电话未填写，编号7654321", "客服编号 23459671",
+                                  "取件号：3678-2230", "专线车次 2345891"])
+def test_similar_numbers_are_not_labeled_contacts(settings, line):
+    assert not any(f.risk_type == "phone_number" for f in detect(line, settings))

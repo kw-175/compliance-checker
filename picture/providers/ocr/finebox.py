@@ -72,6 +72,149 @@ def _project(response, raw_text, hits, original, inverse, width, height):
     return polygons
 
 
+def _check_phone_edges(png, raw, hits, response):
+    """Reject a word box if a digit-sized contour straddles its boundary.
+
+    The recognizer can no longer read the number once most strokes are
+    hidden. Keep the original measured polygon as the conservative fallback.
+    """
+    phone_hits = [hit for hit in hits if hit.get("category") == "phone_number"]
+    if not phone_hits:
+        return
+    import cv2
+    import numpy as np
+
+    selected = select_words(raw, response["words"], phone_hits)
+    gray = cv2.imdecode(np.frombuffer(png, np.uint8), cv2.IMREAD_GRAYSCALE)
+    if gray is None:
+        raise ValueError("unreadable_phone_crop")
+    height, width = gray.shape
+    # Examine only the outside edges of each selected run, so internal
+    # boundaries of adjacent CTC pieces do not cause false rejections.
+    covered = np.zeros(width, dtype=bool)
+    for word in selected:
+        xs = [point[0] for point in word["polygon"]]
+        covered[round(min(xs)):round(max(xs)) + 1] = True
+    edges = cv2.Canny(gray, 50, 120)
+    _, _, stats, _ = cv2.connectedComponentsWithStats(edges)
+    for x, _, w, h, _ in stats[1:]:
+        if h < height * .35 or w < 3:
+            continue
+        columns = covered[x:x+w]
+        if columns.any() and not columns.all():
+            raise ValueError("phone_glyph_clipped")
+
+
+def _verified_digits(response, number, width, height):
+    return (response.get("model_revision") == MODEL_REVISION
+            and response.get("text") == number
+            and response.get("crop_width") == width and response.get("crop_height") == height
+            and .90 <= float(response.get("score", 0)) <= 1)
+
+
+def _nested_phone(number, original, groups, image, recognize):
+    """A layout box may span two lines that spotting measured separately."""
+    candidates = {}
+    for group in groups.values():
+        for item in group:
+            meta = item.metadata
+            if (item.category != "phone_number" or meta.get("ocr_raw_text") != number
+                    or not meta.get("ocr_redaction_approved")
+                    or not locked_region_matches(item.region, meta)):
+                continue
+            points = meta["ocr_original_polygon"]
+            if len(points) == 4 and within_original(points, original):
+                candidates[meta["ocr_geometry_hash"]] = points
+    if len(candidates) != 1:
+        return None
+    points = next(iter(candidates.values()))
+    crop, _, _, width, height = _crop(image, points)
+    if _verified_digits(recognize(crop), number, width, height):
+        return deepcopy(points)
+    return None
+
+
+def _recover_phone_suffix(png, raw, hits, response, original, inverse, width, height, recognize,
+                          groups, image):
+    """Recover a terminal contact number only across an observed blank separator.
+
+    Offsets and the original OCR polygon remain immutable. A second independent
+    crop read must match every digit. Ambiguity keeps the original fallback.
+    """
+    if len(hits) != 1 or hits[0].get("category") != "phone_number":
+        return None, None
+    hit = hits[0]
+    number = hit["text"]
+    observed = response.get("text") or ""
+    score = float(response.get("score", 0))
+    if (not number.isdecimal() or not 7 <= len(number) <= 11 or raw == number
+            or hit["end"] != len(raw) or hit["start"] != len(raw) - len(number)
+            or not raw.endswith(number)
+            or response.get("model_revision") != MODEL_REVISION
+            or not math.isfinite(score) or not 0 <= score <= 1
+            or response.get("crop_width") != width or response.get("crop_height") != height):
+        return None, None
+
+    def label(text):
+        return "".join(text.split()).replace("：", ":")
+
+    prefix = label(raw[:-len(number)])
+    if not any(ch.isalpha() for ch in prefix) or any(ch.isdecimal() for ch in prefix):
+        return None, None
+    if label(observed) == prefix:
+        # The combined crop recognized just the label. An independently
+        # approved, contained numeric instance needs its own exact re-read.
+        nested = _nested_phone(number, original, groups, image, recognize)
+        return nested, "verified_nested_phone"
+    if score < .8 or not observed.endswith(number) or label(observed[:-len(number)]) != prefix:
+        return None, None
+    selected = select_words(observed, response["words"], [
+        {"start": len(observed) - len(number), "end": len(observed), "text": number}
+    ])
+    points = [_points(word.get("polygon")) for word in selected]
+    if any(not poly or any(not (0 <= x <= width - 1 and 0 <= y <= height - 1) for x, y in poly)
+           for poly in points):
+        return None, None
+
+    import cv2
+    import numpy as np
+
+    crop = cv2.imdecode(np.frombuffer(png, np.uint8), cv2.IMREAD_COLOR)
+    gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+    edges = cv2.Canny(gray, 50, 120)
+    # Look immediately before the measured number, never split through a
+    # connected stroke or extrapolate character positions from text length.
+    start = min(x for poly in points for x, _ in poly)
+    ink = (edges > 0).any(axis=0)
+    runs = np.flatnonzero(np.diff(np.r_[0, ~ink, 0])).reshape(-1, 2)
+    gaps = [(left, right) for left, right in runs
+            if left > 0 and right - left >= 2 and left <= start and start - height / 2 <= right < width]
+    if not gaps:
+        return None, None
+    left, right = gaps[-1]
+    cut = int((left + right) // 2)
+    ok, encoded = cv2.imencode(".png", crop[:, cut:])
+    if not ok:
+        return None, None
+    check = recognize(encoded.tobytes())
+    if not _verified_digits(check, number, width - cut, height):
+        return None, None
+
+    # Map the cut onto the two original edges in homogeneous coordinates.
+    # Exact endpoints avoid float32 drift beyond the locked quadrilateral.
+    def edge(a, b, y):
+        z = inverse[2, 1] * y + inverse[2, 2]
+        t = cut * (z + inverse[2, 0] * (width - 1)) / ((width - 1) * (z + inverse[2, 0] * cut))
+        return [float(v + (w - v) * t) for v, w in zip(a, b)]
+
+    a, b, c, d = original
+    polygon = [edge(a, b, 0), list(b), list(c), edge(d, c, height - 1)]
+    if not within_original(polygon, original):
+        return None, None
+    polygon_region(polygon)
+    return polygon, "verified_phone_suffix"
+
+
 def refine_findings(image_path, findings, *, socket_path, timeout_seconds=5.0, max_instances=8, audit_path=None, recognize=None):
     started = time.monotonic()
     groups = {}
@@ -119,14 +262,32 @@ def refine_findings(image_path, findings, *, socket_path, timeout_seconds=5.0, m
                     if response is not None:
                         _cache.move_to_end(key)
                 record["cache_hit"] = response is not None
-                if response is None:
-                    remaining = timeout_seconds-(time.monotonic()-started)
+                def read_crop(data):
+                    remaining = timeout_seconds - (time.monotonic() - started)
                     if remaining <= 0:
                         raise TimeoutError("image_finebox_budget_exhausted")
-                    response = (recognize or rpc_recognize)(socket_path,png,remaining)
-                # 合并实例内命中，只做一次识别；各 finding 仍按自己的 offset 选择区域。
-                polygons = _project(response,raw,hits,meta["ocr_original_polygon"],inverse,width,height)
-                member_polygons = [_project(response,raw,m.metadata["ocr_hit_fragments"],meta["ocr_original_polygon"],inverse,width,height) for m in members]
+                    return (recognize or rpc_recognize)(socket_path, data, remaining)
+
+                if response is None:
+                    response = read_crop(png)
+                original = meta["ocr_original_polygon"]
+                try:
+                    polygons = _project(response, raw, hits, original, inverse, width, height)
+                    _check_phone_edges(png, raw, hits, response)
+                    member_polygons = [_project(response, raw, m.metadata["ocr_hit_fragments"],
+                                                original, inverse, width, height) for m in members]
+                except ValueError as exc:
+                    if str(exc) not in {"phone_glyph_clipped", "recognizer_text_or_score_mismatch",
+                                        "finebox_outside_original"} or len(members) != 1:
+                        raise
+                    strip, method = _recover_phone_suffix(
+                        png, raw, hits, response, original, inverse, width, height, read_crop, groups, image,
+                    )
+                    if strip is None:
+                        raise
+                    polygons = [strip]
+                    member_polygons = [polygons]
+                    record["refinement"] = method
                 with _cache_lock:
                     _cache[key] = deepcopy(response)
                     _cache.move_to_end(key)
@@ -144,6 +305,9 @@ def refine_findings(image_path, findings, *, socket_path, timeout_seconds=5.0, m
             member.metadata.update(ocr_finebox_contract=CONTRACT, ocr_finebox_status=record["status"],
                                    ocr_finebox_reason=record["reason"], ocr_finebox_model_revision=MODEL_REVISION,
                                    ocr_finebox_unpadded=True)
+            member.metadata.pop("ocr_finebox_refinement", None)
+            if "refinement" in record:
+                member.metadata["ocr_finebox_refinement"] = record["refinement"]
             if record["status"] != "accepted":
                 member.metadata.pop("ocr_finebox_polygons", None)
         summary["instances"].append(record)

@@ -133,7 +133,7 @@ def _max_code(left: str, right: str, rank: dict[str, int]) -> str:
 def _rule_reason(entity_type: str, sensitivity: str, training: str) -> str:
     reasons = {
         "person_name": "姓名可直接或间接指向自然人，进入训练或标注前需要结合场景决定是否脱敏。",
-        "phone_number": "手机号属于可直接联系个人的联系方式，默认需要遮蔽。",
+        "phone_number": "电话号码属于联系方式，默认需要遮蔽。",
         "email": "邮箱属于可联系或识别个人的信息，训练前应脱敏。",
         "social_account": "社交账号属于可联系或识别个人的信息，训练前应脱敏。",
         "id_card": "身份证件属于强身份标识，禁止明文进入普通训练链路。",

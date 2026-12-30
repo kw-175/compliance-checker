@@ -456,3 +456,121 @@ def test_batch_reversed_results_map_to_correct_pixels_and_third_gets_own_review(
     assert [row["result"] for row in rows] == ["accepted", "rejected_or_uncertain", "accepted"]
     assert [call[3] for call in case.calls] == [rows[2]["candidate_id"]]
     assert {item["bbox"][0] for item in result["evidence_regions"]} == {10, 145}
+
+
+def _perforated_candidate(case, hole, *, torso=True):
+    item = case.finding([10, 10, 180, 140])
+    if torso:
+        target = case.data['targets'][0]
+        target.update(check_ids=['VSA_002'], risk_subtype='exposed_upper_body', decision_hint='redact_only')
+        case.data['checks'][0]['id'] = 'VSA_002'
+        case.metadata = normalize(case.data, [CHECKS[1]])
+        item.category = 'other_nsfw'
+    mask = Image.open(item.region.mask_path).copy()
+    draw = ImageDraw.Draw(mask)
+    draw.rectangle(hole, fill=0)
+    draw.rectangle((10, 70, 65, 90), fill=0)  # exterior notch, not a hole
+    mask.save(item.region.mask_path)
+    return item
+
+
+@pytest.mark.parametrize('backend', ['_redact_opencv', '_redact_pillow'])
+def test_fill_before_review_and_verify_exact_saved_pixels(case, tmp_path, backend):
+    from picture.providers.redaction.verification import verify_render
+
+    candidate = _perforated_candidate(case, (90, 60, 103, 74))
+    sam, _ = case.sam([candidate])
+    result = flow.localize(sam, case.qwen, case.image, case.metadata)
+    region = result['evidence_regions'][0]
+    assert region['mask_path'] != candidate.region.mask_path
+    assert Image.open(candidate.region.mask_path).getpixel((100, 70)) == 0
+    assert Image.open(region['mask_path']).getpixel((100, 70)) == 255
+    audit = result['visual_localization_audit']['object-1'][0]
+    assert audit['filled_hole_pixels'] == 210
+    assert audit['raw_mask_digest'] != audit['mask_digest'] == region['visual_mask_digest']
+    assert Image.open(case.calls[0][1]).getpixel((100, 70)) == (255, 255, 255)
+    _, findings = to_findings(result)
+    ops = build_redaction_operations(findings, {})
+    output = str(tmp_path / 'result.png')
+    getattr(OpenCVRedactor(), backend)(case.image, ops, output)
+    rendered = Image.open(output).copy()
+    assert rendered.getpixel((100, 70)) == (0, 0, 0)
+    assert rendered.getpixel((35, 80)) == (255, 255, 255)
+    def verify():
+        return verify_render(output, findings, ops, socket_path='', max_instances=1, timeout=1)
+    assert verify() == {'checked': 1, 'residual': [], 'unverified': []}
+    rendered.putpixel((100, 70), (128, 0, 0))
+    rendered.save(output)
+    assert verify()['residual'] == [ops[0].finding_id]
+    Path(region['mask_path']).write_bytes(Path(candidate.region.mask_path).read_bytes())
+    assert verify()['unverified'] == [ops[0].finding_id]
+
+
+def test_large_torso_hole_requires_manual_review(case):
+    candidate = _perforated_candidate(case, (75, 35, 120, 100))
+    result = flow.localize(case.sam([candidate])[0], case.qwen, case.image, case.metadata)
+    assert result['localized_violations'][0]['review_required']
+    assert result['evidence_regions'][0]['mask_path'] == candidate.region.mask_path
+
+
+def test_tiny_object_pinhole_removed_without_closing_real_opening(case):
+    candidate = _perforated_candidate(case, (80, 55, 81, 56), torso=False)
+    mask = Image.open(candidate.region.mask_path).copy()
+    ImageDraw.Draw(mask).rectangle((112, 40, 138, 70), fill=0)
+    mask.save(candidate.region.mask_path)
+    result = flow.localize(case.sam([candidate])[0], case.qwen, case.image, case.metadata)
+    cleaned = Image.open(result['evidence_regions'][0]['mask_path'])
+    assert cleaned.getpixel((80, 55)) == 255
+    assert cleaned.getpixel((117, 55)) == 0
+    assert not result['localized_violations'][0]['review_required']
+
+
+@pytest.mark.parametrize("backend", ["_redact_opencv", "_redact_pillow"])
+def test_verify_solid_fill_and_missing_render(case, tmp_path, backend):
+    from picture.providers.redaction.verification import verify_render
+
+    candidate = case.finding([25, 25, 70, 90])
+    result = flow.localize(case.sam([candidate])[0], case.qwen, case.image, case.metadata)
+    _, findings = to_findings(result)
+    ops = build_redaction_operations(findings, {"default": "solid_fill"})
+    output = str(tmp_path / "solid.png")
+    verify = dict(socket_path="", max_instances=1, timeout=1)
+    assert verify_render(output, findings, ops, **verify)["unverified"] == [ops[0].finding_id]
+    getattr(OpenCVRedactor((42, 72, 90)), backend)(case.image, ops, output)
+    assert verify_render(output, findings, ops, **verify) == {"checked": 1, "residual": [], "unverified": []}
+
+
+@pytest.mark.parametrize('factor', [1, 3, 5])
+def test_object_pinhole_decision_is_scale_invariant(case, tmp_path, factor):
+    from picture.domain.visual_geometry import prepare_candidate_mask
+
+    base = _perforated_candidate(case, (90, 60, 91, 61), torso=False)
+    region = base.region
+    size = (200 * factor, 160 * factor)
+    with Image.open(region.mask_path) as mask:
+        enlarged = mask.resize(size, resample=Image.Resampling.NEAREST)
+    enlarged.save(region.mask_path)
+    region.bbox = BBox(x=10 * factor, y=10 * factor, w=180 * factor, h=140 * factor)
+    cleaned, audit = prepare_candidate_mask(region, size, ['VSA_003'], tmp_path)
+    assert audit['filled_hole_pixels'] == 4 * factor ** 2
+    assert cleaned.bbox == region.bbox
+    assert Image.open(cleaned.mask_path).getpixel((15 * factor, 77 * factor)) == 0
+
+
+def test_review_distinguishes_real_frame_edge_from_a_context_crop(case):
+    candidates = [case.finding([0, 50, 28, 30]), case.finding([90, 40, 28, 30])]
+    sam, _ = case.sam(candidates)
+    original = deepcopy(case.metadata)
+    result = flow.localize(sam, case.qwen, case.image, case.metadata)
+    assert [bool(call[2].get("touches_image_edge")) for call in case.calls] == [True, False]
+    assert len(result["evidence_regions"]) == 2 and case.metadata == original
+
+
+def test_edge_never_overrides_partial_verdict(case):
+    sam, _ = case.sam([case.finding([0, 50, 28, 30])])
+    def partial(context, obj, target, *, candidate_id, timeout_seconds):
+        assert target["touches_image_edge"]
+        return dict(candidate_id=candidate_id, is_target=True, coverage="partial", background="none", confidence=.99)
+    case.qwen.verify_visual_candidate = partial
+    result = flow.localize(sam, case.qwen, case.image, case.metadata)
+    assert not result["evidence_regions"] and result["review_required"]

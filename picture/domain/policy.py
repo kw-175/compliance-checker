@@ -166,6 +166,9 @@ class ConfigurablePolicyEngine(PolicyEngineBase):
                     needs_redaction = True
                     reason_codes.append(finding.reason_code or "OCR_INSTANCE_REDACTION")
                 continue
+            if (finding.finding_type == FindingType.VISION_OBJECT and finding.category == "face"
+                    and ocr.get("small_face_confirmed")):
+                delivery_blockers.append("VISION_SMALL_FACE_REVIEW")
             if finding.score < min_score:
                 continue
             if finding.finding_type == FindingType.TEXT_PII:
@@ -353,7 +356,7 @@ class ConfigurablePolicyEngine(PolicyEngineBase):
     def _redacted_identity_content(self, findings: list[PictureFinding]) -> list[str]:
         mapping = {
             "person_name": "姓名",
-            "phone_number": "手机号",
+            "phone_number": "电话号码",
             "email": "邮箱",
             "id_card": "身份证号",
             "bank_card": "银行卡号",
