@@ -41,6 +41,8 @@ class Settings(BaseSettings):
     analysis_max_gap_ms: int = Field(default=1000)
     analysis_scene_keyframes: int = Field(default=3)
     analysis_change_threshold: float = Field(default=0.12)
+    analysis_local_change_enabled: bool = Field(default=True)
+    clip_static_reuse_enabled: bool = Field(default=True)
     scene_detection_enabled: bool = Field(default=True)
     scene_change_threshold: float = Field(default=0.18)
     scene_min_duration_ms: int = Field(default=1000)

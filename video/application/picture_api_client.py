@@ -13,6 +13,8 @@ from urllib.request import Request, urlopen
 
 from common.task_client import child_task_key, retry_delay
 from picture.domain.models import PictureJob
+from picture.domain.visual_safety import BY_LABEL
+from video.domain.operators import CSA_LABELS
 
 
 @dataclass(frozen=True)
@@ -149,6 +151,11 @@ class PictureComplianceApiClient:
                 key: value for key, value in options.items()
                 if not key.startswith("_runtime_") and key not in {"idempotency_key", "platform_task_id"}
             }
+            # The video catalog exposes CSA IDs. The picture visual contract uses VSA,
+            # while OCR text checks still take the original CSA IDs.
+            visual_ids = task_options.get("visual_safety_operator_ids")
+            if visual_ids:
+                task_options["visual_safety_operator_ids"] = [_picture_visual_id(item) for item in visual_ids]
             task_options.update(root_task_id=root_id, parent_task_id=parent_id)
             task_options["idempotency_key"] = child_task_key("video-frame", parent_id, Path(image_uri).read_bytes(),
                 {"tenant_id": tenant_id, "profile": profile, "image_uri": image_uri, "options": task_options})
@@ -323,6 +330,12 @@ class PictureComplianceApiClient:
         record = getattr(self._observer, "record_logical_job_failed", None)
         if callable(record):
             record()
+
+
+def _picture_visual_id(operator_id: str) -> str:
+    label = CSA_LABELS.get(operator_id, "").replace("content.", "visual.", 1)
+    check = BY_LABEL.get(label)
+    return check.id if check else operator_id
 
 
 def picture_job_from_api_report(report: dict[str, Any]) -> PictureJob:

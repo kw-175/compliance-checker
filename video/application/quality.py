@@ -128,6 +128,9 @@ def build_quality_report(
         "clip_moderation": {
             "enabled": clip_moderation_enabled,
             "completed_windows": sum(1 for item in clip_audits if item.get("status") == "completed"),
+            "reused_windows": sum("reused_from_window_id" in item for item in clip_audits),
+            "submitted_windows": sum("reused_from_window_id" not in item for item in clip_audits),
+            "localization_attempts": sum(len(item.get("localization_attempts") or []) for item in clip_audits),
             "failed_windows": len(failed_clip_windows),
             "failed_window_ids": [str(item.get("window_id") or "") for item in failed_clip_windows],
         },
@@ -409,7 +412,15 @@ def _guard_status(value: bool | None, has_frames: bool) -> str:
 
 def _timeline_capability(frames: list[Any]) -> dict[str, Any]:
     has_legacy_pts = bool(frames) and all(getattr(frame, "pts_ms", None) is not None for frame in frames)
-    if has_legacy_pts:
+    time_base = _unknown_measurement("Decoder time base unavailable.", "No complete FFmpeg timing series.")
+    if has_legacy_pts and all(frame.metadata.get("timing_source") == "ffmpeg_pts" for frame in frames):
+        actual_pts = _measurement(
+            {"field": "FrameReference.pts_ms", "sample_count": len(frames)}, "observed",
+            "Decoder timestamps relative to the first sampled frame, rounded to milliseconds.",
+        )
+        precision = _measurement("decoder_pts_ms", "observed", "FFmpeg presentation timestamps at sample positions.")
+        time_base = _measurement(frames[0].metadata["time_base"], "observed", "Filter input time base in seconds.")
+    elif has_legacy_pts:
         actual_pts = _measurement(
             {"field": "FrameReference.pts_ms", "sample_count": len(frames)},
             "approximate",
@@ -444,10 +455,7 @@ def _timeline_capability(frames: list[Any]) -> dict[str, Any]:
             "FrameReference has no requested_time_ms field and build_quality_report receives no request-time ledger.",
         ),
         "actual_pts_ms": actual_pts,
-        "time_base": _unknown_measurement(
-            "Decoder time base is not observable in the current SequenceBundle contract.",
-            "SequenceBundle exposes fps and pts_ms but no native time_base value.",
-        ),
+        "time_base": time_base,
         "precision": precision,
     }
 
