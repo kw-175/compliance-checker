@@ -385,6 +385,12 @@ def get_task_result(task_id: str) -> dict[str, Any]:
         "error_info": task.get("error_info"),
         "metadata": compliance_output.metadata,
     }
+    windows = result_payload["artifact_records"].get("content_candidate_windows") or []
+    unresolved = sum(int((w.get("metadata") or {}).get("unaligned") or 0) for w in windows)
+    if unresolved:
+        result_payload["degrade_summary"] = (
+            f"{unresolved} 处模型证据未能定位到原文，相关内容已转为逐条核查，请人工复核。"
+        )
     result_payload["result_consistency"] = _result_consistency(task_id, result_payload)
     return result_payload
 

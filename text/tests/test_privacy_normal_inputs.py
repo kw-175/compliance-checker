@@ -225,3 +225,18 @@ def test_postal_code_continuation_stops_before_trailing_prose(settings, monkeypa
         {"entity_type": "LOCATION", "start": 0, "end": len(street), "score": .9},
     ], ""))
     assert [f.span.text for f in detect(source, settings) if f.risk_type == "address"] == [address]
+
+
+def test_spoken_name_boundary_and_student_id(settings, monkeypatch):
+    sample = "林小明这个孩子，学号B二零三杠二零二六。"
+    monkeypatch.setattr(f_privacy_detection, "_call_presidio_analyzer", lambda *_: (
+        [{"start": 0, "end": 1, "entity_type": "PERSON", "score": 0.85}], ""))
+    settings.enable_presidio = True
+    items = f_privacy_detection.run([unit(sample)], settings)[0].findings
+    assert [f.span.text for f in items if f.risk_type == "person_name"] == ["林小明"]
+    assert next(f for f in items if f.risk_type == "student_id").attributes["speech_normalized_value"] == "B203-2026"
+
+
+def test_class_does_not_absorb_the_teacher_name(settings):
+    items = detect("初二三班班主任张小明。", settings)
+    assert [f.span.text for f in items if f.risk_type == "minor_info"] == ["初二三班"]

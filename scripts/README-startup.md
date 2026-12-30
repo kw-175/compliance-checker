@@ -139,3 +139,10 @@ SAM3启动执行自身warmup，并要求/ready和/v1/sam3/box-detect能力；ASR
 旧--reuse-existing参数保留兼容但不再必需，也不能绕过归属核验。整套入口的stop/restart默认已包含依赖，--with-dependencies仅兼容旧命令。
 
 旧start_video_compliance_stack.sh也指向全套入口。其他文本/图片/音频/单模型包装脚本保留各自profile；要操作全系统请统一使用start_compliance_stack.sh，避免混用局部停止方式。局部API profile的默认stop仍保留共享模型，显式--with-dependencies才扩大其停止范围。
+
+
+## 音频报告与受控回听
+
+- 音频服务默认开启风险词对齐和静音渲染。转写的原文与证据坐标保存在 `transcript_views[].original_text`，规范转写为 `display_text`。`normalization_spans` 以 Unicode 码点表示原文及展示文本的左闭右开区间，回听时间保持原值。
+- 单文件静音预览仅在每个计划区间均有可靠定位，且 WAV 采样校验通过后提供。同机平台通过 `GET /api/v1/result/{task_id}/redacted-audio` 获取。无文件、区间不完整、时间粗估或原样复制时不提供预览。预览用于复核，最终交付仍需遵守治理决策。
+- 教育场景、标准严格度和空策略说明沿用默认事件定位。自定义策略、非默认设置或未识别的配置项保留独立裁决路径。无法定位到原文的证据仍标记降级并提示复核。

@@ -748,6 +748,9 @@ def test_silence_covers_exact_samples_between_audio_block_boundaries(settings: S
     config = settings.model_copy(update={"ffmpeg_bin": ffmpeg, "redaction_strategy": "silence"})
     result, = run([record], spans, config, tmp_path)
     assert result.render_strategy == RenderStrategy.SILENCE
+    from audio.steps.mask_verification import verified_silence
+    assert verified_silence(result, spans)
+    assert not verified_silence(result.model_copy(update={"redacted_audio_path": str(source)}), spans)
     with wave.open(result.redacted_audio_path, "rb") as rendered:
         assert rendered.getparams()[:4] == (2, 2, rate, rate)
         assert rendered.readframes(rate) == expected

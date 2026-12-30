@@ -218,3 +218,24 @@ def test_platform_identity_and_tenant_scope(env):
         for value in ("invalid json", "[]"):
             assert client.post("/api/v1/check-file", files={"file": ("x.wav", b"x")},
                 data={"config_overrides": value}).status_code == 400
+
+
+def test_audio_file_only_for_verified_task_local_mask(env, monkeypatch):
+    from fastapi import HTTPException, Request
+    task_id = "a" * 32
+    path = env["settings"].work_dir / task_id / "redacted_audio" / "source.wav"
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"sample")
+    artifact = {"render_strategy": "silence", "metadata": {"silence_verified": True},
+                "redacted_audio_path": str(path)}
+    task = server.CheckTaskInfo(task_id=task_id, status=server.TaskStatus.COMPLETED,
+                                result={"total_documents": 1, "redacted_audio": [artifact]})
+    monkeypatch.setattr(server, "_load_task", lambda _: task)
+    req = Request({"type": "http", "client": ("127.0.0.1", 1234)})
+    assert Path(server.redacted_audio(task_id, req).path) == path
+    with pytest.raises(HTTPException):
+        server.redacted_audio(task_id, Request({"type": "http", "client": ("192.0.2.1", 1234)}))
+    for change in ({"render_strategy": "copy"}, {"metadata": {}}, {"redacted_audio_path": str(path.parent.parent / "x.wav")}):
+        task.result["redacted_audio"] = [{**artifact, **change}]
+        with pytest.raises(HTTPException):
+            server.redacted_audio(task_id, req)

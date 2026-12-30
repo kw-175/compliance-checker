@@ -176,6 +176,14 @@ class Settings(BaseSettings):
         default_factory=dict,
         description="Structured custom content-safety policy passed by the platform.",
     )
+    def has_custom_content_policy(self) -> bool:
+        """The standard workbench sends these defaults even with a blank policy note."""
+        if self.content_safety_custom_policy.strip():
+            return True
+        config = self.content_safety_custom_policy_config or {}
+        defaults = {"scenario": "education_dataset", "strictness": "standard", "custom_policy": ""}
+        return any(key not in defaults or value != defaults[key] for key, value in config.items())
+
     content_safety_metadata: dict[str, Any] = Field(
         default_factory=dict,
         description="Optional scene metadata passed to the content-safety API operator.",

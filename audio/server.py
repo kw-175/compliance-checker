@@ -14,7 +14,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi.responses import FileResponse
 from fastapi.middleware.cors import CORSMiddleware
 
 from starlette.concurrency import run_in_threadpool
@@ -334,6 +335,32 @@ def get_status(task_id: str) -> CheckTaskInfo:
         warnings=task.warnings,
         error_info=task.error_info,
     )
+
+
+@app.get("/api/v1/result/{task_id}/redacted-audio")
+def redacted_audio(task_id: str, request: Request) -> FileResponse:
+    # Only the co-located platform bridge may retrieve a verified, single-file preview.
+    # Never resolve a caller-supplied path or serve a copy fallback.
+    if not request.client or request.client.host not in {"127.0.0.1", "::1"}:
+        raise HTTPException(status_code=403, detail="Local bridge only")
+    missing = HTTPException(status_code=404, detail="No verified audio preview")
+    if len(task_id) != 32 or any(c not in "0123456789abcdef" for c in task_id):
+        raise missing
+    task = _load_task(task_id)
+    if not task or task.status != TaskStatus.COMPLETED or not isinstance(task.result, dict):
+        raise missing
+    files = task.result.get("redacted_audio") or []
+    if len(files) != 1 or task.result.get("total_documents") != 1:
+        raise missing
+    item = files[0]
+    if item.get("render_strategy") != "silence" or not (item.get("metadata") or {}).get("silence_verified"):
+        raise missing
+    root = get_settings().work_dir.resolve()
+    folder = root / task_id / "redacted_audio"
+    path = Path(item["redacted_audio_path"])
+    if path.resolve().parent != folder or path.is_symlink() or path.suffix != ".wav" or not path.is_file():
+        raise missing
+    return FileResponse(path, media_type="audio/wav", filename="redacted.wav", headers={"Cache-Control": "no-store"})
 
 
 @app.get("/api/v1/result/{task_id}")

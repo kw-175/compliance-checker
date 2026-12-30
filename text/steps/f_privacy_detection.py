@@ -8,6 +8,7 @@ from typing import Any
 
 import yaml
 
+from common.spoken_identifiers import student_id
 from text.config.settings import Settings, get_settings
 from text.models.schemas import (
     DetectionFinding,
@@ -145,6 +146,7 @@ _BAD_PERSON_NAME_TEXT = {
 _CHINESE_SURNAME_CHARS = set("赵钱孙李周吴郑王冯陈褚卫蒋沈韩杨朱秦尤许何吕施张孔曹严华金魏陶姜谢邹喻柏水窦章云苏潘葛奚范彭郎鲁韦昌马苗凤花方俞任袁柳鲍史唐费廉岑薛雷贺倪汤滕殷罗毕郝邬安常乐于时傅皮卞齐康伍余元卜顾孟平黄和穆萧尹姚邵湛汪祁毛禹狄米贝明臧计伏成戴谈宋庞熊纪舒屈项祝董梁杜阮蓝闵席季麻强贾路娄危江童颜郭梅盛林刁钟徐邱骆高夏蔡田胡凌霍虞万支柯昝管卢莫经房裘缪干解应宗丁宣邓郁单杭洪包诸左石崔吉龚程邢裴陆荣翁荀羊於惠甄曲家封芮羿储靳汲邴糜松井段富巫乌焦巴弓牧隗山谷车侯宓蓬全郗班仰秋仲伊宫宁仇栾暴甘钭厉戎祖武符刘景詹束龙叶幸司韶郜黎蓟薄印宿白怀蒲台从鄂索咸籍赖卓蔺屠蒙池乔阴胥能苍双闻莘党翟谭贡劳逄姬申扶堵冉宰郦雍却璩桑桂濮牛寿通边扈燕冀郏浦尚农温庄晏柴瞿阎连习容向古易廖庾终暨居衡步都耿满弘匡国文寇广禄阙东欧殳沃利蔚越夔隆师巩厍聂晁勾敖融冷訾辛阚那简饶空曾毋沙乜养鞠须丰巢关蒯相查后荆红游竺权逯盖益桓公")
 _NAME_STOP_PREFIXES = (
     "由", "负责", "本学期", "学号", "同学", "老师", "监护", "家长", "学生", "今年",
+    "这个", "这位", "那个", "那位", "这名", "那名",
     "手机号", "电话", "邮箱", "地址", "身份证", "成绩", "，", "。", "；", ";", "\n", " "
 )
 _ID_CARD_RE = re.compile(r"^[1-9]\d{5}(?:18|19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx]$")
@@ -539,7 +541,8 @@ def _post_process_findings(unit: IngestUnit, findings: list[DetectionFinding]) -
             digits = _spoken_digits(value)
             if len(digits) < 5:
                 continue
-            finding.attributes["speech_normalized_value"] = digits
+            # 学号中的字母与分隔符属于标识符，不能只保留读出的数字。
+            finding.attributes["speech_normalized_value"] = student_id(value)
         if finding.risk_type == "bank_card" and _ID_CARD_RE.match(re.sub(r"\D", "", value)):
             continue
         if finding.risk_type == "address":

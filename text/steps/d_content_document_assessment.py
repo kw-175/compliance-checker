@@ -349,7 +349,7 @@ def run(
                     summarize_events=(
                         settings.local_compact_adjudication
                         and settings.local_content_document_prompt_path == Settings.model_fields["local_content_document_prompt_path"].default
-                        and not settings.content_safety_custom_policy and not settings.content_safety_custom_policy_config
+                        and not settings.has_custom_content_policy()
                     ),
                 ),
             )

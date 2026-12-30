@@ -12,6 +12,7 @@ from typing import Any
 
 import httpx
 
+from common.spoken_identifiers import spoken_address, student_id
 from audio.config.settings import Settings
 from audio.operator_selection import PII_TARGETS, resolve_audio_operator_selection
 from audio.steps import c1c_alignment, speech_governance
@@ -422,7 +423,14 @@ class AudioTextApiBridgeExecutor:
         audio_redaction_spans = self._build_audio_redaction_spans(source_documents, redaction_records)
         _write_jsonl(audio_redaction_spans, paths["audio_redaction_spans"])
 
-        redacted_audio_records = self._render_redacted_audio(normalized, audio_redaction_spans, paths)
+        # A missing time range must not silently turn into a partially redacted file.
+        mapped = {(span.source_id, fid) for span in audio_redaction_spans for fid in span.metadata["finding_ids"]}
+        incomplete = {
+            plan["doc_id"] for plan in redaction_records for target in plan.get("redaction_targets") or []
+            if not target.get("finding_id") or (plan["doc_id"], target["finding_id"]) not in mapped
+        }
+        eligible = [item for item in normalized if item.source_id not in incomplete]
+        redacted_audio_records = self._render_redacted_audio(eligible, audio_redaction_spans, paths)
         _write_jsonl(redacted_audio_records, paths["redacted_audio"])
 
         report = self._build_audio_report(
@@ -575,6 +583,28 @@ class AudioTextApiBridgeExecutor:
             "downstream_annotation_manifest",
         ]
         return {name: _read_jsonl(text_artifact_paths.get(name)) for name in names}
+
+    @staticmethod
+    def _speech_fields(finding: dict) -> dict:
+        """Unify text-rule attributes and audio-only hits without rewriting ASR evidence."""
+        attrs = finding.get("attributes") or {}
+        value = finding.get("speech_normalized_value") or attrs.get("speech_normalized_value")
+        if not isinstance(value, str) or not value:
+            return {}
+        span = finding.get("span") or finding
+        raw = span.get("text") or ""
+        start = span.get("start")
+        kind = finding.get("risk_type")
+        if kind == "student_id" and raw:
+            value = student_id(raw)
+        offsets = []
+        if isinstance(start, int) and kind in {"student_id", "id_card", "phone_number", "bank_card"}:
+            for i, char in enumerate(raw):
+                if kind == "student_id" and i == 0 and char in "Oo":
+                    continue
+                if char.isdigit() or char in _SPOKEN_DIGIT_MAP:
+                    offsets.append(start + i)
+        return {"speech_normalized_value": value, "normalized_digit_offsets": offsets}
 
     def _prepare_audio_evidence(
         self, operator_id: str, overrides: dict, documents: list[dict], governance: dict,
@@ -734,6 +764,7 @@ class AudioTextApiBridgeExecutor:
                 "policy_tag": str(event.get("policy_tag") or finding.get("policy_tag") or ""),
                 "severity": str(event.get("severity") or finding.get("severity") or ""),
                 "confidence": float(event.get("confidence_summary") or finding.get("confidence") or 0.0),
+                **self._speech_fields(finding),
                 "text_span": {
                     "start": start,
                     "end": end,
@@ -963,7 +994,7 @@ class AudioTextApiBridgeExecutor:
         if disposition in {"P4", "P5"} or decision == "reject":
             return "critical"
         if disposition == "P3" or decision == "review":
-            return "high"
+            return "critical" if _risk_level(fallback_findings) == "critical" else "high"
         if disposition == "P2" or decision == "quarantine":
             return "medium"
         if disposition == "P1":
@@ -1170,9 +1201,22 @@ class AudioTextApiBridgeExecutor:
         try:
             from audio.legacy_steps.k_audio_redaction import run as render_audio_redaction
 
-            eligible = [record for record in normalized if record.source_id not in blocked_sources]
+            eligible_ids = {span.source_id for span in renderable_spans}
+            eligible = [record for record in normalized if record.source_id in eligible_ids]
             outputs = render_audio_redaction(eligible, renderable_spans, self.settings, self.output_dir)
-            return [record for record in outputs if record.render_strategy != RenderStrategy.COPY]
+            from audio.steps.mask_verification import verified_silence
+            verified = []
+            for record in outputs:
+                if record.render_strategy == RenderStrategy.COPY:
+                    continue
+                if record.render_strategy == RenderStrategy.SILENCE:
+                    masked = [s for s in renderable_spans if s.source_id == record.source_id]
+                    if not verified_silence(record, masked):
+                        logger.warning("Audio mask verification failed for %s", record.source_id)
+                        continue
+                    record.metadata["silence_verified"] = True
+                verified.append(record)
+            return verified
         except Exception as exc:
             logger.warning("Audio redaction rendering failed: %s", exc)
             failure_manifest = paths["redacted_audio"].with_suffix(".failure.json")
@@ -1387,7 +1431,8 @@ class AudioTextApiBridgeExecutor:
                         start=match.start("value"),
                         end=match.end("value"),
                         text=value,
-                        normalized_value=digits + ("X" if value.lower().endswith("x") else ""),
+                        normalized_value=(student_id(value) if risk_type == "student_id" else
+                                          digits + ("X" if value.lower().endswith("x") else "")),
                     )
                     if self._is_new_audio_finding(item, all_existing):
                         results.append(item)
@@ -1405,10 +1450,7 @@ class AudioTextApiBridgeExecutor:
                         policy_tag="pii.address",
                         severity="high",
                         confidence=0.88,
-                        normalized_value=re.sub(
-                            rf"[{_SPOKEN_DIGIT_CHARS}]{{2,}}(?=室|楼|栋|号)",
-                            lambda part: self._spoken_digits(part.group()), value,
-                        ),
+                        normalized_value=spoken_address(value),
                         start=match.start("value"),
                         end=match.end("value"),
                         text=value,
@@ -1709,7 +1751,8 @@ class AudioTextApiBridgeExecutor:
         )
         report = {
             "job_id": self.run_id,
-            "remote_task_id": str(text_api_result.get("remote_task_id") or text_api_result.get("task_id") or ""),
+            "remote_task_id": self.run_id,
+            "text_task_id": str(text_api_result.get("remote_task_id") or text_api_result.get("task_id") or ""),
             "operator_id": operator_id,
             "operator_name": _OPERATOR_NAMES.get(operator_id, operator_id),
             "dataset_name": dataset_name,
@@ -1720,6 +1763,9 @@ class AudioTextApiBridgeExecutor:
             "transcript_view_contract": {
                 "display_mode": "single_full_text",
                 "text_field": "transcript_views[].text",
+                "display_field": "transcript_views[].display_text",
+                "offset_unit": "unicode_code_point",
+                "normalization_field": "transcript_views[].normalization_spans",
                 "highlight_field": "transcript_views[].highlights",
                 "audio_link_fields": ["start_time", "end_time", "time_label"],
                 "interaction_targets": ["asr_text_highlight", "evidence_card", "audio_player"],
@@ -1742,7 +1788,10 @@ class AudioTextApiBridgeExecutor:
             "total_risk_records": len(audio_text_risk_records),
             "visible_findings_count": len(findings),
             "supplemental_findings_count": len(supplemental_findings),
-            "summary": {**summary, "audio_governance": audio_summary, "asr_quality": asr_quality},
+            "summary": {**summary, "audio_governance": audio_summary, "asr_quality": asr_quality,
+                        "rendered_audio_count": len(redacted_audio_records)},
+            "audio_redaction_enabled": self.settings.audio_redaction_enabled,
+            "degrade_summary": text_api_result.get("degrade_summary", ""),
             "findings": findings,
             "supplemental_findings": supplemental_findings,
             "risk_records": audio_text_risk_records,
@@ -1901,9 +1950,8 @@ class AudioTextApiBridgeExecutor:
             "mapping_note": overlap.get("mapping_note", ""),
             "replacement": replacement,
             "suggestion": str(finding.get("remediation_suggestion") or ""),
-            **({"speech_normalized_value": finding["speech_normalized_value"],
-                "normalized_digit_offsets": finding["normalized_digit_offsets"],
-                "severity": finding["severity"]} if "speech_normalized_value" in finding else {}),
+            **self._speech_fields(finding),
+            "severity": str(finding.get("severity") or "medium"),
             "source_tool": str(finding.get("source_tool") or ""),
             "explanation": str(finding.get("explanation") or ""),
             "context_before": str(span.get("context_before") or ""),
@@ -2055,6 +2103,9 @@ class AudioTextApiBridgeExecutor:
             "transcript_view_contract": {
                 "display_mode": "single_full_text",
                 "text_field": "transcript_views[].text",
+                "display_field": "transcript_views[].display_text",
+                "offset_unit": "unicode_code_point",
+                "normalization_field": "transcript_views[].normalization_spans",
                 "highlight_field": "transcript_views[].highlights",
                 "audio_link_fields": ["start_time", "end_time", "time_label"],
                 "interaction_targets": ["asr_text_highlight", "evidence_card", "audio_player"],
@@ -2097,6 +2148,26 @@ class AudioTextApiBridgeExecutor:
             "explanation": explanation,
         }
 
+    @staticmethod
+    def _readable_transcript(text: str, highlights: list[dict]) -> dict:
+        # Offsets on evidence stay in original Unicode code points. Record both ranges
+        # for every replacement, including contractions crossing ASR windows.
+        pieces, edits = [], []
+        cursor = length = 0
+        for item in sorted(highlights, key=lambda h: (h["start"], -h["end"])):
+            start, end = item["start"], item["end"]
+            value = item.get("speech_normalized_value")
+            if not value or start < cursor or text[start:end] == value:
+                continue
+            pieces.extend((text[cursor:start], value))
+            length += start - cursor
+            edits.append({"finding_id": item["finding_id"], "start": start, "end": end,
+                          "display_start": length, "display_end": length + len(value)})
+            length += len(value)
+            cursor = end
+        pieces.append(text[cursor:])
+        return {"display_text": "".join(pieces), "normalization_spans": edits}
+
     def _build_transcript_views(
         self,
         source_documents: list[dict[str, Any]],
@@ -2133,6 +2204,7 @@ class AudioTextApiBridgeExecutor:
                     "start": start,
                     "end": end,
                     "text": original_text[start:end],
+                    **self._speech_fields(finding),
                     "risk_type": risk_type,
                     "risk_type_label": type_label,
                     "display_type_label": type_label,
@@ -2160,6 +2232,7 @@ class AudioTextApiBridgeExecutor:
                 "segments": source_doc.get("segments") or [],
                 "display_mode": "single_full_text",
                 "highlight_linkage": "text_span_to_audio_time",
+                **self._readable_transcript(original_text, highlights),
                 "highlights": sorted(highlights, key=lambda item: (int(item.get("start") or 0), int(item.get("end") or 0))),
             })
         return views

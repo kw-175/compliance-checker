@@ -147,7 +147,7 @@ def _align_fragment(
         start = window.start + index
         matches.append((start, start + len(fragment_text)))
         left = index + len(fragment_text)
-    if not matches and sid is not None:
+    if not matches and any(not ch.isspace() for ch in fragment_text):
         # Generators occasionally add a space at a Latin/CJK boundary. Only
         # whitespace may differ, and the evidence always uses the original slice.
         indices = [i for i in range(left, right) if not window.text[i].isspace()]
@@ -157,6 +157,9 @@ def _align_fragment(
         while needle and (index := compact.find(needle, pos)) >= 0:
             pos = index + len(needle)
             matches.append((window.start + indices[index], window.start + indices[pos - 1] + 1))
+        # Without a sentence anchor discard ambiguous whitespace-only recoveries.
+        if sid is None and len(matches) != 1:
+            return []
     if occurrence is None:
         # Legacy localizers have no sentence ID. Adjudicate each occurrence in context.
         return matches
@@ -278,7 +281,7 @@ def run(
     )
 
     event_enabled = (
-        compact and not settings.content_safety_custom_policy and not settings.content_safety_custom_policy_config
+        compact and not settings.has_custom_content_policy()
         and settings.local_content_fragment_prompt_path == Settings.model_fields["local_content_fragment_prompt_path"].default
         and settings.local_content_document_prompt_path == Settings.model_fields["local_content_document_prompt_path"].default
         and provider.max_tokens >= 448

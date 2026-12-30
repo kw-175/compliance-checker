@@ -148,3 +148,41 @@ def test_missing_text_policy_requires_review(bridge):
     decision = governance["policy"][0]
     assert decision["unified_decision"] == "review" and decision["trust_level"] == "degraded"
     assert "missing_text_policy" in decision["reason_codes"]
+
+
+@pytest.mark.parametrize("kind, raw, value, display", [
+    ("phone_number", "幺三八零零幺三八零零零", "13800138000", "13800138000"),
+    ("student_id", "B二零三杠二零二六", "2032026", "B203-2026"),
+    ("id_card", "幺一零一零一", "110101", "110101"),
+])
+def test_normalize_nested_speech_attributes_with_source_offsets(bridge, kind, raw, value, display):
+    text = "开头" + raw + "，邮箱a 艾特 test 点 com。"
+    doc = {"source_id": "s", "text": text, "segments": []}
+    findings = []
+    for key, spelling, fields in [
+        (kind, raw, {"attributes": {"speech_normalized_value": value}}),
+        ("email", "a 艾特 test 点 com", {"speech_normalized_value": "a@test.com"}),
+    ]:
+        start = text.index(spelling)
+        hit = {"finding_id": key, "risk_type": key, "span": {
+            "text": spelling, "start": start, "end": start + len(spelling)}, **fields}
+        findings.append(bridge._map_finding(finding=hit, source_doc=doc, source_id="s", replacement=""))
+    assert findings[0]["speech_normalized_value"] == display
+    assert len(findings[0]["normalized_digit_offsets"]) == len(value)
+    view, = bridge._build_transcript_views([doc], findings)
+    assert view["original_text"] == view["text"] == text
+    assert view["display_text"] == f"开头{display}，邮箱a@test.com。"
+    for edit, finding in zip(view["normalization_spans"], findings, strict=True):
+        assert view["display_text"][edit["display_start"]:edit["display_end"]] == finding["speech_normalized_value"]
+        assert text[edit["start"]:edit["end"]] == finding["text"]
+
+
+def test_spoken_id_with_hyphen_without_text_detection(bridge, monkeypatch):
+    report = run_case(bridge, monkeypatch, ["学号是B二零三杠二零二六。"])
+    assert report["findings"][0]["speech_normalized_value"] == "B203-2026"
+    assert report["transcript_views"][0]["display_text"] == "学号是B203-2026。"
+
+
+def test_numbered_address_preserves_street_name(bridge, monkeypatch):
+    report = run_case(bridge, monkeypatch, ["家庭地址是三里路十六号七栋八百零四。"])
+    assert report["transcript_views"][0]["display_text"] == "家庭地址是三里路16号7栋804。"

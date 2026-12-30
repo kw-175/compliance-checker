@@ -332,3 +332,28 @@ def test_ordinary_comment_keeps_the_original_localization_contract(settings, mon
     [record] = adjudicate.run([unit], results, [context], settings)
     assert calls == ["content_fragment_localization", "content_fragment_adjudication"]
     assert record.recommended_action == "keep"
+
+
+@pytest.mark.parametrize("changes, indexed", [
+    ({}, True), ({"strictness": "strict"}, False), ({"scenario": "other"}, False),
+    ({"custom_policy": "请复核"}, False), ({"extra_rule": 1}, False),
+])
+def test_standard_workbench_retains_events_without_bypassing_policy(settings, monkeypatch, changes, indexed):
+    settings.content_safety_custom_policy_config = {
+        "scenario": "education_dataset", "strictness": "standard", "custom_policy": "", **changes,
+    }
+    calls = []
+
+    def capture(self, **kwargs):
+        calls.append("sentences" in kwargs["payload"]["candidate_window"])
+        return {"fragments": [{"text": "讨论"}]}
+
+    monkeypatch.setattr(OpenAICompatibleComplianceClient, "complete_json", capture)
+    text = "班会讨论。"
+    localize.run([document(text)], [candidate(text)], [], settings)
+    assert calls == [indexed]
+
+
+def test_unique_whitespace_recovery_never_guesses_ambiguous_locations():
+    assert localize._align_fragment(candidate("看 AI 课"), "看AI课", None, None) == [(0, 6)]
+    assert localize._align_fragment(candidate("看 AI 课，看 AI 课"), "看AI课", None, None) == []

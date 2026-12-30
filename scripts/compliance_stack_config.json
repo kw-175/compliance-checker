@@ -345,7 +345,7 @@
         "COMPLIANCE_QWEN_ASR_TIMEOUT_SECONDS": "600",
         "COMPLIANCE_ASR_REQUIRED": "true",
         "COMPLIANCE_FFPROBE_BIN": "${RUNTIME_ROOT}/models/ffmpeg-7.0.2-amd64-static/ffprobe",
-        "COMPLIANCE_AUDIO_REDACTION_ENABLED": "false",
+        "COMPLIANCE_AUDIO_REDACTION_ENABLED": "true",
         "COMPLIANCE_AUDIO_RISK_ALIGNMENT_ENABLED": "true",
         "COMPLIANCE_WORK_DIR": "${RUNTIME_ROOT}/temp/audio_local_output",
         "COMPLIANCE_AUDIO_EXECUTION_ROUTE": "api",
