@@ -40,7 +40,7 @@ from picture.application.result_projection import project_picture_result
 from picture.domain.enums import DecisionType, FindingType, JobStatus, RouteType, SafetyCategory
 from picture.domain.exceptions import UnsupportedMediaError
 from picture.domain.models import BBox, PictureAsset, PictureFinding, PictureJob, PictureReport, Polygon, RegionMask
-from picture.domain.policy import ConfigurablePolicyEngine
+from picture.domain.policy import ConfigurablePolicyEngine, delivery_context
 from picture.providers.base import (
     JobRepository,
     OCRLayoutProvider,
@@ -530,10 +530,7 @@ class PictureComplianceOrchestrator:
 
         self._update_status(job, JobStatus.POLICY_EVALUATING)
         policy_context = {
-            "ordinary_dataset_enabled": self._ordinary_dataset_enabled(job),
-            "restricted_dataset_enabled": self._restricted_dataset_enabled(job),
-            "restricted_use_case": str(job.options.get("restricted_use_case", "") or "").strip(),
-            "authorized_sensitive_use": bool(job.options.get("authorized_sensitive_use", False)),
+            **delivery_context(job.options),
             "education_value_preserved": education_value_preserved,
             "unresolved_objects": unresolved_objects,
             "redaction_verification": verification,

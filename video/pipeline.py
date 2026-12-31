@@ -190,6 +190,7 @@ class VideoCompliancePipeline:
             )
             write_jsonl(scene_windows, self.output_dir / "scene_manifest.jsonl")
             write_jsonl(clip_windows, self.output_dir / "clip_windows.jsonl")
+            # 先保存计划，检测中断时仍有可核对的采样记录。执行数随资产结果另存。
             write_json(analysis_plan, self.output_dir / "analysis_frame_plan.json")
             job.asset.metadata["scene_count"] = len(scene_windows)
             job.asset.metadata["clip_window_count"] = len(clip_windows)
@@ -263,6 +264,11 @@ class VideoCompliancePipeline:
                 }
                 for frame, frame_job in zip(sequence.frames, frame_jobs)
             ]
+            job.asset.metadata["analysis_frame_plan"] = {
+                **analysis_plan,
+                "submitted_frame_count": sum(row["picture_api_submitted"] for row in frame_manifest),
+                "reused_frame_count": sum(bool(row["cached_from_frame_id"]) for row in frame_manifest),
+            }
             write_jsonl(frame_manifest, self.output_dir / "frame_manifest.jsonl")
             write_jsonl(job.segments, self.output_dir / "segment_manifest.jsonl")
             write_jsonl(job.findings, self.output_dir / "video_findings.jsonl")
@@ -601,12 +607,19 @@ class VideoCompliancePipeline:
     ) -> "_AudioBranchResult":
         """Resolve/extract audio and run the audio sidecar; returns results instead of mutating the job."""
         result = _AudioBranchResult()
+        if options.get("audio_checks_selected") is False:
+            media_observation.mark_skipped("native_audio_extract", "not_selected")
+            result.asset_metadata["audio_skip_reason"] = "not_selected"
+            result.status = "skipped"
+            return result
         audio_path = resolve_sidecar_audio(prepared_source, options, enabled=bool(options.get("enable_audio_sidecar", self.settings.enable_audio_sidecar)), sidecar_extensions=list(self.settings.sidecar_audio_extensions))
         strict = self.settings.fail_on_audio_error or options.get("fail_on_audio_error") is True
         if source_kind == "video_container" and audio_path:
             media_observation.mark_skipped("native_audio_extract", "sidecar_present")
+            result.asset_metadata["audio_input"] = "sidecar"
         elif source_kind == "video_container" and not bool(options.get("extract_native_audio", self.settings.extract_native_audio)):
             media_observation.mark_skipped("native_audio_extract", "disabled")
+            result.asset_metadata["audio_skip_reason"] = "disabled"
         elif source_kind == "video_container" and has_native_audio is False:
             media_observation.mark_not_applicable("native_audio_extract", "no_audio_stream")
             result.asset_metadata["audio_skip_reason"] = "no_audio_stream"
@@ -622,6 +635,7 @@ class VideoCompliancePipeline:
                 if not audio_path:
                     raise RuntimeError("Native audio extraction failed")
             except Exception as exc:
+                result.asset_metadata["audio_error"] = "native_audio_extract_failed"
                 result.status = "failed" if strict else "partial"
                 result.error = exc if strict else None
                 result.failure_reasons.append({
@@ -634,6 +648,7 @@ class VideoCompliancePipeline:
                 result.latencies["native_audio_extract"] = (time.monotonic() - extract_start) * 1000
 
             result.asset_metadata["native_audio_extracted"] = True
+            result.asset_metadata["audio_input"] = "native"
             if is_silent_native_audio(audio_path):
                 result.status = "skipped"
                 result.audio_path = result.render_audio_path = audio_path
@@ -643,6 +658,7 @@ class VideoCompliancePipeline:
 
         result.audio_path = audio_path
         if not audio_path:
+            result.asset_metadata.setdefault("audio_skip_reason", "no_audio_source")
             return result
 
         audio_start = time.monotonic()

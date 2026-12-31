@@ -22,11 +22,6 @@ from picture.providers.base import Redactor
 logger = logging.getLogger(__name__)
 
 
-def _audited(operation: RedactionOperation) -> bool:
-    return (operation.metadata.get("ocr_contract") == OCR_INSTANCE_CONTRACT
-            or operation.metadata.get("visual_safety_contract") == VISUAL_CONTRACT)
-
-
 def _check_visual_operation(operation, width, height, digest):
     if operation.metadata.get("visual_safety_contract") != VISUAL_CONTRACT:
         return
@@ -74,26 +69,12 @@ class OpenCVRedactor(Redactor):
             logger.info("OpenCV not available, falling back to Pillow")
             try:
                 return self._redact_pillow(image_path, operations, output_path)
-            except ImportError:
-                logger.warning(
-                    "Pillow not available, falling back to raw file copy for redaction output"
-                )
-                if any(op.metadata.get("visual_safety_contract") == VISUAL_CONTRACT and op.applied for op in operations):
-                    for op in operations:
-                        if op.metadata.get("visual_safety_contract") == VISUAL_CONTRACT:
-                            op.applied = False
-                            op.metadata.update(execution_status="failed", execution_error="visual_renderer_unavailable")
-                    raise RuntimeError("No renderer available for required visual mask redaction")
-                if any(op.metadata.get("ocr_contract") == OCR_INSTANCE_CONTRACT and op.applied for op in operations):
-                    for op in operations:
-                        if op.metadata.get("ocr_contract") == OCR_INSTANCE_CONTRACT:
-                            op.applied = False
-                            op.metadata["execution_error"] = "ocr_renderer_unavailable"
-                    raise RuntimeError("No renderer available for required OCR polygon redaction")
-                import shutil
-
-                shutil.copy2(image_path, output_path)
-                return output_path
+            except ImportError as exc:
+                # 不能以未经处理的原件冒充成功脱敏的副本。
+                for op in operations:
+                    op.applied = False
+                    op.metadata.update(execution_status="failed", execution_error="renderer_unavailable")
+                raise RuntimeError("No renderer available for required image redaction") from exc
 
     def _redact_opencv(
         self,
@@ -150,7 +131,9 @@ class OpenCVRedactor(Redactor):
                 x1,y1,x2,y2 = int(cols.min()),int(rows.min()),int(cols.max())+1,int(rows.max())+1
             # 中文说明：无效区域直接跳过，避免切片报错。
             if x2 <= x1 or y2 <= y1:
-                continue
+                op.applied = False
+                op.metadata.update(execution_status="failed", execution_error="empty_region")
+                raise ValueError("Redaction region has no pixels inside the source image")
 
             solid = op.mode in {RedactionMode.BLACK_BOX, RedactionMode.SOLID_FILL}
             if mask is None:
@@ -218,9 +201,8 @@ class OpenCVRedactor(Redactor):
         written = cv2.imwrite(output_path, img)
         if not written:
             for op in operations:
-                if _audited(op):
-                    op.applied = False
-                    op.metadata["execution_status"] = "failed"
+                op.applied = False
+                op.metadata["execution_status"] = "failed"
             raise OSError("OCR redaction image could not be written")
         self._record_render(operations, int(cv2.countNonZero(covered)))
         logger.info("Redacted image saved to %s (%d operations)", output_path, len(operations))
@@ -279,7 +261,9 @@ class OpenCVRedactor(Redactor):
                     raise ValueError("Original OCR polygon has an empty raster mask")
                 x1,y1,x2,y2 = raster_bbox
             if x2 <= x1 or y2 <= y1:
-                continue
+                op.applied = False
+                op.metadata.update(execution_status="failed", execution_error="empty_region")
+                raise ValueError("Redaction region has no pixels inside the source image")
 
             solid = op.mode in {RedactionMode.BLACK_BOX, RedactionMode.SOLID_FILL}
             if mask is None:
@@ -345,10 +329,9 @@ class OpenCVRedactor(Redactor):
         for op in operations:
             if op.applied:
                 op.metadata["image_redaction_union_pixels"] = pixels
-                if _audited(op):
-                    op.metadata["execution_status"] = "applied"
-                    if op.mode == RedactionMode.SOLID_FILL:
-                        op.metadata["render_fill_rgb"] = list(self._fill_color)
+                op.metadata["execution_status"] = "applied"
+                if op.mode == RedactionMode.SOLID_FILL:
+                    op.metadata["render_fill_rgb"] = list(self._fill_color)
 
     def render_overlay(
         self,

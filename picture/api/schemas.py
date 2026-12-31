@@ -5,7 +5,7 @@ API request/response schemas for the picture compliance engine.
 
 from __future__ import annotations
 
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 
 from pydantic import BaseModel, Field
 
@@ -25,6 +25,9 @@ class SourceInput(BaseModel):
     mime_type: str = "image/png"
 
 
+MaskMode = Literal["black_box", "gaussian_blur", "pixelate", "solid_fill"]
+
+
 class JobOptions(BaseModel):
     """Processing options for a job."""
 
@@ -41,13 +44,14 @@ class JobOptions(BaseModel):
     ocr_engine: str = "auto"
     detector_mode: str = "auto"
     enable_open_vocab_detection: bool = False
-    redaction_mode_text: str = "black_box"
-    redaction_mode_face: str = "gaussian_blur"
-    redaction_mode_qr: str = "black_box"
-    redaction_mode_signature: str = "solid_fill"
-    redaction_mode_default: str = "black_box"
-    max_redaction_area_ratio: Optional[float] = None
-    drop_on_explicit_content: bool = True
+    redaction_mode_text: MaskMode = "black_box"
+    redaction_mode_face: MaskMode = "gaussian_blur"
+    redaction_mode_qr: MaskMode = "black_box"
+    redaction_mode_signature: MaskMode = "solid_fill"
+    redaction_mode_default: MaskMode = "black_box"
+    max_redaction_area_ratio: Optional[float] = Field(default=None, gt=0, le=1)
+    # 仅兼容旧客户端。严重内容的阻断规则由服务端固定执行。
+    drop_on_explicit_content: bool = Field(default=True, deprecated=True)
     enable_total_compliance: bool = True
     enable_text_privacy_detection: Optional[bool] = None
     enable_text_content_detection: Optional[bool] = None
@@ -122,7 +126,7 @@ class ManualFindingInput(BaseModel):
     provider: str = "human_review"
     text_span: Optional[str] = None
     region: ManualRegion
-    redaction_mode: str = "black_box"
+    redaction_mode: MaskMode = "black_box"
     explanation: str = ""
     metadata: dict[str, Any] = Field(default_factory=dict)
 

@@ -24,6 +24,7 @@ from uuid import uuid4
 
 from fastapi import APIRouter, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse
+from pydantic import ValidationError
 
 from picture.api.schemas import (
     ArtifactURIs,
@@ -46,6 +47,7 @@ from common.task_store import IdentityConflict, QueueFull
 from picture.api.task_runtime import PictureTaskRepository, enqueue
 from picture.domain.enums import FindingType, JobStatus
 from picture.domain.exceptions import JobNotFoundError
+from picture.domain.policy import delivery_context
 from picture.domain.models import BBox, PictureFinding, PictureJob, Polygon, RegionMask, SourceSpec
 from picture.infra.config import get_settings
 
@@ -253,8 +255,17 @@ def create_job_file(
     try:
         job = PictureJob(tenant_id=tenant_id, profile=profile,
             options=JobOptions.model_validate(options_payload).model_dump())
+    except ValidationError as exc:
+        fields = {error["loc"][0] for error in exc.errors() if error["loc"]}
+        if "max_redaction_area_ratio" in fields:
+            detail = "遮挡面积阈值应为大于 0 且不超过 1 的比例。例如 45% 请传入 0.45。"
+        elif any(str(key).startswith("redaction_mode_") for key in fields):
+            detail = "不支持该遮挡方式，请重新选择黑框、高斯模糊、像素化或纯色填充。"
+        else:
+            detail = "图片检测参数无效，请核对检测选项后重新提交。"
+        raise HTTPException(422, detail) from exc
     except ValueError as exc:
-        raise HTTPException(422, str(exc)) from exc
+        raise HTTPException(422, "图片检测参数无效。") from exc
     job.platform_task_id = platform_task_id or str(options_payload.get("platform_task_id") or "")
     job.idempotency_key = idempotency_key or str(options_payload.get("idempotency_key") or "")
     job.contract_version = contract_version or str(options_payload.get("contract_version") or _CONTRACT_VERSION)
@@ -621,6 +632,8 @@ def apply_manual_redaction(job_id: str, request: ManualRedactionRequest) -> Manu
     try:
         with _get_default_repo().review(job_id) as repo:
             return _apply_manual_redaction(job_id, request, repo)
+    except ValueError as exc:
+        raise HTTPException(422, "未生成新的脱敏副本，请核对框选区域是否有效且位于原图内。") from exc
     except JobNotFoundError:
         raise HTTPException(404, f"Job '{job_id}' not found")
     except IdentityConflict as exc:
@@ -659,7 +672,6 @@ def _apply_manual_redaction(job_id: str, request: ManualRedactionRequest, repo: 
     source_path = _manual_source_path(job)
     manual_findings = [_manual_finding_to_domain(item) for item in request.findings]
     redaction_config = orchestrator._get_redaction_config(job)
-    _apply_manual_redaction_modes(redaction_config, request.findings)
     operations = build_redaction_operations(manual_findings, redaction_config)
 
     compliant_path = str(work_dir / "manual_compliant.png")
@@ -684,12 +696,10 @@ def _apply_manual_redaction(job_id: str, request: ManualRedactionRequest, repo: 
     executed_steps = [item["step"] for item in job.step_audits if item.get("executed")]
     if "manual_region_review" not in executed_steps:
         executed_steps.append("manual_region_review")
+    job.precheck.pop("redacted_area_ratio", None)
     policy_context = {
-        "ordinary_dataset_enabled": bool(job.options.get("ordinary_dataset_enabled", True)),
-        "restricted_dataset_enabled": bool(job.options.get("restricted_dataset_enabled", False)),
-        "restricted_use_case": str(job.options.get("restricted_use_case", "") or "").strip(),
-        "authorized_sensitive_use": bool(job.options.get("authorized_sensitive_use", False)),
-        "education_value_preserved": True,
+        **delivery_context(job.options),
+        "education_value_preserved": orchestrator._education_value_check(job, source_path),
         "ocr_executed": bool(job.ocr_result is not None),
         "executed_steps": executed_steps,
         "skipped_steps": [
@@ -712,6 +722,7 @@ def _apply_manual_redaction(job_id: str, request: ManualRedactionRequest, repo: 
             "input_signals": {
                 "finding_count": len(manual_findings),
                 "redaction_count": len(operations),
+                "redacted_area_ratio": job.precheck.get("redacted_area_ratio") if operations else 0.0,
                 "reviewed_by": request.reviewed_by,
             },
         }
@@ -730,6 +741,7 @@ def _apply_manual_redaction(job_id: str, request: ManualRedactionRequest, repo: 
         "review_note": request.review_note,
         "finding_count": len(manual_findings),
         "redaction_count": len(operations),
+        "redacted_area_ratio": job.precheck.get("redacted_area_ratio") if operations else 0.0,
     }
     return ManualRedactionResponse(
         job_id=job.job_id,
@@ -781,7 +793,7 @@ def _manual_finding_to_domain(item: Any) -> PictureFinding:
         reason_code=item.reason_code or "MANUAL_REVIEW",
         provider=item.provider or "human_review",
         explanation=item.explanation,
-        metadata={**item.metadata, "manual_review": True},
+        metadata={**item.metadata, "manual_review": True, "manual_redaction_mode": item.redaction_mode},
     )
 
 
@@ -801,14 +813,6 @@ def _manual_polygon_to_domain(value: Any) -> Polygon | None:
     if len(points) < 3:
         return None
     return Polygon(points=points)
-
-
-def _apply_manual_redaction_modes(redaction_config: dict[str, str], findings: list[Any]) -> None:
-    for item in findings:
-        category = str(getattr(item, "category", "") or "manual_region").lower()
-        mode = str(getattr(item, "redaction_mode", "") or "").strip()
-        if category and mode:
-            redaction_config[category] = mode
 
 
 @router.post(

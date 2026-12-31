@@ -413,3 +413,17 @@ def test_unlocalized_face_review_respects_selected_checks():
     reviews = face_localization_reviews([evidence], resolve_operator_selection(None))
     assert reviews[0]["span"] == {"start_ms": 120, "end_ms": 3120}
     assert not reviews[0]["redaction_ready"]
+
+
+@pytest.mark.parametrize("selected,expected", [(True, "disabled"), (False, "not_selected")])
+def test_no_native_audio_reports_scope_without_running_asr(tmp_path, monkeypatch, selected, expected):
+    from video.application.media_observation import MediaObservation
+
+    pipeline = VideoCompliancePipeline(_settings(_case_dir(tmp_path)))
+    monkeypatch.setattr(video_pipeline, "resolve_sidecar_audio", lambda *a, **kw: None)
+    monkeypatch.setattr(video_pipeline, "extract_audio_track", lambda *a, **kw: pytest.fail("unexpected extraction"))
+    result = pipeline._run_audio_branch("test.mp4", "video_container",
+        {"audio_checks_selected": selected, "extract_native_audio": not selected},
+        None, None, MediaObservation(), True)
+    assert result.asset_metadata["audio_skip_reason"] == expected
+    assert result.decision is None

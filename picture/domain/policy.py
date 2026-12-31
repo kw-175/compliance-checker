@@ -22,6 +22,37 @@ from picture.providers.base import PolicyEngine as PolicyEngineBase
 logger = logging.getLogger(__name__)
 
 
+def delivery_context(options: dict[str, Any]) -> dict[str, Any]:
+    """首次检测和人工重绘共用同一份投递边界，备注不能授予原图访问权。"""
+    groups = {
+        "privacy_operator_ids": "PII", "content_safety_operator_ids": "CSA",
+        "visual_safety_operator_ids": "VSA", "visual_sensitive_object_operator_ids": "VPI",
+    }
+    # 默认综合模式可以省略全选清单。自定义范围只有明确选全四组时才等价于综合检测。
+    mode = options.get("picture_mode", "comprehensive")
+    complete = {
+        key: {f"{prefix}_{n:03d}" for n in range(1, 12)}.issubset(options.get(key) or [])
+        for key, prefix in groups.items()
+    }
+    limited = (
+        (mode != "comprehensive" and not (mode == "custom" and all(complete.values())))
+        or any(options.get(key) and not full for key, full in complete.items())
+        or any(options.get(key) for key in ("disable_ocr", "disable_visual_safety", "disable_visual_sensitive_objects"))
+        or any(options.get(key) is False for key in (
+            "enable_text_privacy_detection", "enable_text_content_detection",
+            "enable_visual_safety_detection", "enable_visual_sensitive_object_detection",
+        ))
+    )
+    restricted = bool(options.get("restricted_dataset_enabled", False))
+    return {
+        "ordinary_dataset_enabled": bool(options.get("ordinary_dataset_enabled", True)),
+        "restricted_dataset_enabled": restricted,
+        "restricted_use_case": str(options.get("restricted_use_case") or "").strip() if restricted else "",
+        "limited_scope": limited,
+        "max_redaction_area_ratio": options.get("max_redaction_area_ratio"),
+    }
+
+
 class ConfigurablePolicyEngine(PolicyEngineBase):
     def __init__(self, config_dir: str | Path) -> None:
         self._config_dir = Path(config_dir)
@@ -86,7 +117,7 @@ class ConfigurablePolicyEngine(PolicyEngineBase):
         ordinary_enabled = bool(context.get("ordinary_dataset_enabled", True))
         restricted_enabled = bool(context.get("restricted_dataset_enabled", False))
         restricted_use_case = str(context.get("restricted_use_case", "") or "").strip()
-        authorized_sensitive_use = bool(context.get("authorized_sensitive_use", False))
+        limited_scope = bool(context.get("limited_scope", False))
         education_value_preserved = bool(context.get("education_value_preserved", True))
         executed_steps = list(context.get("executed_steps", []))
         skipped_steps = list(context.get("skipped_steps", []))
@@ -236,7 +267,7 @@ class ConfigurablePolicyEngine(PolicyEngineBase):
                 seen.add(code)
                 unique_reason_codes.append(code)
 
-        preserved_learning_content = self._preserved_learning_content(context)
+        preserved_learning_content = list(context.get("verified_learning_content") or [])
         redacted_identity_content = self._redacted_identity_content(findings)
 
         decision = DecisionType.PASS_RAW
@@ -247,36 +278,19 @@ class ConfigurablePolicyEngine(PolicyEngineBase):
         access_control_required = False
         audit_required = False
         restricted_reason = ""
-        annotation_guidance = "图片未发现需要治理的身份信息或不安全内容，可进入普通教育数据集。"
+        annotation_guidance = "本次检测范围内未报告风险。使用前请确认检测范围符合数据集要求。"
 
         if should_drop:
             decision = DecisionType.DROP
             dataset_action = "do_not_deliver"
             compliance_decision = "drop"
             annotation_guidance = "图片包含明显不适合进入普通教育数据集的内容，应阻断或进入人工复核。"
-        elif restricted_use_case:
-            requires_restricted_dataset = True
-            authorization_required = True
-            access_control_required = True
-            audit_required = True
-            if restricted_enabled and authorized_sensitive_use:
-                decision = DecisionType.PASS_RAW
-                dataset_action = "deliver_raw_restricted"
-                compliance_decision = "restricted_raw_allowed"
-                restricted_reason = f"当前任务需要使用敏感目标：{restricted_use_case}"
-                annotation_guidance = "原图仅可进入授权受控敏感数据集，不得进入普通教育数据集。"
-            else:
-                decision = DecisionType.DROP
-                dataset_action = "do_not_deliver"
-                compliance_decision = "drop"
-                restricted_reason = f"敏感目标任务 {restricted_use_case} 缺少授权或受控数据集策略。"
-                annotation_guidance = "图片涉及受控敏感目标任务，但授权或访问控制条件不足，不得投递。"
         elif not education_value_preserved:
             decision = DecisionType.DROP
             dataset_action = "do_not_deliver"
             compliance_decision = "drop"
             review_required = True
-            annotation_guidance = "自动脱敏会破坏题目、作答、板书或场景主体内容，需人工复核或不投递。"
+            annotation_guidance = "遮挡后可用性检查未通过，禁止交付。请核对遮挡比例及保留的学习内容。"
         elif needs_redaction:
             decision = DecisionType.PASS_REDACTED
             dataset_action = (
@@ -285,21 +299,7 @@ class ConfigurablePolicyEngine(PolicyEngineBase):
                 else "deliver_redacted"
             )
             compliance_decision = "pass_redacted"
-            annotation_guidance = self._annotation_guidance(
-                dataset_action,
-                redacted_identity_content,
-                preserved_learning_content,
-            )
-        elif not ordinary_enabled and restricted_enabled:
-            decision = DecisionType.PASS_RAW
-            dataset_action = "deliver_raw_restricted"
-            compliance_decision = "restricted_raw_allowed"
-            requires_restricted_dataset = True
-            authorization_required = True
-            access_control_required = True
-            audit_required = True
-            restricted_reason = "当前任务仅允许受控敏感数据集输出。"
-            annotation_guidance = "原图不进入普通教育数据集，仅可进入受控敏感数据集。"
+            annotation_guidance = "原图含敏感信息。请核验脱敏副本的覆盖范围和处理效果后再使用。"
 
         if delivery_blockers and decision != DecisionType.DROP:
             decision = DecisionType.REVIEW
@@ -314,13 +314,40 @@ class ConfigurablePolicyEngine(PolicyEngineBase):
             compliance_decision = "review"
             annotation_guidance = "存在需人工确认的治理对象（如未定位的证件/工牌等），请复核框选遮蔽后再决定投递。"
 
-        logger.info(
-            "Policy decision: %s / %s (reasons=%s, profile=%s)",
-            decision.value,
-            dataset_action,
-            unique_reason_codes,
-            profile,
+        # 交付核验不能覆盖内容复核进度或脱敏后仍保留的用途限制。
+        content_review = bool(review_required or delivery_blockers)
+        prohibited_uses = (
+            ["身份识别", "证件识别", "二维码识别"]
+            if dataset_action == "deliver_redacted_with_constraints" else []
         )
+        # 对已有阻断保持最严处置。无审批来源时，受限申请只能待核验。
+        if decision != DecisionType.DROP:
+            if restricted_enabled:
+                requires_restricted_dataset = True
+                authorization_required = access_control_required = audit_required = True
+                review_required = True
+                decision = DecisionType.REVIEW
+                dataset_action = "manual_review"
+                compliance_decision = "review"
+                restricted_reason = "尚未核验受限使用授权。" if restricted_use_case else "受限使用缺少用途说明。"
+                unique_reason_codes.append("RESTRICTED_AUTHORIZATION_PENDING")
+                annotation_guidance = restricted_reason + "请核实审批记录与使用范围，暂不交付原图或副本。"
+            elif not ordinary_enabled or limited_scope:
+                decision = DecisionType.REVIEW
+                review_required = content_review
+                dataset_action = "report_only"
+                compliance_decision = "review"
+                unique_reason_codes.append("LIMITED_SCOPE" if limited_scope else "REPORT_ONLY")
+                annotation_guidance = ("仅检查选定范围，不能据此确认整图可用。" if limited_scope
+                                       else "仅出具检测报告，不授权原图或副本进入数据集。")
+            elif review_required and not delivery_blockers and needs_redaction:
+                annotation_guidance = "处理结果仍待复核，确认相关区域及使用限制前暂不交付。"
+
+        if prohibited_uses:
+            annotation_guidance += "脱敏副本不得用于" + "、".join(prohibited_uses) + "。"
+
+        logger.info("Policy decision: %s / %s (reasons=%s, profile=%s)",
+                    decision.value, dataset_action, unique_reason_codes, profile)
 
         return PicturePolicyResult(
             decision=decision,
@@ -342,16 +369,15 @@ class ConfigurablePolicyEngine(PolicyEngineBase):
             reason_codes=unique_reason_codes,
             profile=profile,
             metadata={
-                "ordinary_dataset_enabled": ordinary_enabled,
+                "content_review_required": content_review,
+                "prohibited_uses": prohibited_uses,
+                "ordinary_dataset_enabled": ordinary_enabled and not restricted_enabled,
                 "restricted_dataset_enabled": restricted_enabled,
-                "restricted_use_case": restricted_use_case,
+                "restricted_use_case": restricted_use_case if restricted_enabled else "",
+                "limited_scope": limited_scope,
+                "max_redaction_area_ratio": context.get("max_redaction_area_ratio"),
             },
         )
-
-    def _preserved_learning_content(self, context: dict[str, Any]) -> list[str]:
-        if context.get("ocr_executed", False):
-            return ["题目", "学生作答", "板书", "课堂场景"]
-        return ["课堂场景", "人体动作", "实验器材"]
 
     def _redacted_identity_content(self, findings: list[PictureFinding]) -> list[str]:
         mapping = {
@@ -382,23 +408,6 @@ class ConfigurablePolicyEngine(PolicyEngineBase):
                 seen.add(label)
                 items.append(label)
         return items
-
-    def _annotation_guidance(
-        self,
-        dataset_action: str,
-        redacted_identity_content: list[str],
-        preserved_learning_content: list[str],
-    ) -> str:
-        identity = "、".join(redacted_identity_content) if redacted_identity_content else "无"
-        preserved = "、".join(preserved_learning_content) if preserved_learning_content else "教育主体内容"
-        if dataset_action == "deliver_redacted_with_constraints":
-            return (
-                f"已对{identity}进行最小破坏脱敏，保留{preserved}，"
-                "可进入普通教育数据集，但不得用于身份识别、证件识别或二维码识别任务。"
-            )
-        if dataset_action == "deliver_redacted":
-            return f"已对{identity}进行最小破坏脱敏，保留{preserved}，可进入普通教育数据集。"
-        return "图片可按原图进入普通教育数据集。"
 
 
 def _finding_is_redact_only(finding: PictureFinding) -> bool:

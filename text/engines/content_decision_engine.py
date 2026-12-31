@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from text.engines.content_rule_engine import ContentRuleHit
@@ -211,21 +212,21 @@ def _custom_policy_intensification(finding: DetectionFinding, custom_policy: str
             str(finding.attributes.get("content_safety", {}).get("matched_label") or ""),
         ]
     ).lower()
-    strict_words = {"exclude", "block", "ban", "reject", "禁止", "阻止", "剔除", "排除"}
-    if not any(word in policy for word in strict_words):
-        return {}
-    if "all" in policy or "全部" in policy:
-        matched_scope = True
-    elif ("jailbreak" in policy or "prompt injection" in policy or "prompt-injection" in policy) and (
-        "jailbreak" in haystack or "prompt" in haystack
-    ):
-        matched_scope = True
-    elif any(token in policy and token in haystack for token in ["violence", "violent", "hate", "porn", "self_harm"]):
-        matched_scope = True
-    else:
-        matched_scope = False
-    if not matched_scope:
-        return {}
+    # 兼容旧接口中明确的命令。普通备注、反问和否定句都不能升级为阻断。
+    clause = policy.rstrip("。.！! ").strip()
+    if clause not in {"全部禁止", "全部禁止使用", "禁止全部", "禁止全部使用", "全部剔除", "全部排除"}:
+        directive = re.fullmatch(
+            r"(?:exclude|block|ban|reject) (?:all )?"
+            r"(jailbreak|prompt[- ]injection|violence|violent|hate|porn|self_harm|all)"
+            r"(?: data)?(?: from (?:model )?training)?", clause)
+        if not directive:
+            return {}
+        label = directive.group(1)
+        if label in {"jailbreak", "prompt-injection", "prompt injection"}:
+            if "jailbreak" not in haystack and "prompt" not in haystack:
+                return {}
+        elif label != "all" and label not in haystack:
+            return {}
     return {
         "risk_level_code": "C3",
         "action": "P4",
@@ -405,7 +406,9 @@ def decide_content_finding(
         decision_path.append({"stage": "scene_context", "outcome": "minor_audience_strict_route"})
 
     if custom_policy.strip():
-        override = _custom_policy_intensification(finding, custom_policy)
+        # 旧接口仅在没有显式关闭规则时兼容完整命令。普通复核备注不会走此路径。
+        disabled = isinstance(custom_policy_config, dict) and custom_policy_config.get("enabled") is False
+        override = {} if disabled else _custom_policy_intensification(finding, custom_policy)
         if override:
             _apply_more_strict(decision, override)
             decision_path.append({"stage": "custom_policy", "outcome": "strict_override"})

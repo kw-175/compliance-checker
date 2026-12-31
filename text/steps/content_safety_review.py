@@ -54,6 +54,7 @@ def build_review_tasks(
                     "doc_id": doc_id,
                     "finding_id": finding_id,
                     "status": "pending",
+                    "review_reason_zh": _review_reason(finding, attrs),
                     "created_at": datetime.now(timezone.utc).isoformat(),
                     "risk_type": getattr(finding, "risk_type", ""),
                     "policy_tag": getattr(finding, "policy_tag", ""),
@@ -178,12 +179,18 @@ def build_final_decisions(
     return final_records
 
 
-def _requires_review(finding: Any, attrs: dict[str, Any]) -> bool:
+def _review_reason(finding: Any, attrs: dict[str, Any]) -> str:
     if bool(attrs.get("requires_manual_review")):
-        return True
+        return "判定要求人工复核，请结合上下文核实片段和使用限制。"
     if bool(getattr(finding, "needs_adjudication", False)):
-        return True
-    return str(attrs.get("action") or "") == "P3"
+        return "初筛保留了待裁决标记，请核对上下文与当前片段判定是否一致。"
+    if str(attrs.get("action") or "") == "P3":
+        return "当前处置要求复核后再决定用途。"
+    return ""
+
+
+def _requires_review(finding: Any, attrs: dict[str, Any]) -> bool:
+    return bool(_review_reason(finding, attrs))
 
 
 def _task_id(run_id: str, doc_id: str, finding_id: str) -> str:

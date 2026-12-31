@@ -286,13 +286,17 @@ def build_redaction_operations(findings: list[PictureFinding], redaction_config:
                 continue
         if finding.region is None:
             continue
-        plans = _plan_minimal_redaction(finding, redaction_config)
+        # 手工调整只覆盖当前区域，不能影响其他同类对象。
+        config = redaction_config
+        if source.get("manual_review") and source.get("manual_redaction_mode"):
+            config = {**config, finding.category.lower(): source["manual_redaction_mode"]}
+        plans = _plan_minimal_redaction(finding, config)
         fine = locked and source.get("ocr_finebox_status") == "accepted"
         if fine:
             if not source.get("ocr_finebox_polygons"):
                 fine = False
             else:
-                mode = _mode_from_config(finding.category, redaction_config)
+                mode = _mode_from_config(finding.category, config)
                 plans = [(polygon_region(points, finding.region.confidence), mode,
                           {"minimization_strategy":"ocr_ctc_exact_fragment", "ocr_finebox_execution":True})
                          for points in source["ocr_finebox_polygons"]]
@@ -313,13 +317,12 @@ def build_redaction_operations(findings: list[PictureFinding], redaction_config:
                 seen_ocr[key].metadata.setdefault("source_finding_ids", []).append(finding.finding_id)
                 continue
             operation = RedactionOperation(finding_id=finding.finding_id, region=region.model_copy(deep=True), mode=mode, metadata=metadata)
+            operation.metadata["execution_status"] = "planned"
             operations.append(operation)
             if locked:
-                operation.metadata["execution_status"] = "planned"
                 operation.metadata["source_finding_ids"] = [finding.finding_id]
                 seen_ocr[key] = operation
             if visual:
-                operation.metadata["execution_status"] = "planned"
                 operation.metadata["source_finding_ids"] = [finding.finding_id]
                 seen_visual[visual_key] = operation
     return operations
@@ -368,13 +371,19 @@ def _plan_minimal_redaction(
             )
         ]
 
+    def configured(fallback: RedactionMode) -> RedactionMode:
+        if category in redaction_config:
+            return _mode_from_config(category, redaction_config)
+        return fallback
+
     if category == "face":
         # 中文说明：人脸保留头部轮廓和姿态，只破坏眼鼻等身份识别核心区域。
         return [
             item(
-                "small_face_full_blur" if finding.metadata.get("small_face_confirmed") else "face_identity_core_blur",
+                ("small_face_full" if finding.metadata.get("small_face_confirmed") else "face_identity_core")
+                + ("_blur" if configured(RedactionMode.GAUSSIAN_BLUR) == RedactionMode.GAUSSIAN_BLUR else "_redaction"),
                 _face_redaction_region(finding),
-                RedactionMode.GAUSSIAN_BLUR,
+                configured(RedactionMode.GAUSSIAN_BLUR),
             )
         ]
 
@@ -393,16 +402,16 @@ def _plan_minimal_redaction(
             item(
                 "license_plate_number_band",
                 _scale_region(finding.region, 0.12, 0.22, 0.76, 0.56),
-                RedactionMode.BLACK_BOX,
+                configured(RedactionMode.BLACK_BOX),
             )
         ]
 
     if category == "badge":
         return [
             item(
-                "badge_text_core_pixelate",
+                "badge_text_core",
                 _scale_region(finding.region, 0.08, 0.25, 0.84, 0.55),
-                RedactionMode.PIXELATE,
+                configured(RedactionMode.PIXELATE),
             )
         ]
 
@@ -412,34 +421,34 @@ def _plan_minimal_redaction(
             item(
                 "id_card_text_band",
                 _scale_region(finding.region, 0.08, 0.28, 0.84, 0.48),
-                RedactionMode.BLACK_BOX,
+                configured(RedactionMode.BLACK_BOX),
             )
         ]
 
     if category == "stamp":
         return [
             item(
-                "stamp_center_text_blur",
+                "stamp_center_text",
                 _scale_region(finding.region, 0.18, 0.18, 0.64, 0.64),
-                RedactionMode.GAUSSIAN_BLUR,
+                configured(RedactionMode.GAUSSIAN_BLUR),
             )
         ]
 
     if category == "signature":
         return [
             item(
-                "signature_stroke_pixelate",
+                "signature_stroke",
                 _scale_region(finding.region, 0.04, 0.12, 0.92, 0.76),
-                RedactionMode.PIXELATE,
+                configured(RedactionMode.PIXELATE),
             )
         ]
 
     if category in {"avatar", "account_region", "school_class_identifier"}:
         return [
             item(
-                f"{category}_semantic_preserving_pixelate",
+                f"{category}_semantic_preserving_redaction",
                 _scale_region(finding.region, 0.08, 0.12, 0.84, 0.76),
-                RedactionMode.PIXELATE,
+                configured(RedactionMode.PIXELATE),
             )
         ]
 
@@ -605,9 +614,8 @@ def run_redaction(
         compliant_path = redactor.redact(image_path, operations, output_path)
     except Exception:
         for operation in operations:
-            if operation.metadata.get("ocr_contract") == OCR_INSTANCE_CONTRACT or operation.metadata.get("visual_safety_contract") == "visual_safety_checks_v1":
-                operation.applied = False
-                operation.metadata["execution_status"] = "failed"
+            operation.applied = False
+            operation.metadata["execution_status"] = "failed"
         raise
 
     overlay_result = None
